@@ -1,0 +1,30 @@
+name: macOS
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build library, examples, and tests
+        run: |
+          make -j2 macos
+          make -C src/macos ../../build/macos/test
+      - name: Run Metal integration tests when a GPU is available
+        shell: bash
+        run: |
+          set +e
+          build/macos/test
+          status=$?
+          if [ "$status" -eq 77 ]; then
+            echo "::notice::Metal GPU unavailable; integration execution skipped."
+            exit 0
+          fi
+          exit "$status"

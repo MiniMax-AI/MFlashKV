@@ -2,6 +2,8 @@
 
 Use `mflashkv` for shared descriptors and `mflashkv::cuda` or `mflashkv::ascend` for the host API. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
 
+The native `mflashkv::macos` backend also uses these request/result layouts, with host-resident descriptors and counts, registered shared Metal buffers, and a blocking finish call. Its file-based link setup, preflight validation, and synchronization contract are described separately in the [macOS API guide](docs/MACOS.md). The stream, graph, and NVMe queue contracts below apply to CUDA and Ascend.
+
 | | CUDA | Ascend |
 |---|---|---|
 | Public header | [cuda.hpp](include/mflashkv/cuda.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |

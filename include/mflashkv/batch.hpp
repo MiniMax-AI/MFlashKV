@@ -10,7 +10,7 @@
 #endif
 
 namespace mflashkv {
-// Backend device links share this handle in IoBatch. Each backend owns its concrete layout.
+// Backend links share this opaque handle in IoBatch. Each backend owns its concrete layout.
 struct IoLinkDevice {};
 inline constexpr uint32_t kBlockBytes = 4096;
 enum class Operation : uint32_t { Read, Write };
@@ -24,12 +24,12 @@ struct alignas(64) IoStatus {
 };
 struct IoRequest {
     uint64_t block_id = 0;                  // relative 4 KiB block within this link's range
-    MFLASHKV_GM uint8_t* address = nullptr; // absolute local device address of one 4 KiB page
-    uint32_t lkey = 0;                      // CUDA local registration key; unused by Ascend UDMA
+    MFLASHKV_GM uint8_t* address = nullptr; // backend-accessible page address; macOS uses MTLBuffer.contents
+    uint32_t lkey = 0;                      // CUDA local registration key; zero on Ascend and macOS
 };
 struct RequestView {
     MFLASHKV_GM const IoRequest* items = nullptr;
-    MFLASHKV_GM const uint32_t* count = nullptr; // Device scalar, stable from submit through finish
+    MFLASHKV_GM const uint32_t* count = nullptr; // Device scalar on GPU backends; host-accessible on macOS
     uint32_t capacity = 0;
 };
 struct IoBatch {

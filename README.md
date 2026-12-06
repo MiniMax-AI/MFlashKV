@@ -5,18 +5,20 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus&logoColor=white)](Makefile)
 [![CUDA: SM90+](https://img.shields.io/badge/CUDA-SM90%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#build)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
+[![macOS: Metal](https://img.shields.io/badge/macOS-14%2B_Metal-555555.svg?logo=apple&logoColor=white)](#macos)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
 [Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
 
-MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target owns the controller and exports its queues, data slots and doorbells.
+MFlashKV provides batched 4 KiB storage reads and writes for accelerator buffers. On CUDA and Ascend, each IoLink owns one NVMe I/O queue pair: accelerator kernels submit and finish batches through queues exported by a Linux target. On macOS, each link owns a regular file; host workers load Metal buffers with Metal I/O and write their shared memory through the filesystem.
 
 | Initiator | Data path | Public headers |
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | A GPU warp drives a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
+| [macOS / Metal](#macos) | Metal I/O reads and host-managed file writes use registered shared Metal buffers. | [Batch descriptors](include/mflashkv/batch.hpp), [macOS API](include/mflashkv/macos.hpp) |
 
-The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns payload memory and chooses the link for each request. All backends share request and result layouts in `mflashkv`. CUDA and Ascend sample counts on the accelerator and launch on native streams. macOS snapshots counts and requests on the host, runs links concurrently, and completes through a bounded host wait. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md) · [macOS guide](docs/MACOS.md)
 
 ## SSD access while the target module is active
 
@@ -34,12 +36,29 @@ Run `make` to list the available targets. Each initiator target builds its libra
 |---|---|---|
 | CUDA initiator | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
+| macOS backend | macOS 14+, Metal I/O-capable GPU, Xcode or Command Line Tools with the macOS SDK; Objective-C++17 with ARC | `make -j macos` |
 | SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA | `make target TRANSPORT=verbs` or `make target TRANSPORT=urma` |
 | CUDA HBM target | Verbs target requirements plus the CUDA Toolkit | `make target-hbm` |
 
 ## Examples
 
-Run commands from the repository root. Each example uses controller index 0, queue ID 1, and a zero-based 4 KiB block number in namespace 1. Before loading either target, confirm that `getconf PAGESIZE` reports 4096 on the SSD host, verify `SSD_BDF` and `SSD_SERIAL`, then unbind the offline controller from its native driver and prevent automatic rebinding. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys. [Target configuration](target/README.md)
+Run commands from the repository root. The CUDA and Ascend examples use controller index 0, queue ID 1, and a zero-based 4 KiB block number in namespace 1. Before loading either Linux target, confirm that `getconf PAGESIZE` reports 4096 on the SSD host, verify `SSD_BDF` and `SSD_SERIAL`, then unbind the offline controller from its native driver and prevent automatic rebinding. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys. [Target configuration](target/README.md)
+
+### macOS
+
+The native macOS backend uses an existing regular file and shared `MTLBuffer` allocations. It needs no Linux target, raw disk access, or external accelerator. Build the library and examples, create a backing file, then transfer one block:
+
+```sh
+make -j macos
+mkfile -n 16m blocks.bin
+dd if=/dev/urandom of=input.bin bs=4096 count=1
+build/macos/write blocks.bin 0 input.bin
+build/macos/read blocks.bin 0 output.bin
+cmp input.bin output.bin
+make test-macos
+```
+
+`OUTPUT_FILE` must be a new path. Writes overwrite only the selected block within the backing file. Build artifacts live in `build/macos/`. Tests include multiple waves, scattered buffers, validation, timeout retention, link failures, and a Metal GPU producer/storage/GPU consumer round trip. A machine or sandbox without GPU access returns test exit code 77. [macOS API, synchronization, and examples](docs/MACOS.md)
 
 ### CUDA
 
