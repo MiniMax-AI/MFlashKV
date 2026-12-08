@@ -18,6 +18,21 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 
 The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
+## Local file transport for CUDA
+
+Applications can also use a regular file on a mounted SSD as GPU scratch storage. This optional transport copies data between device memory and a bounded pinned host buffer on the caller's CUDA stream. The host reads or writes the file. It requires a CUDA runtime that supports the GPU and uses ordinary filesystem permissions. The OS may cache file pages.
+
+The [file API](include/mflashkv/cuda_file.hpp) accepts host arrays of the existing 4 KiB `IoRequest` and `IoStatus` types with GPU payload addresses. Packed-row transfers can update or gather pieces of a block by row ID. Each context duplicates a file descriptor (POSIX) or file handle (Windows). Use one caller and one file per context. Calls are synchronous and must run outside CUDA Graph capture.
+
+Build and run the [round-trip test](examples/cuda_file/roundtrip.cc) on Linux:
+
+```sh
+make cuda-file
+ctest --test-dir build/cuda_file -V
+```
+
+On Windows, configure with `cmake -S src/cuda_file -B build/cuda_file`, build with `cmake --build build/cuda_file --config Release`, and run `ctest --test-dir build/cuda_file -C Release -V`. Both builds need CMake 3.18 or newer, a C++17 compiler, and the CUDA Toolkit.
+
 ## SSD access while the target module is active
 
 The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive control of the selected NVMe controller, creates I/O queues for the initiator and exposes its control interface at `/dev/mflashkv_target`. Before takeover, unmount filesystems, disable swap on the controller and stop I/O to all its namespaces. Once the native `nvme` driver is unbound, Linux loses block-device access to those namespaces and their filesystems.
