@@ -275,8 +275,9 @@ static int nvme_start(struct kt_target *t,unsigned int index)
        domain>65535 || bus>255 || slot>31 || fn>7)return -EINVAL;
     t->ssd=pci_get_domain_bus_and_slot(domain,bus,PCI_DEVFN(slot,fn));
     if(!t->ssd)return -ENODEV;
-    if(t->ssd->driver || (t->ssd->vendor!=0x1e3b && t->ssd->vendor!=0x144d && t->ssd->vendor!=PCI_VENDOR_ID_HUAWEI) ||
-       t->ssd->class!=PCI_CLASS_STORAGE_EXPRESS)return -EBUSY;
+    /* 0x1cc4 is Union Memory. */
+    if(t->ssd->driver || (t->ssd->vendor!=0x1e3b && t->ssd->vendor!=0x144d && t->ssd->vendor!=PCI_VENDOR_ID_HUAWEI &&
+       t->ssd->vendor!=0x1cc4) || t->ssd->class!=PCI_CLASS_STORAGE_EXPRESS)return -EBUSY;
     ret=pci_enable_device_mem(t->ssd);if(ret)return ret;t->enabled=true;
     ret=pci_request_region(t->ssd,0,"mflashkv_target");if(ret)return ret;t->claimed=true;
     ret=dma_set_mask_and_coherent(&t->ssd->dev,DMA_BIT_MASK(64));if(ret)return ret;

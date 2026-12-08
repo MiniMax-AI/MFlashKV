@@ -8,7 +8,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 
 | Parameter | Behavior |
 |---|---|
-| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, `0x144d` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
+| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, `0x144d`, `0x1cc4` (Union Memory) or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
 The CUDA target serves one initiator per NVMe QID. The default build includes local and RoCE access. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
@@ -20,7 +20,8 @@ All transports allocate DRAM data slots in physically contiguous 1 MiB chunks, p
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
 | `hca` | RoCEv2 NIC on the SSD host | CPU URMA device that exports all target segments on the Ascend host |
 | Endpoint selector | `gid_index` and `port` on that NIC | `urma_eid` on that CPU device |
-| Queues and data slots | DRAM or GPU HBM | DRAM at queue depth 256 for the AIV initiator |
+| Queues and data slots | DRAM or GPU HBM. A MUSA initiator refuses HBM. | DRAM at queue depth 256 for the AIV initiator |
+| Queue depth for the MUSA initiator | 256, 512, 1024 or 2048, never above the initiator's build-time maximum (`make musa DEPTH=N`, default 2048). Configure the target's `queue_depth` accordingly. |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
 
 ## CUDA / local
@@ -31,7 +32,7 @@ With DRAM staging, the target maps all data slots in order into one virtual addr
 
 ## CUDA / verbs
 
-The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. The initiator selects its own local HCA and GID index.
+The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. The initiator selects its own local HCA and GID index. A MUSA initiator uses the same verbs endpoint and needs no GPU on the SSD host; it must use a DRAM queue depth of 256, 512, 1024 or 2048 within its build-time maximum.
 
 | Parameter | Behavior |
 |---|---|
