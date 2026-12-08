@@ -18,7 +18,7 @@ All backends use the same batch descriptors in `mflashkv`. Each provides its own
 | Backend | Transport | Host API |
 |---|---|---|
 | NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
-| Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::musa](include/mflashkv/musa.hpp) |
+| Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host. RAM end-to-end tests passed, including both read policies and queue depths 256 and 512. A same-host DRAM target at depth 256 passed a read and a single-block write. | [mflashkv::musa](include/mflashkv/musa.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).
