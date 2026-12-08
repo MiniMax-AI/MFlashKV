@@ -1,4 +1,5 @@
-#include "queue.hpp"
+#include "host_internal.hpp"
+#include "rdma_queue.hpp"
 #include <infiniband/mlx5dv.h>
 #include <musa.h>
 #include <algorithm>
@@ -9,45 +10,6 @@
 #include <unistd.h>
 
 namespace mflashkv::musa {
-using namespace detail;
-struct Mapping {
-    void* base{};
-    void* device{};
-    size_t bytes{};
-    unsigned refs{};
-    bool mmio{};
-    Mapping* next{};
-};
-struct IoContext {
-    ContextOptions options{};
-    ibv_context* nic{};
-    ibv_pd* pd{};
-    IoLink* links{};
-    IoBuffer* buffers{};
-    Mapping* maps{};
-    bool closing{};
-};
-struct IoLink {
-    IoContext* ctx{};
-    IoLink* next{};
-    ibv_qp* qp{};
-    ibv_cq* cq{};
-    ibv_td* td{};
-    ibv_pd* parent{};
-    Mapping* mappings[5]{};
-    unsigned nmaps{};
-    ibv_mr* mr{};
-    Storage* local{};
-    DeviceLink* device{};
-    bool prepared{}, active{}, isolated{}, connected{};
-    uint32_t peer_qpn{};
-    ibv_gid peer_gid{};
-};
-struct IoBuffer {
-    IoContext* ctx{};
-    IoBuffer* next{};
-    ibv_mr* mr{};
-};
 namespace {
 void require(bool ok, int error = EIO) {
     if (!ok)
@@ -100,13 +62,22 @@ bool region(mflashkv_region r, size_t bytes) {
 }
 int import(const LinkOptions& o, DeviceLink& d) {
     const auto& e = o.endpoint;
-    if (e.buffer_kind != MFLASHKV_BUFFER_DRAM || e.depth != depth)
+    // Supported targets are DRAM at depth 256, 512, 1024 or 2048.
+    if (o.deadline_us)
+        return -ENOTSUP; // mp_31 has no cross-kernel device clock
+    if (e.buffer_kind != MFLASHKV_BUFFER_DRAM || !valid_queue_depth(e.depth))
         return -ENOTSUP;
+    const uint32_t depth = e.depth;
     if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
         e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.max_polls || e.lba_bytes < 512 ||
         e.lba_bytes > 4096 || (e.lba_bytes & (e.lba_bytes - 1)) || !region(e.sq, depth * 64) ||
         !region(e.cq, depth * 16) || !region(e.data, depth * kBlockBytes) || !region(e.sqdb, 4) ||
         !region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
+        return -EINVAL;
+    uint8_t gid = 0; // the responder's GID is never all zero
+    for (uint8_t b : e.gid)
+        gid |= b;
+    if (!gid)
         return -EINVAL;
     d.lbas = kBlockBytes / e.lba_bytes;
     uint64_t blocks = e.ns_blocks / d.lbas;
@@ -115,8 +86,9 @@ int import(const LinkOptions& o, DeviceLink& d) {
     for (unsigned i = 0; i < depth; ++i) {
         if (!e.data_dma[i] || (e.data_dma[i] & 4095))
             return -EINVAL;
-        d.dma[i] = e.data_dma[i];
     }
+    d.depth = depth;
+    d.ssd_id = o.ssd_id;
     d.first = o.first_block;
     d.blocks = o.block_count ? o.block_count : blocks - o.first_block;
     d.sq = e.sq;
@@ -145,7 +117,8 @@ int isolate(IoLink* l) {
 } // namespace
 int create_context(const ContextOptions& o, IoContext** out) {
     if (!out || *out || !o.hca || o.gid_index < 0 || o.gid_index > 255 || !o.port || o.port > 255 ||
-        !o.rd_atomic || o.rd_atomic > 16)
+        !o.rd_atomic || o.rd_atomic > 16 || (o.path_mtu && !mflashkv_valid_path_mtu(o.path_mtu)) ||
+        o.traffic_class > 255)
         return -EINVAL;
     if (musaSetDevice(o.gpu) != musaSuccess)
         return -ENODEV;
@@ -169,6 +142,17 @@ int create_context(const ContextOptions& o, IoContext** out) {
     ibv_free_device_list(list);
     if (!c->nic)
         return -ENODEV;
+    ibv_device_attr attr{};
+    if (ibv_query_device(c->nic, &attr))
+        return -EIO;
+    if (attr.max_sge < int(kMaxSge)) {
+        // Scatter/gather WQEs need the provider's per-WQE segment limit.
+        // Keep the device open when close fails so close_context can retry.
+        if (ibv_close_device(c->nic))
+            return -EIO;
+        c->nic = nullptr;
+        return -ENOTSUP;
+    }
     c->pd = ibv_alloc_pd(c->nic);
     return c->pd ? 0 : -EIO;
 }
@@ -185,18 +169,25 @@ int register_buffer(IoContext* c, void* ptr, size_t bytes, IoBuffer** out) {
         a.device != c->options.gpu || muMemGetAddressRange(&base, &len, addr) != MUSA_SUCCESS ||
         addr < base || addr - base > len || bytes > len - (addr - base))
         return -EINVAL;
-    auto* b = new (std::nothrow) IoBuffer{c, c->buffers, nullptr};
+    auto* b = new (std::nothrow) IoBuffer{c, c->buffers, nullptr, {}};
     if (!b)
         return -ENOMEM;
     if (!(b->mr = reg(c, ptr, bytes))) {
         delete b;
         return -ENOTSUP;
     }
+    b->view = {static_cast<uint8_t*>(ptr), bytes, b->mr->lkey};
     *out = c->buffers = b;
     return 0;
 }
 uint32_t local_key(const IoBuffer* b) {
     return b ? b->mr->lkey : 0;
+}
+int local_view(const IoBuffer* b, BufferView* out) {
+    if (!b || !out)
+        return -EINVAL;
+    *out = b->view;
+    return 0;
 }
 int unregister_buffer(IoBuffer** holder) {
     if (!holder || !*holder)
@@ -236,12 +227,15 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
         require(!ibv_query_port(c->nic, opt.port, &port) && port.state == IBV_PORT_ACTIVE &&
                 port.link_layer == IBV_LINK_LAYER_ETHERNET &&
                 !ibv_query_gid(c->nic, opt.port, opt.gid_index, &gid));
-        l->cq = ibv_create_cq(c->nic, 512, nullptr, nullptr, 0);
+        // One chain holds a full write wave (two blocks per six pages), the SQ
+        // pieces, the doorbells and the completion snapshot.
+        const unsigned entries = d.depth <= 256 ? 512u : d.depth <= 512 ? 1024u : d.depth <= 1024 ? 2048u : 4096u;
+        l->cq = ibv_create_cq(c->nic, entries, nullptr, nullptr, 0);
         require(l->cq);
         ibv_qp_init_attr init{};
         init.qp_type = IBV_QPT_RC;
         init.send_cq = init.recv_cq = l->cq;
-        init.cap = {512, 1, 1, 1, 0};
+        init.cap = {entries, 1, kMaxSge, 1, 0};
         ibv_td_init_attr t{};
         l->td = ibv_alloc_td(c->nic, &t);
         require(l->td, ENOTSUP);
@@ -261,8 +255,8 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
         obj.cq.out = &cq;
         require(!mlx5dv_init_obj(&obj, MLX5DV_OBJ_QP | MLX5DV_OBJ_CQ), ENOTSUP);
         require(sq.sq.stride == 64 && cq.cqe_size == 64 && sq.sq.wqe_cnt > 5 && sq.sq.wqe_cnt <= 65535 &&
-                    !(sq.sq.wqe_cnt & (sq.sq.wqe_cnt - 1)) && cq.cqe_cnt >= depth + 5 &&
-                    !(cq.cqe_cnt & (cq.cqe_cnt - 1)),
+                    !(sq.sq.wqe_cnt & (sq.sq.wqe_cnt - 1)) && cq.cqe_cnt >= d.depth + 5 &&
+                    !(cq.cqe_cnt & (cq.cqe_cnt - 1)) && sq.sq.wqe_cnt >= 4 * ((d.depth + 5) / 6) + 8,
                 ENOTSUP);
         d.nic.sq = static_cast<uint32_t*>(map(l, sq.sq.buf, 64 * sq.sq.wqe_cnt));
         d.nic.cq = static_cast<uint8_t*>(map(l, cq.buf, 64 * cq.cqe_cnt));
@@ -278,6 +272,9 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
         l->mr = reg(c, l->local, sizeof(Storage));
         require(l->mr, ENOTSUP);
         d.local = l->local;
+        d.dma = l->local->dma;
+        require(musaMemcpy(l->local->dma, o.endpoint.data_dma, d.depth * sizeof(uint64_t), musaMemcpyHostToDevice) ==
+                    musaSuccess);
         d.key = l->mr->lkey;
         require(musaMalloc(reinterpret_cast<void**>(&l->device), sizeof(d)) == musaSuccess, ENOMEM);
         require(musaMemcpy(l->device, &d, sizeof(d), musaMemcpyHostToDevice) == musaSuccess);
@@ -289,7 +286,8 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
             !ibv_modify_qp(l->qp, &a, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_PKEY_INDEX | IBV_QP_ACCESS_FLAGS));
         a.qp_state = IBV_QPS_RTR;
         a.dest_qp_num = l->peer_qpn;
-        unsigned mtu = std::min(o.endpoint.path_mtu, 128u << port.active_mtu);
+        // The initiator selects the smaller of the target's limit and its own.
+        const unsigned mtu = std::min(o.endpoint.path_mtu, opt.path_mtu ? opt.path_mtu : 128u << port.active_mtu);
         a.path_mtu = ibv_mtu(__builtin_ctz(mtu) - 7);
         a.max_dest_rd_atomic = opt.rd_atomic;
         a.min_rnr_timer = 12;
@@ -297,6 +295,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
         a.ah_attr.port_num = opt.port;
         a.ah_attr.grh.hop_limit = 64;
         a.ah_attr.grh.sgid_index = opt.gid_index;
+        a.ah_attr.grh.traffic_class = opt.traffic_class;
         a.ah_attr.grh.dgid = l->peer_gid;
         require(!ibv_modify_qp(l->qp, &a,
                                IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
@@ -317,6 +316,9 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink** out, mflashkv_endp
         peer->qpn = d.nic.qpn;
         memcpy(peer->gid, gid.raw, 16);
         l->prepared = true;
+        l->depth = d.depth;
+        l->mtu = mtu;
+        l->ssd_id = o.ssd_id;
         return 0;
     } catch (int e) {
         return -e;
@@ -333,14 +335,39 @@ int activate_link(IoLink* l) {
 IoLinkDevice* device_handle(const IoLink* l) {
     return l && l->active ? l->device : nullptr;
 }
+int query_link_state(const IoLink* l, LinkState* out) {
+    if (!l || !out)
+        return -EINVAL;
+    *out = {};
+    out->depth = l->depth;
+    out->path_mtu = l->mtu;
+    out->ssd_id = l->ssd_id;
+    if (!l->prepared && !l->isolated)
+        out->lifecycle = LinkLifecycle::Empty;
+    else if (!l->prepared)
+        out->lifecycle = LinkLifecycle::RecoveryRequired; // isolated for close
+    else if (l->ctx->closing)
+        out->lifecycle = LinkLifecycle::Closing;
+    else if (!l->active)
+        out->lifecycle = LinkLifecycle::Prepared;
+    else if (musaSetDevice(l->ctx->options.gpu) != musaSuccess)
+        return -EIO;
+    else {
+        LinkCounters counters{};
+        if (musaMemcpy(&out->fault, &l->device->fault, sizeof(out->fault), musaMemcpyDeviceToHost) !=
+                musaSuccess ||
+            musaMemcpy(&counters, &l->device->stats, sizeof(counters), musaMemcpyDeviceToHost) != musaSuccess)
+            return -EIO;
+        out->statistics = {counters.nvme_submitted, counters.cq_reads, counters.data_reads, counters.sq_doorbells,
+                          counters.cq_doorbells, counters.rdma_ops, counters.waves, counters.failures};
+        out->lifecycle = out->fault ? LinkLifecycle::RecoveryRequired : LinkLifecycle::Ready;
+    }
+    return 0;
+}
 int check_link(const IoLink* l) {
-    uint32_t fault = 1;
-    return l && l->active && musaSetDevice(l->ctx->options.gpu) == musaSuccess &&
-                   musaMemcpy(&fault, &l->device->fault, sizeof(fault), musaMemcpyDeviceToHost) ==
-                       musaSuccess &&
-                   !fault
-               ? 0
-               : -EIO;
+    LinkState s{};
+    int rc = query_link_state(l, &s);
+    return rc ? rc : s.lifecycle != LinkLifecycle::Ready ? -EIO : 0;
 }
 int close_link(IoLink** holder) {
     if (!holder || !*holder)
