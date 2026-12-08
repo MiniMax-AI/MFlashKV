@@ -39,7 +39,7 @@ inline constexpr uint8_t kRead = 0x02;
 inline constexpr uint16_t kForceUnitAccess = 1u << 14;
 // NVMe Base advises against CID 0xffff; some controllers reject it. Both
 // accelerator paths allocate from [0, 65534] and use the same wrap arithmetic.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__MUSACC__)
 #define MFLASH_NVME_FN __host__ __device__
 #elif defined(__CCE_AICORE__)
 #define MFLASH_NVME_FN __aicore__
