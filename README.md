@@ -99,7 +99,7 @@ For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Sl
 
 ### MUSA
 
-The MUSA initiator uses an MTT S5000 (`mp_31`) and mlx5 RoCEv2. It supports a DRAM-backed verbs target with ABI 6 and a queue depth of 256, 512, 1024 or 2048 within the build-time maximum. On `mp_31`, `tests/musa_ram_e2e.sh` passed, including graph replay, a multi-block read, both read policies, mixed registrations and injected faults, with queue depths 256 and 512 in one launch. A same-host DRAM verbs target at depth 256 passed a block read, a multi-block read and a single-block write with FUA.
+The MUSA initiator uses an MTT S5000 (`mp_31`) and mlx5 RoCEv2. It supports a DRAM-backed verbs target with ABI 6 and a queue depth of 256, 512, 1024 or 2048 within the build-time maximum. On an S5000 (`mp_31`), `tests/musa_ram_e2e.sh` passed, including graph replay, a multi-block read, both read policies, mixed registrations and injected faults, with queue depths 256 and 512 in one launch. The same GPU was also verified against a real SSD through the verbs target at depth 256: a block read, a multi-block read, and a single-block write with FUA.
 
 1. Build `libmflashkv_musa.a`, `probe`, `read`, `ram_target`, `scale` and `graph` in `build/musa/mp_31/`. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`. Set `DEPTH` to lower the maximum queue depth (default 2048).
 

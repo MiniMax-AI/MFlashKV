@@ -7,7 +7,7 @@ help:
 	@echo "make musa                      Build the MUSA library and examples"
 	@echo "make ascend                    Build the Ascend library and read/write examples"
 	@echo "make target TRANSPORT=local    Build the CUDA SSD target without RDMA dependencies"
-	@echo "make target TRANSPORT=verbs    Build the CUDA SSD target with local and RoCE access"
+	@echo "make target TRANSPORT=verbs    Build the SSD target for CUDA/MUSA with local and RoCE access"
 	@echo "make target TRANSPORT=urma     Build the SSD target for Ascend"
 	@echo "make target-hbm                Build the CUDA HBM target and owner"
 
