@@ -43,6 +43,9 @@ inline constexpr uint16_t kForceUnitAccess = 1u << 14;
 #define MFLASH_NVME_FN __host__ __device__
 #elif defined(__CCE_AICORE__)
 #define MFLASH_NVME_FN __aicore__
+#elif defined(__HIP__)
+// Spelled as attributes so this header does not depend on HIP include order.
+#define MFLASH_NVME_FN __attribute__((host)) __attribute__((device))
 #else
 #define MFLASH_NVME_FN
 #endif

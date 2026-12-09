@@ -9,9 +9,10 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | Parameter | Behavior |
 |---|---|
 | `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, `0x144d` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
+| `vendors` | Additional PCI vendor IDs the module may take over, for SSDs outside the built-in list. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Select the transport when building the SSD target. Both variants use `target_ctl stop INDEX` after the initiator exits. Endpoint files contain access keys and must stay private.
+Select the transport when building the SSD target. `make target TRANSPORT=none` builds a target with no remote transport, for a host that only uses [local queues](#local-queues). Both variants use `target_ctl stop INDEX` after the initiator exits. Endpoint files contain access keys and must stay private.
 
 | | CUDA / verbs | Ascend / URMA |
 |---|---|---|
@@ -40,6 +41,14 @@ For the verbs target, both `target_ctl prepare` and `target_ctl query` create en
 ### Verbs target with HBM
 
 For GPU-backed queues and slots, build with `make target-hbm` and add `hbm=1` when loading the verbs module. Run `target/target_hbm "$TARGET_GPU" 0 1` and wait for `HBM READY` before preparing the endpoint. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
+
+## Local queues
+
+A GPU in the SSD host can take individual QIDs of a verbs or `TRANSPORT=none` target while the other QIDs stay available to remote initiators. The split is per QID and made at run time: a QID that is not prepared for RDMA becomes a local queue when the [HIP local SSD initiator](../API_IOLINK.md#local-ssd) prepares it, and `target_ctl query` then reports state 4. `target_ctl prepare` on that QID returns `EBUSY` until the initiator releases it or exits, after which the QID is ready for either use again.
+
+For a local queue the target deletes the QID's DRAM queue pair and recreates it on GPU memory that the initiator exports as a DMA-BUF. The GPU writes commands, rings the SSD's doorbells through BAR0 and reads completions itself, and the SSD moves payload to and from GPU buffers that the target maps for it. On release, or when the owning process exits for any reason, the target deletes the queue pair before it unmaps the GPU memory and recreates the DRAM queue pair. If a queue pair cannot be deleted, the target stops the controller instead.
+
+Local queues need DMA-BUF export of GPU memory and PCIe peer DMA between the SSD and the GPU. They are not combined with `hbm=1` and are not built for `TRANSPORT=urma`. [Local queue ioctls](../include/mflashkv/target_uapi.h)
 
 ## Ascend / URMA
 

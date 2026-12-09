@@ -112,6 +112,32 @@ static u32 target_state(struct kt_target *t)
     }
     return atomic_read(&t->faulted)?MFLASHKV_FAULTED:t->state;
 }
+/* Kernels from 6.12 do not export ib_device_get_by_name(). An ib_client is
+ * shown every registered device, of any driver, as it registers. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,12,0)
+static struct ib_device *kt_found_device;
+static const char *kt_wanted_device;
+static int kt_lookup_add(struct ib_device *device)
+{
+    if(!kt_found_device && !strcmp(dev_name(&device->dev),kt_wanted_device) &&
+       ib_device_try_get(device))kt_found_device=device;
+    return -EOPNOTSUPP; /* Never a client of the device: nothing to remove. */
+}
+static struct ib_client kt_lookup={.name="mflashkv_target",.add=kt_lookup_add};
+/* Called under target_lock. The caller releases with ib_device_put(). */
+static struct ib_device *kt_get_device(const char *name)
+{
+    kt_wanted_device=name;kt_found_device=NULL;
+    if(ib_register_client(&kt_lookup))return NULL;
+    ib_unregister_client(&kt_lookup);
+    return kt_found_device;
+}
+#else
+static struct ib_device *kt_get_device(const char *name)
+{
+    return ib_device_get_by_name(name,RDMA_DRIVER_MLX5);
+}
+#endif
 static int transport_prepare(struct kt_target *t,const char *target_hca)
 {
     struct ib_qp_init_attr init={};
@@ -120,7 +146,7 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     union ib_gid gid;
     int ret;
     if(hbm && !t->hbm_buffer)return -ENODATA;
-    t->ibdev=ib_device_get_by_name(target_hca,RDMA_DRIVER_MLX5);
+    t->ibdev=kt_get_device(target_hca);
     if(!t->ibdev)return -ENODEV;
     if(!dev_is_pci(t->ibdev->dma_device))return -EXDEV;
     ret=ib_query_port(t->ibdev,port,&port_attr);if(ret)return ret;

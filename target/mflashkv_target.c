@@ -14,13 +14,20 @@
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/list.h>
+#include <linux/slab.h>
+#include <linux/version.h>
+/* TRANSPORT=none builds a target without remote initiators: local queues only. */
+#if !defined(MFLASHKV_TARGET_URMA) && !defined(MFLASHKV_TARGET_NO_RDMA)
+#define MFLASHKV_TARGET_VERBS
+#endif
 #ifdef MFLASHKV_TARGET_URMA
 #include <linux/inet.h>
 #include <linux/random.h>
 #include <ub/urma/ubcore_api.h>
 #include <ub/urma/ubcore_uapi.h>
 #include "mflashkv/urma_uapi.h"
-#else
+#elif defined(MFLASHKV_TARGET_VERBS)
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_cache.h>
 #include <rdma/ib_addr.h>
@@ -50,6 +57,9 @@ module_param(traffic_class,uint,0400);
 MODULE_PARM_DESC(path_mtu,"RoCE path MTU limit in bytes; 0 uses the port active MTU");
 static bool hbm;
 module_param(hbm,bool,0400);
+static unsigned int vendors[8],nvendors;
+module_param_array(vendors,uint,&nvendors,0400);
+MODULE_PARM_DESC(vendors,"Additional PCI vendor IDs of NVMe SSDs this target may take over");
 static unsigned int rd_atomic=16;
 module_param(rd_atomic,uint,0400);
 /* Runtime depths share one endpoint ABI. DRAM queues and payload pools
@@ -105,7 +115,7 @@ static_assert((MFLASHKV_QOS_HIGH<<1)==NVME_SQ_PRIO_HIGH);
 static_assert((MFLASHKV_QOS_LOW<<1)==NVME_SQ_PRIO_LOW);
 
 
-#ifndef MFLASHKV_TARGET_URMA
+#ifdef MFLASHKV_TARGET_VERBS
 struct kt_mr {
     struct ib_mr *mr;
     dma_addr_t dma;
@@ -139,7 +149,7 @@ struct kt_target {
     struct ubcore_device *ubdev;
     struct ubcore_target_seg *segments[MFLASHKV_URMA_REGIONS];
     struct mflashkv_urma_endpoint urma_ep;
-#else
+#elif defined(MFLASHKV_TARGET_VERBS)
     struct ib_device *ibdev;
     struct ib_pd *pd;
     struct ib_cq *cq;
@@ -149,6 +159,7 @@ struct kt_target {
     struct dma_buf *hbm_buffer;
     struct kt_hbm_map hbm_ssd,hbm_nic;
     struct file *hbm_owner;
+    struct file *local_owner; /* A GPU in this host owns the QID; hbm_buffer holds its SQ and CQ. */
     struct mflashkv_endpoint ep;
 };
 static struct kt_target targets[MFLASHKV_MAX_TARGETS][MFLASHKV_QPS];
@@ -169,6 +180,13 @@ static unsigned int qid_depth(unsigned int j)
 static size_t chunk_bytes(const struct kt_target *t,unsigned int i)
 {
     return min_t(size_t,MFLASHKV_DATA_CHUNK_BYTES,t->pool_bytes-(size_t)i*MFLASHKV_DATA_CHUNK_BYTES);
+}
+static bool known_vendor(u16 vendor)
+{
+    unsigned int i;
+    if(vendor==0x1e3b || vendor==0x144d || vendor==PCI_VENDOR_ID_HUAWEI)return true;
+    for(i=0;i<nvendors;i++)if(vendors[i]==vendor)return true;
+    return false;
 }
 static int wait_ready(struct kt_target *t,bool on)
 {
@@ -235,7 +253,7 @@ static int nvme_start(struct kt_target *t,unsigned int index)
        domain>65535 || bus>255 || slot>31 || fn>7)return -EINVAL;
     t->ssd=pci_get_domain_bus_and_slot(domain,bus,PCI_DEVFN(slot,fn));
     if(!t->ssd)return -ENODEV;
-    if(t->ssd->driver || (t->ssd->vendor!=0x1e3b && t->ssd->vendor!=0x144d && t->ssd->vendor!=PCI_VENDOR_ID_HUAWEI) ||
+    if(t->ssd->driver || !known_vendor(t->ssd->vendor) ||
        t->ssd->class!=PCI_CLASS_STORAGE_EXPRESS)return -EBUSY;
     ret=pci_enable_device_mem(t->ssd);if(ret)return ret;t->enabled=true;
     ret=pci_request_region(t->ssd,0,"mflashkv_target");if(ret)return ret;t->claimed=true;
@@ -349,8 +367,14 @@ static void hbm_move_notify(struct dma_buf_attachment *attachment)
     struct kt_hbm_map *map=attachment->importer_priv;
     WARN_ON_ONCE(map->sgt);
 }
+/* The callback was renamed; 7.0 has the old name and 7.2 the new one. */
 static const struct dma_buf_attach_ops hbm_attach_ops={
-    .allow_peer2peer=true,.move_notify=hbm_move_notify
+    .allow_peer2peer=true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,1,0)
+    .invalidate_mappings=hbm_move_notify
+#else
+    .move_notify=hbm_move_notify
+#endif
 };
 static int hbm_map(struct dma_buf *buffer,struct device *device,struct kt_hbm_map *map)
 {
@@ -432,8 +456,13 @@ free:
 }
 #ifdef MFLASHKV_TARGET_URMA
 #include "transport_urma.h"
-#else
+#elif defined(MFLASHKV_TARGET_VERBS)
 #include "transport_verbs.h"
+#else
+#include "transport_none.h"
+#endif
+#ifndef MFLASHKV_TARGET_URMA
+static void local_drop_buffers(unsigned int index,const struct file *owner);
 #endif
 static int target_stop(unsigned int index)
 {
@@ -449,6 +478,10 @@ static int target_stop(unsigned int index)
         if(!pci_wait_for_pending_transaction(t->ssd))return -EBUSY;
         t->running=false;
     }
+#ifndef MFLASHKV_TARGET_URMA
+    /* The controller is disabled: no queue can reach local payload any more. */
+    local_drop_buffers(index,NULL);
+#endif
     for(i=0;i<queue_count;i++) {
         struct kt_target *q=&targets[index][i];
         unsigned int c;
@@ -471,6 +504,9 @@ static int target_stop(unsigned int index)
     if(held)module_put(THIS_MODULE);
     return 0;
 }
+#ifndef MFLASHKV_TARGET_URMA
+#include "local_queue.h"
+#endif
 static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
 {
     struct mflashkv_request *r;
@@ -480,6 +516,9 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
 #ifdef MFLASHKV_TARGET_URMA
     if(cmd==MFLASHKV_URMA_PREPARE)return urma_prepare_ioctl(arg);
     if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT)return -EOPNOTSUPP;
+#else
+    if(cmd==MFLASHKV_LOCAL_QUERY || cmd==MFLASHKV_LOCAL_PREPARE || cmd==MFLASHKV_LOCAL_RELEASE ||
+       cmd==MFLASHKV_LOCAL_MAP)return local_ioctl(f,cmd,arg);
 #endif
     if(cmd==MFLASHKV_SET_HBM) {
         struct mflashkv_hbm_request request;
@@ -523,15 +562,19 @@ static int target_release(struct inode *inode,struct file *file)
     unsigned int i,j;
     int ret=0;
     mutex_lock(&target_lock);
+#ifndef MFLASHKV_TARGET_URMA
+    ret=local_close(file);
+#endif
     for(i=0;i<nbdfs;i++)for(j=0;j<queue_count;j++)
         if(targets[i][j].hbm_owner==file) {
-            ret=target_stop(i);
-            if(ret) {
+            int stop=target_stop(i);
+            if(stop) {
                 unsigned int k;
+                ret=stop;
                 /* A closed file pointer must never be kept as an owner token. */
                 for(k=0;k<queue_count;k++)if(targets[i][k].hbm_owner==file)
                     targets[i][k].hbm_owner=NULL;
-                pr_err("mflashkv_target: HBM owner closed, stop failed %d; mappings retained\n",ret);
+                pr_err("mflashkv_target: HBM owner closed, stop failed %d; mappings retained\n",stop);
             }
             break;
         }
@@ -544,7 +587,12 @@ static int target_open(struct inode *inode,struct file *file)
     if(state==INITIALIZING)return -EAGAIN;
     return state==DEAD?-ENODEV:0;
 }
-static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl,.llseek=no_llseek};
+/* Kernels from 6.12 have no no_llseek: a file without llseek cannot seek. */
+static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
+    .llseek=no_llseek,
+#endif
+};
 static struct miscdevice target_misc={.minor=MISC_DYNAMIC_MINOR,.name="mflashkv_target",.fops=&target_fops,.mode=0600};
 static int __init target_init(void)
 {
@@ -556,12 +604,18 @@ static int __init target_init(void)
         union ubcore_eid eid;
         if(!urma_eid || !in6_pton(urma_eid,-1,eid.raw,-1,NULL))return -EINVAL;
     }
-#else
+#elif defined(MFLASHKV_TARGET_VERBS)
     if(gid_index<0 || gid_index>255)return -EINVAL;
+#else
+    /* HBM stages payload for remote initiators; this build has none. */
+    if(hbm || nssd_hcas)return -EOPNOTSUPP;
 #endif
     if(!queue_count || queue_count>MFLASHKV_QPS || nqueue_depths>queue_count)return -EINVAL;
     if(!nbdfs || nbdfs!=nserials ||
-       (!nssd_hcas && (!hca || !*hca)) || !port || port>255 || traffic_class>255 ||
+#ifndef MFLASHKV_TARGET_NO_RDMA
+       (!nssd_hcas && (!hca || !*hca)) ||
+#endif
+       !port || port>255 || traffic_class>255 ||
        (path_mtu && !mflashkv_valid_path_mtu(path_mtu)))return -EINVAL;
     if(!strcmp(arbitration,"wrr"))use_wrr=true;
     else if(strcmp(arbitration,"rr"))return -EINVAL;
