@@ -47,6 +47,7 @@ struct IoContext {
     ibv_context* nic = nullptr;
     uint32_t max_path_mtu = 0;
     bool ooo_reads = false;
+    bool mcst = false; // software memory consistency for GPUs without RDMA write ordering
     ibv_pd* pd = nullptr;
     bool closing = false, process_exit_required = false;
     uint64_t next_link_id = 1;

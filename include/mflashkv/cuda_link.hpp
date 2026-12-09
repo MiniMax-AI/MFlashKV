@@ -103,6 +103,9 @@ struct LinkStateDevice {
 };
 struct DeviceLink : IoLinkDevice {
     uint64_t link_id = 0, timeout_ns = 0;
+    // 1 when the GPU cannot flush GPUDirect RDMA writes to the owner (pre-Hopper):
+    // every wave then ends the RDMA Reads it consumes with a Dump WQE.
+    uint32_t mcst = 0;
     LinkLocalDevice local{};
     LinkRemoteDevice remote{};
     LinkStateDevice state{};

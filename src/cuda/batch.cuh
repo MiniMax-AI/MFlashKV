@@ -10,11 +10,11 @@ __device__ inline uint32_t scatter_blocks(uint32_t n) {
 }
 
 __device__ inline void scatter_pages(DeviceLink* q, const Lanes& L, const IoRequest* req, uint32_t begin,
-                                     uint32_t end, bool write) {
+                                     uint32_t end, bool write, bool signal = true) {
     uint64_t pi = q->state.nic.sq_reclaim_index + q->state.nic.sq_pending_blocks;
     for (uint32_t j = begin; j < end; j += kReadSge) {
         const uint32_t n = min(kReadSge, end - j);
-        pi += prepare_sgl(L, q, pi, req, j, n, !write && j + n == end, write, !write && j == begin);
+        pi += prepare_sgl(L, q, pi, req, j, n, signal && !write && j + n == end, write, !write && j == begin);
     }
     sync(L);
     if (!L.rank) {
@@ -45,7 +45,7 @@ __device__ inline bool submit_wave(DeviceLink* q, const Lanes& L, Operation op, 
     const auto& state = q->state.nvme;
     const uint32_t first = min(n, nvme.depth - state.sq_tail);
     const uint32_t sq_writes = 1 + (first < n), cq_reads = 1 + (n > nvme.depth - state.cq_head);
-    const uint32_t required = sq_writes + 2 + cq_reads + (contiguous ? 1 : scatter_blocks(n));
+    const uint32_t required = sq_writes + 2 + cq_reads + (contiguous ? 1 : scatter_blocks(n)) + q->mcst;
     if (required + q->state.nic.sq_pending_blocks > min(uint32_t(nic.sq_wqe_num), nic.cq_sq.cqe_num))
         return false;
     if (contiguous)
@@ -153,7 +153,11 @@ __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitSt
     while (i < wave.count && !ready(seen, results, i))
         ++i;
     while (i < wave.count) {
-        const uint32_t begin = i, budget = room - q->state.nic.sq_pending_blocks;
+        // The Dump WQE of a pre-Hopper GPU takes one WQEBB of this submission.
+        const uint32_t free_blocks = room - q->state.nic.sq_pending_blocks;
+        if (free_blocks <= q->mcst)
+            return false;
+        const uint32_t begin = i, budget = free_blocks - q->mcst;
         uint32_t used = 0, pages = 0;
         uint64_t pi = q->state.nic.sq_reclaim_index + q->state.nic.sq_pending_blocks;
         do {
@@ -165,7 +169,7 @@ __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitSt
             while (i < wave.count && !ready(seen, results, i))
                 ++i;
             used += prepare_sgl(L, q, pi + used, req, first, n,
-                                i == wave.count || used + scatter_blocks(n) == budget, false);
+                                !q->mcst && (i == wave.count || used + scatter_blocks(n) == budget), false);
             pages += n;
         } while (i < wave.count && used < budget);
         sync(L);
@@ -173,6 +177,8 @@ __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitSt
             q->state.nic.sq_pending_blocks += used;
             q->statistics.data_reads += pages;
         }
+        if (q->mcst)
+            enqueue_mcst_dump(q, L);
         ring(q, L);
         if (!await_nic(q, L, wave.deadline_ns))
             return false;
@@ -201,11 +207,13 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
         const uint32_t first = min(span, q->remote.nvme.depth - head);
         auto* cq = reinterpret_cast<char*>(q->local.storage->nvme_cq_snapshot);
         const bool cq_only = !read || pipelined;
+        // With MCST the Dump WQE below is the only signaled WQE of this chain.
+        const bool signal = cq_only && !q->mcst;
         enqueue(q, L, false, q->remote.memory.cq, head * 16, cq, q->local.lkey, first * 16,
-                cq_only && first == span);
+                signal && first == span);
         if (first < span)
             enqueue(q, L, false, q->remote.memory.cq, 0, cq + first * 16, q->local.lkey, (span - first) * 16,
-                    cq_only);
+                    signal);
         sync(L);
         if (!cq_only) {
             uint32_t begin = 0, end = wave.count;
@@ -222,10 +230,12 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
                     }
                 }
             }
-            scatter_pages(q, L, req, begin, end, false);
+            scatter_pages(q, L, req, begin, end, false, !q->mcst);
         }
         if (!L.rank)
             ++q->statistics.cq_reads;
+        if (q->mcst)
+            enqueue_mcst_dump(q, L);
         ring(q, L);
         if (!await_nic(q, L, wave.deadline_ns) ||
             !consume_cq(q, L, wave, seen, results, pipelined, completed, errors))
