@@ -135,8 +135,9 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
                 // A duplicate or foreign CID, another queue or a bad head poisons the link.
                 if (i >= d.count || c->sq_id != d.qid || c->sq_head >= d.depth || (s.seen[i] & 1) ||
                     out[i].code != IoCode::Pending) {
-                    printf("mflashkv: invalid NVMe completion qid=%x cid=%x head=%x slot=%u depth=%u\n",
-                           unsigned(c->sq_id), unsigned(c->cid), unsigned(c->sq_head), i, d.depth);
+                    if (leader())
+                        printf("mflashkv: invalid NVMe completion qid=%x cid=%x head=%x slot=%u depth=%u\n",
+                               unsigned(c->sq_id), unsigned(c->cid), unsigned(c->sq_head), i, d.depth);
                     sh.extra = 2;
                 } else if (st >> 1) {
                     out[i] = {IoCode::NvmeError, uint8_t((st >> 9) & 7), uint8_t(st >> 1)};
@@ -210,6 +211,5 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
     if (leader() && ok)
         d.unconfirmed = first + d.count;
     return ok;
-}
-} // namespace
+}} // namespace
 } // namespace mflashkv::musa

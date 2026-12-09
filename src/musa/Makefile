@@ -14,7 +14,7 @@ OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
 # Private headers: the queue and link layout, the host-side resource structs,
 # the RNIC primitives and the NVMe wave logic.
 PRIVATE := rdma_queue.hpp host_internal.hpp rdma.muh batch.muh
-all: $(BUILD)/libmflashkv_musa.a $(BUILD)/probe $(BUILD)/read $(BUILD)/ram_target $(BUILD)/graph $(BUILD)/scale
+all: $(BUILD)/libmflashkv_musa.a $(BUILD)/probe $(BUILD)/read $(BUILD)/ram_target $(BUILD)/graph $(BUILD)/scale $(BUILD)/perf $(BUILD)/cpu_baseline
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/%.o: %.cc $(PRIVATE) Makefile | $(BUILD)

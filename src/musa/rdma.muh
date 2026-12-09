@@ -58,10 +58,14 @@ __device__ bool enqueue(DeviceLink& d, bool write, uint64_t remote, uint32_t rke
         const uint32_t pad = used + blocks > q.sq_size ? q.sq_size - used : 0;
         bool ok = q.pending + pad + blocks < q.sq_size;
         if (ok) {
+            // The flags are cleared as well: a ring-end block that earlier held a signaled WQE would
+            // make the NIC complete the NOP, and that completion displaces the one the chain waits for.
             for (uint32_t b = 0; b < pad; ++b) {
                 auto* w = q.sq + 16 * ((q.producer + b) & (q.sq_size - 1));
                 w[0] = be(((q.producer + b) & 0xffff) << 8);
                 w[1] = be((q.qpn << 8) | 1);
+                w[2] = 0;
+                w[3] = 0;
             }
             sh.start = q.producer + pad;
             sh.last = sh.start;
@@ -119,17 +123,17 @@ __device__ bool wait(DeviceLink& d) {
         auto* c = q.cq + 64 * (q.consumer & (q.cq_size - 1));
         bool ok = false;
         for (;;) {
-            if (!d.polls) {
-                break;
-            }
-            --d.polls;
             uint8_t tag = c[63];
+            if (!d.polls)
+                break;
+            --d.polls;
             if ((tag >> 4) == 15 || (tag & 1) != bool(q.consumer & q.cq_size))
                 continue;
             __threadfence_system();
             if ((tag >> 4) != 0 || ((uint32_t(c[60]) << 8) | c[61]) != uint16_t(q.signal)) {
-                printf("mflashkv: RNIC CQ error pi=%u ci=%u op=%x syndrome=%x counter=%u signal=%u pending=%u\n",
-                       q.producer, q.consumer, tag, c[55], (unsigned(c[60]) << 8) | c[61], q.signal, q.pending);
+                printf("mflashkv: RNIC CQ error pi=%u ci=%u op=%x counter=%u signal=%u pending=%u size=%u start=%u\n",
+                       q.producer, q.consumer, tag, (unsigned(c[60]) << 8) | c[61], q.signal, q.pending, q.sq_size,
+                       sh.start);
                 break;
             }
             *q.cq_db = be(++q.consumer & 0xffffff);

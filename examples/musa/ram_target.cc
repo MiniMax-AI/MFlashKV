@@ -4,9 +4,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <infiniband/verbs.h>
 #include <vector>
 
@@ -34,7 +36,8 @@ uint32_t ack;
 // completions before the SQ doorbell, `live` variants after it, `partial` in two
 // halves 300 ms apart, `nvme`/`qid`/`dupcid` fault request FAULT, `ackfail`
 // and `mwackfail` revoke the acknowledgement key, `stop` exits without
-// completions. A `w` prefix writes and an `f` suffix selects Fused on the initiator.
+// completions. A `w` prefix writes and an `f` suffix selects Fused on the
+// initiator. A write is always served like `live`, whatever its kind says.
 int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr* ack_mr, const char* oracle,
            unsigned script_depth) {
     std::array<uint8_t, 32 * 4096> pages{};
@@ -42,17 +45,50 @@ int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr*
     await(dir + "/plan");
     std::ifstream in(dir + "/plan");
     std::string line;
+    // RAM_SKIP=n drops the first n plan lines, so that a run which starts at a later configuration
+    // still meets this peer at request zero.
+    if (const char* skip = std::getenv("RAM_SKIP"))
+        for (unsigned n = unsigned(std::atoi(skip)); n-- && std::getline(in, line);) {
+        }
     unsigned position = 0;
     const uint32_t* ackp = reinterpret_cast<const uint32_t*>(e.cqdb.addr);
+    std::array<std::pair<unsigned, unsigned>, 8> seen{}; // recent acknowledgements: position, value
+    size_t seen_i = 0;
+    // Largest gap between two consecutive lines: this thread not being scheduled.
+    std::chrono::steady_clock::time_point last_line, gap_at;
+    long long gap_us = -1; // the first line has no predecessor
     auto await_db = [&](const uint32_t* db, unsigned value, const char* name) {
-        auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto now0 = std::chrono::steady_clock::now();
+        if (gap_us >= 0) {
+            const long long since = std::chrono::duration_cast<std::chrono::microseconds>(now0 - last_line).count();
+            if (since > gap_us)
+                gap_us = since, gap_at = last_line;
+        } else {
+            gap_us = 0;
+            gap_at = now0;
+        }
+        last_line = now0;
+        auto end = now0 + std::chrono::seconds(15);
         while (__atomic_load_n(db, __ATOMIC_ACQUIRE) != value)
-            if (std::chrono::steady_clock::now() > end)
+            if (std::chrono::steady_clock::now() > end) {
+                std::string history = " acknowledgements";
+                for (size_t t = 0; t < seen.size(); ++t) {
+                    const auto [at, ack] = seen[(seen_i + t) % seen.size()];
+                    history += " " + std::to_string(at) + "->" + std::to_string(ack);
+                }
+                for (unsigned e : {position % script_depth, value}) // this line's first entry, the next line's first
+                    history += " cq[" + std::to_string(e) + "]=" + std::to_string(ram.cq[e].cid) + "/" +
+                                std::to_string(ram.cq[e].status);
                 throw std::runtime_error(std::string(name) + " timeout, expected " + std::to_string(value) +
                                          " db=" + std::to_string(__atomic_load_n(db, __ATOMIC_ACQUIRE)) +
                                          " sq_tail=" + std::to_string(__atomic_load_n(&ram.tail, __ATOMIC_ACQUIRE)) +
                                          " ack=" + std::to_string(__atomic_load_n(ackp, __ATOMIC_ACQUIRE)) +
-                                         " first=" + std::to_string(position));
+                                         " first=" + std::to_string(position) + history + " gap_us=" +
+                                         std::to_string(gap_us) + " started " +
+                                         std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                            now0 - gap_at).count()) +
+                                         "us before this wait");
+            }
     };
     while (std::getline(in, line)) {
         std::istringstream words(line);
@@ -64,7 +100,10 @@ int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr*
         bool fused = kind.back() == 'f';
         if (fused)
             kind.pop_back();
-        bool pre = kind == "pre" || kind == "nvme" || kind == "qid" || kind == "dupcid";
+        // A write is served like `live`: its data arrives right after the acknowledgement of the
+        // previous wave, so a slot fill before the SQ doorbell would race with, and overwrite, that
+        // payload. The slots are filled, and the payload validated, only once the doorbell rang.
+        bool pre = !write && (kind == "pre" || kind == "nvme" || kind == "qid" || kind == "dupcid");
         for (unsigned first = 0; first < count;) {
             const unsigned wave = nv::wave_size(count - first, script_depth), tail = (position + wave) % script_depth;
             auto publish = [&](unsigned from, unsigned n) {
@@ -103,8 +142,14 @@ int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr*
                                              " k=" + std::to_string(k));
                 if (write)
                     for (unsigned j = 0; j < 4096; ++j)
-                        if (ram.slots[k][j] != uint8_t(p * 131 + j))
-                            throw std::runtime_error("wrong scripted write payload");
+                        if (ram.slots[k][j] != uint8_t(p * 131 + j)) {
+                            std::string dump = "got";
+                            for (unsigned t = 0; t < 8; ++t)
+                                dump += " " + std::to_string(ram.slots[k][t]);
+                            throw std::runtime_error("wrong scripted write payload: position " + std::to_string(p) +
+                                                     " request " + std::to_string(k) + " byte " + std::to_string(j) +
+                                                     " want " + std::to_string(uint8_t(p * 131 + j)) + " " + dump);
+                        }
             }
             if (kind == "stop") { // exits without completions, after the initiator has polled
                 ibv_dereg_mr(ack_mr);
@@ -120,8 +165,10 @@ int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr*
             if (kind == "ackfail" || (kind == "mwackfail" && first + wave == count)) {
                 ibv_dereg_mr(ack_mr); // the acknowledgement fails with a remote protection error
                 ack_mr = nullptr;
-            } else if (kind != "mwackfail" && kind != "qid" && kind != "dupcid") // a poisoned link never acknowledges
+            } else if (kind != "mwackfail" && kind != "qid" && kind != "dupcid") { // a poisoned link never acknowledges
                 await_db(ackp, tail, "CQ doorbell");
+                seen[seen_i++ % seen.size()] = {position, tail};
+            }
             first += wave;
             position += wave;
         }
