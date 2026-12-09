@@ -34,8 +34,9 @@ const Line kMixed[] = {{"pre", 37, 0},    {"pref", 37, 0},   {"partial", 150, 0}
                        {"pref", 2048, 0}, {"pre", 65540, 0}};
 // Statistics delta of one line. -1 skips a field; CQ reads and fetched pages
 // (Fused may fetch a page again) may be ranges. The 2048-request lines are two
-// launches, 2047 then 1: ceil(n/6) page WQEs plus the SQ write, ordering read,
-// SQ doorbell, CQ snapshot and CQ doorbell on each launch.
+// launches, 2047 then 1. Each launch posts ceil(n/6) page WQEs plus the SQ
+// write, an ordering read, the SQ doorbell, the CQ snapshot and the CQ
+// doorbell. A transfer that crosses the NVMe ring is posted as two WQEs.
 struct Expect {
     int64_t waves, submitted, cq_min, cq_max, data_min, data_max, sq, cq, rdma, failures;
 };
@@ -43,8 +44,13 @@ const Expect kMixedExpect[] = {
     {1, 37, 1, 1, 37, 37, 1, 1, 12, 0},     {1, 37, 1, 1, 37, 37, 1, 1, 12, 0},
     {1, 150, 2, -1, 150, 150, 1, 1, -1, 0}, {1, 150, 3, -1, -1, -1, 1, 1, -1, 0},
     {1, 150, 1, -1, 150, 150, 1, 1, -1, 0}, {1, 150, 1, -1, -1, -1, 1, 1, -1, 0},
-    {1, 90, 1, 1, 0, 0, 1, 1, 45, 0},
-    {2, 2048, 2, 2, 2048, 2048, 2, 2, 353, 0}, {2, 2048, 2, 2, 2048, 2048, 2, 2, 353, 0},
+    // The RAM peer serves a write after the SQ doorbell, so the first snapshot
+    // can be empty; each further snapshot adds one RDMA READ (45 at one snapshot).
+    {1, 90, 1, -1, 0, 0, 1, 1, -1, 0},
+    // 764 requests went before, so the tail and the CQ head sit mid-ring: in the
+    // first launch both the SQ write and the CQ snapshot split at the ring wrap
+    // (342 page WQEs + 2 + 1 + 2 + 1 + 1, then 1 + 5 in the second launch).
+    {2, 2048, 2, 2, 2048, 2048, 2, 2, 355, 0}, {2, 2048, 2, 2, 2048, 2048, 2, 2, 355, 0},
     {33, 65540, 33, 33, 65540, 65540, 33, 33, -1, 0}};
 static_assert(sizeof(kMixed) / sizeof(kMixed[0]) == sizeof(kMixedExpect) / sizeof(kMixedExpect[0]));
 const Line kFaults[] = {{"nvme", 3000, 5},      {"qid", 37, 9},   {"dupcid", 37, 9},
