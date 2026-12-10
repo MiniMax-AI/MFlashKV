@@ -6,7 +6,7 @@
 #include <type_traits>
 
 namespace mflashkv::cuda {
-// Fused posts CQ and payload together. Pipelined reads payload after a successful NVMe CQE.
+// Fused fetches payload with each CQ snapshot. Pipelined fetches confirmed reads.
 enum class ReadPolicy : uint32_t { Fused, Pipelined };
 
 namespace detail {
@@ -22,6 +22,13 @@ struct ContextOptions {
     uint32_t port = 1;
     uint32_t path_mtu = 0; // bytes; zero uses the port's active MTU as the local limit
     uint32_t traffic_class = 0;
+};
+struct LocalLinkOptions {
+    int gpu = 0;
+    const char* target_device = "/dev/mflashkv_target";
+    uint32_t index = 0, qid = 1;
+    uint64_t first_block = 0, block_count = 0;
+    uint64_t timeout_ns = 5000000000ULL;
 };
 struct LinkOptions {
     uint32_t ssd_id = 0;
@@ -55,6 +62,8 @@ struct IoBuffer {
 [[nodiscard]] int register_buffer(IoContext*, void* gpu_address, size_t bytes, IoBuffer*);
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_endpoint* local_peer);
+// Claim a local target queue. Local requests use an application GPU address and lkey = 0.
+[[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
 // Call only after the target has acknowledged peer connection.
 [[nodiscard]] int activate_link(IoLink*);
 [[nodiscard]] int query_link_state(const IoLink*, LinkLifecycle*);

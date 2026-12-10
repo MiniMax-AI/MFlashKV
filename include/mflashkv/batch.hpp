@@ -25,7 +25,7 @@ struct alignas(64) IoStatus {
 struct IoRequest {
     uint64_t block_id = 0;                  // relative 4 KiB block within this link's range
     MFLASHKV_GM uint8_t* address = nullptr; // absolute local device address of one 4 KiB page
-    uint32_t lkey = 0;                      // CUDA local registration key; unused by Ascend UDMA
+    uint32_t lkey = 0;                      // CUDA RoCE registration key; zero for local NVMe and Ascend
 };
 struct RequestView {
     MFLASHKV_GM const IoRequest* items = nullptr;

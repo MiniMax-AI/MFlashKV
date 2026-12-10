@@ -62,8 +62,9 @@ struct RemoteNvme {
     uint64_t block_count = 0;
 };
 struct RemoteMemory {
+    // Queue, data and doorbell regions use CUDA addresses on local links and RNIC addresses on RoCE links.
     mflashkv_region sq{}, cq{}, data{}, sqdb{}, cqdb{};
-    uint64_t data_dma[kQueueDepth]{};
+    uint64_t data_dma[kQueueDepth]{}; // SSD DMA addresses of the target staging slots
     uint32_t buffer_kind = 0;
 };
 struct NicPeer {
@@ -101,6 +102,7 @@ struct LinkStateDevice {
     SubmitState submit{};
     uint32_t fault = 0;
 };
+enum class LinkTransport : uint32_t { None, RoCE, Local };
 struct DeviceLink : IoLinkDevice {
     uint64_t link_id = 0, timeout_ns = 0;
     // 1 when the GPU cannot flush GPUDirect RDMA writes to the owner (pre-Hopper):
@@ -110,6 +112,7 @@ struct DeviceLink : IoLinkDevice {
     LinkRemoteDevice remote{};
     LinkStateDevice state{};
     LinkStatistics statistics{};
+    LinkTransport transport = LinkTransport::RoCE;
 };
 
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };
@@ -128,8 +131,7 @@ struct LinkRemote {
     RemoteMemory memory{};
 };
 // Host descriptor, not a GPU object. Fields are inspectable but library-managed.
-// Explicit close is required; the context retains cleanup records on failures.
-// Each payload request supplies its own registered address and lkey.
+// Close explicitly. The RoCE context owns its links. A local link owns its target mappings.
 struct IoLink {
     IoContext* context = nullptr;
     uint64_t link_id = 0;
@@ -137,6 +139,7 @@ struct IoLink {
     LinkRemote remote{};
     DeviceLink* device = nullptr;
     detail::LinkResources* resources = nullptr; // implementation-owned identity
+    LinkTransport transport = LinkTransport::None;
     IoLink() = default;
     IoLink(const IoLink&) = delete;
     IoLink& operator=(const IoLink&) = delete;

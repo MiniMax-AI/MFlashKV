@@ -17,7 +17,7 @@ Both backends use the same batch descriptors in `mflashkv`. Each provides its ow
 
 | Backend | Transport | Host API |
 |---|---|---|
-| NVIDIA CUDA | RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
+| NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).

@@ -1,14 +1,25 @@
 #pragma once
 #include "mflashkv/cuda.hpp"
 #include <cuda.h>
+#include <vector>
+
+#ifndef MFLASHKV_CUDA_LOCAL_ONLY
 #include <infiniband/verbs.h>
 #include <doca_verbs.h>
 #include <memory>
 #include <string>
-#include <vector>
 #include <map>
+#endif
 
 namespace mflashkv::cuda::detail {
+cudaError_t configure_finish_kernels();
+bool cuda_process_exit_required(int error);
+int import_geometry(LinkRemoteDevice&, const mflashkv_endpoint&, uint32_t ssd_id, uint64_t first,
+                    uint64_t count);
+int import_slots(LinkRemoteDevice&, const mflashkv_endpoint&);
+int close_roce_link(IoLink*);
+int query_roce_link(const IoLink*, LinkLifecycle*);
+
 struct GpuAllocation {
     void* base = nullptr;
     void* address = nullptr;
@@ -30,13 +41,23 @@ struct LinkResources {
     doca_verbs_qp* qp = nullptr;
     doca_verbs_cq* cq = nullptr;
     NicPeer self{}, peer{};
-    std::vector<uintptr_t> mappings;
+    // RoCE links reference shared pages. Local links own the mapped ranges.
+    struct Mapping {
+        void* host;
+        uint32_t bytes;
+        bool registered;
+    };
+    std::vector<Mapping> mappings;
+
+    // Local links have no IoContext; retain the GPU and the target QID claim.
+    int gpu = 0, target_fd = -1;
 };
 struct BufferResources {
     ibv_mr* mr = nullptr;
 };
 } // namespace mflashkv::cuda::detail
 
+#ifndef MFLASHKV_CUDA_LOCAL_ONLY
 namespace mflashkv::cuda {
 struct IoContext {
     ContextOptions options{};
@@ -56,3 +77,4 @@ struct IoContext {
     std::vector<std::unique_ptr<detail::BufferResources>> buffers;
 };
 } // namespace mflashkv::cuda
+#endif

@@ -1,41 +1,12 @@
 #pragma once
 #include "rdma_queue.hpp"
+#include "queue.cuh"
 #include "mflashkv/batch.hpp"
 #include <doca_gpunetio_dev_verbs_qp.cuh>
 #include <doca_gpunetio_dev_verbs_cq.cuh>
 #include <cerrno>
 
 namespace mflashkv::cuda::detail {
-// Each CTA dedicates a warp to one link; its leader rings and retires NIC work.
-struct Lanes {
-    unsigned mask;
-    uint32_t rank, size, leader;
-};
-__device__ __forceinline__ Lanes group() {
-    uint32_t lane;
-    asm("mov.u32 %0, %%laneid;" : "=r"(lane));
-    const uint32_t size = blockDim.x >= 32 ? 32u : blockDim.x;
-    return {size == 32 ? 0xffffffffu : (1u << size) - 1u, lane, size, 0u};
-}
-__device__ __forceinline__ void sync(const Lanes& L) {
-    __syncwarp(L.mask);
-}
-// A broadcast is also a memory barrier among the lanes: the leader's queue
-// updates that precede it are visible to the others afterwards (a shuffle
-// alone orders execution, not memory).
-__device__ __forceinline__ int bcast(const Lanes& L, int v) {
-    sync(L);
-    return __shfl_sync(L.mask, v, L.leader);
-}
-__device__ __forceinline__ uint64_t bcast(const Lanes& L, uint64_t v) {
-    sync(L);
-    return __shfl_sync(L.mask, (unsigned long long)v, L.leader);
-}
-__device__ inline uint64_t now_ns() {
-    uint64_t v;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(v));
-    return v;
-}
 // IoLink stores native-order keys. DOCA may expect its caller to swap them.
 __device__ inline uint32_t doca_mkey(uint32_t key) {
 #if DOCA_GPUNETIO_VERBS_MKEY_SWAPPED == 1
@@ -181,7 +152,7 @@ __device__ inline int poll_one_cq(struct doca_gpu_dev_verbs_cq* cq) {
 // unbounded poll_cq helper is used. One CQE retires `wqes` SQ entries, or
 // everything posted when wqes is 0: the signaled WQE plus the unsignaled
 // ones posted before it (one RC QP completes in order).
-__device__ inline int finish(DeviceLink* q, const Lanes& L, uint32_t wqes = 0) {
+__device__ inline int poll_send_cq(DeviceLink* q, const Lanes& L, uint32_t wqes = 0) {
     int rc = 0;
     if (L.rank == 0) {
         // Poll at DOCA's own consumer index: cq_update_dbrec stores it back

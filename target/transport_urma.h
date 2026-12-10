@@ -85,11 +85,6 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     t->state=MFLASHKV_PREPARED;
     return 0;
 }
-static int transport_connect(struct kt_target *t,const struct mflashkv_endpoint *peer)
-{
-    /* URMA peer Jetty/import setup belongs to the userspace control plane. */
-    return -EOPNOTSUPP;
-}
 static int transport_stop(struct kt_target *t)
 {
     unsigned int i;

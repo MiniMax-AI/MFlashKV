@@ -27,8 +27,8 @@ __device__ inline void scatter_pages(DeviceLink* q, const Lanes& L, const IoRequ
 
 // On rejection no command or payload has been posted. Write block uniqueness is
 // a caller invariant. Each request's address and lkey refer to the same registration.
-__device__ inline bool submit_wave(DeviceLink* q, const Lanes& L, Operation op, const IoRequest* req,
-                                   uint32_t n, IoStatus* results) {
+__device__ inline bool post_roce(DeviceLink* q, const Lanes& L, Operation op, const IoRequest* req,
+                                   uint32_t n, IoStatus* results, uint32_t tail) {
     const bool write = op == Operation::Write;
     bool bad = false, contiguous = true;
     for (uint32_t i = L.rank; i < n; i += L.size) {
@@ -52,30 +52,15 @@ __device__ inline bool submit_wave(DeviceLink* q, const Lanes& L, Operation op, 
         enqueue(q, L, true, q->remote.memory.data, 0, req[0].address, req[0].lkey, n * kBlockBytes, false);
     else if (write)
         scatter_pages(q, L, req, 0, n, true);
-    const uint32_t lbas = kBlockBytes / nvme.lba_bytes;
-    const uint16_t cid = state.next_cid;
     for (uint32_t i = L.rank; i < n; i += L.size) {
-        nvme::Command cmd{};
-        nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, nvme::advance_cid(cid, i), nvme.nsid,
-                      q->remote.memory.data_dma[i], nvme.first_block + req[i].block_id, lbas);
-        q->local.storage->nvme_sq_staging[i] = cmd;
-        results[i] = {IoCode::Pending, 0, 0, 0};
+        q->local.storage->nvme_sq_staging[i] = block_command(q, op, i, req[i].block_id);
+        results[i] = {IoCode::Pending};
     }
-    const uint32_t tail = nvme::ring_advance(state.sq_tail, n, nvme.depth);
     if (!L.rank)
         q->local.storage->sq_doorbell_value = tail;
     sync(L);
     auto* sq = reinterpret_cast<unsigned char*>(q->local.storage->nvme_sq_staging);
     publish_nvme_sq(q, L, sq, n, first);
-    if (!L.rank) {
-        q->state.nvme.next_cid = nvme::advance_cid(cid, n);
-        q->state.nvme.sq_tail = tail;
-        q->state.submit = {n, cid, op, now_ns() + q->timeout_ns};
-        q->statistics.nvme_submitted += n;
-        ++q->statistics.sq_doorbells;
-        ++q->statistics.batches;
-    }
-    sync(L);
     return true;
 }
 
@@ -84,59 +69,9 @@ __device__ inline bool await_nic(DeviceLink* q, const Lanes& L, uint64_t deadlin
     do {
         if (bcast(L, now_ns()) > deadline)
             return false;
-        rc = finish(q, L);
+        rc = poll_send_cq(q, L);
     } while (rc == EBUSY);
     return rc == 0;
-}
-
-// Consume the valid prefix of this snapshot. CIDs, including wrapped ones,
-// identify request slots independently of completion order.
-__device__ inline bool consume_cq(DeviceLink* q, const Lanes& L, const SubmitState& wave, uint32_t* seen,
-                                  IoStatus* results, bool pipelined, uint32_t& completed, uint32_t& errors) {
-    auto& state = q->state.nvme;
-    const uint32_t depth = q->remote.nvme.depth, head = state.cq_head, phase = state.cq_phase;
-    const auto* snapshot = q->local.storage->nvme_cq_snapshot;
-    uint32_t advance = 0;
-    const uint32_t span = wave.count - completed;
-    for (uint32_t round = 0; round < span; round += L.size) {
-        const uint32_t pos = round + L.rank;
-        uint64_t cqe = 0;
-        if (pos < span)
-            cqe = *reinterpret_cast<const volatile uint64_t*>(reinterpret_cast<const char*>(snapshot + pos) +
-                                                              8);
-        const uint32_t status = cqe >> 48;
-        const unsigned live =
-            __ballot_sync(L.mask, pos < span && (status & 1) == (phase ^ (head + pos >= depth)));
-        const unsigned prefix = ~live ? __ffs(~live) - 1 : 32u;
-        const bool take = L.rank < prefix;
-        const uint32_t i = nvme::cid_slot(uint16_t(cqe >> 32), wave.base_cid);
-        bool bad =
-            take && (uint16_t(cqe >> 16) != q->remote.nvme.qid || uint16_t(cqe) >= depth || i >= wave.count);
-        if (take && !bad) {
-            const uint32_t bit = 1u << (i % 32);
-            bad = (atomicOr(&seen[i / 32], bit) & bit) != 0;
-        }
-        if (__any_sync(L.mask, bad))
-            return false;
-        if (take) {
-            if (status >> 1)
-                results[i] = {IoCode::NvmeError, uint8_t((status >> 9) & 7), uint8_t(status >> 1), 0};
-            else if (!pipelined)
-                results[i] = {IoCode::Success, 0, 0, 0};
-        }
-        errors += __popc(__ballot_sync(L.mask, take && (status >> 1)));
-        advance += prefix;
-        if (prefix < L.size)
-            break;
-    }
-    completed += advance;
-    sync(L);
-    if (!L.rank) {
-        state.cq_head = nvme::ring_advance(head, advance, depth);
-        state.cq_phase = phase ^ (head + advance >= depth);
-    }
-    sync(L);
-    return true;
 }
 
 __device__ inline bool ready(const uint32_t* seen, const IoStatus* results, uint32_t i) {
@@ -190,10 +125,8 @@ __device__ inline bool fetch_ready(DeviceLink* q, const Lanes& L, const SubmitSt
     return true;
 }
 
-enum class WaveResult { Success, NvmeError, TransportError };
-
 template <bool Pipelined>
-__device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const SubmitState& wave,
+__device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& L, const SubmitState& wave,
                                          const IoRequest* req, IoStatus* results, uint32_t* seen) {
     const bool read = wave.op == Operation::Read, pipelined = Pipelined && read;
     for (uint32_t i = L.rank; i < (wave.count + 31) / 32; i += L.size)
@@ -238,7 +171,13 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
             enqueue_mcst_dump(q, L);
         ring(q, L);
         if (!await_nic(q, L, wave.deadline_ns) ||
-            !consume_cq(q, L, wave, seen, results, pipelined, completed, errors))
+            !consume_cq(q, L, wave, seen, results, completed, errors, [&](uint32_t pos) {
+                const auto* entry = q->local.storage->nvme_cq_snapshot + pos;
+                return reinterpret_cast<const volatile uint64_t*>(entry)[1];
+            }, [&](uint32_t slot, bool success) {
+                if (success && !pipelined)
+                    results[slot] = {IoCode::Success};
+            }))
             return WaveResult::TransportError;
         if (pipelined && !fetch_ready(q, L, wave, req, results, seen))
             return WaveResult::TransportError;

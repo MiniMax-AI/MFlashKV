@@ -4,7 +4,7 @@ using namespace mflashkv;
 
 int main(int argc, char** argv) {
     if (argc != 7) {
-        std::fprintf(stderr, "Usage: write RUN_DIRECTORY GPU HCA GID_INDEX BLOCK_ID INPUT_FILE\n");
+        std::fprintf(stderr, "Usage: write RUN_DIRECTORY GPU HCA GID_INDEX BLOCK_ID INPUT_FILE\n       write --local GPU INDEX QID BLOCK_ID INPUT_FILE\n");
         return 2;
     }
     example::Session session;

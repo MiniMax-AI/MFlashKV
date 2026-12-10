@@ -271,4 +271,3 @@ static int transport_stop(struct kt_target *t)
     if(t->ibdev){ib_device_put(t->ibdev);t->ibdev=NULL;}
     return 0;
 }
-static bool transport_prepared(const struct kt_target *t) { return t->ibdev != NULL; }

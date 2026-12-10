@@ -70,23 +70,8 @@ static int cuda_failure(IoContext* c, cudaError_t e) {
     if (e == cudaErrorStreamCaptureUnsupported || e == cudaErrorStreamCaptureInvalidated)
         return -ECANCELED;
     c->closing = true;
-    switch (e) {
-    case cudaErrorIllegalAddress:
-    case cudaErrorAssert:
-    case cudaErrorLaunchFailure:
-    case cudaErrorLaunchTimeout:
-    case cudaErrorHardwareStackError:
-    case cudaErrorIllegalInstruction:
-    case cudaErrorMisalignedAddress:
-    case cudaErrorInvalidAddressSpace:
-    case cudaErrorInvalidPc:
-    case cudaErrorECCUncorrectable:
-    case cudaErrorContextIsDestroyed:
+    if (cuda_process_exit_required(e))
         c->process_exit_required = true;
-        break;
-    default:
-        break;
-    }
     (void)isolate_context(c);
     fprintf(stderr, "mflashkv CUDA: %s; resources retained%s\n", cudaGetErrorString(e),
             c->process_exit_required ? "; process exit required" : "; close the context");
@@ -152,11 +137,11 @@ static void* map_gpu(LinkResources* r, void* ptr, size_t bytes, bool mmio = fals
     r->mappings.reserve(r->mappings.size() + (end - begin) / 4096);
     uintptr_t first_gpu = 0;
     for (uintptr_t page = begin; page < end; page += 4096) {
+        void* host = reinterpret_cast<void*>(page);
         auto inserted = c->mappings.emplace(page, HostMapping{});
         auto& m = inserted.first->second;
         if (inserted.second) {
-            auto e = cudaHostRegister(reinterpret_cast<void*>(page), 4096,
-                                      cudaHostRegisterMapped | (mmio ? cudaHostRegisterIoMemory : 0));
+            auto e = cudaHostRegister(host, 4096, cudaHostRegisterMapped | (mmio ? cudaHostRegisterIoMemory : 0));
             if (e != cudaSuccess) {
                 c->mappings.erase(inserted.first);
                 checked(c, e);
@@ -166,9 +151,9 @@ static void* map_gpu(LinkResources* r, void* ptr, size_t bytes, bool mmio = fals
             require(m.mmio == mmio, EINVAL);
         // Record ownership before the next CUDA call, which can fail.
         ++m.references;
-        r->mappings.push_back(page);
+        r->mappings.push_back({host, 4096, true});
         if (!m.gpu)
-            checked(c, cudaHostGetDevicePointer(&m.gpu, reinterpret_cast<void*>(page), 0));
+            checked(c, cudaHostGetDevicePointer(&m.gpu, host, 0));
         const auto gpu = reinterpret_cast<uintptr_t>(m.gpu);
         if (page == begin)
             first_gpu = gpu;
@@ -181,12 +166,12 @@ static int release_link(LinkResources* r) {
     // Unmap before libmlx5 frees its backing pages. Shared pages stay mapped
     // until the last QP releases them. Each successful step commits immediately.
     while (!r->mappings.empty()) {
-        const uintptr_t page = r->mappings.back();
-        auto it = c->mappings.find(page);
+        void* host = r->mappings.back().host;
+        auto it = c->mappings.find(reinterpret_cast<uintptr_t>(host));
         if (it == c->mappings.end() || !it->second.references)
             return -EIO;
         if (it->second.references == 1) {
-            if (int rc = cuda_failure(c, cudaHostUnregister(reinterpret_cast<void*>(page))))
+            if (int rc = cuda_failure(c, cudaHostUnregister(host)))
                 return rc;
             c->mappings.erase(it);
         } else
@@ -349,40 +334,19 @@ static bool valid_region(const mflashkv_region& r, uint64_t minimum) {
 }
 static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
     const auto& e = options.endpoint;
-    if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) ||
-        !e.qpn || !e.qid || e.qid > MFLASHKV_QPS || !e.nsid || !valid_queue_depth(e.depth) ||
-        e.buffer_slots != e.depth ||
-        (e.lba_bytes != 512 && e.lba_bytes != 1024 && e.lba_bytes != 2048 && e.lba_bytes != 4096) ||
-        e.buffer_kind > MFLASHKV_BUFFER_HBM || !valid_region(e.sq, uint64_t(e.depth) * 64) ||
+    if (!mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !valid_region(e.sq, uint64_t(e.depth) * 64) ||
         !valid_region(e.cq, uint64_t(e.depth) * 16) || !valid_region(e.data, uint64_t(e.depth) * kBlockBytes) ||
         !valid_region(e.sqdb, 4) || !valid_region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
         return -EINVAL;
-    const uint64_t total = e.ns_blocks / (kBlockBytes / e.lba_bytes);
-    if (options.first_block >= total || options.block_count > total - options.first_block)
-        return -EINVAL;
-    auto& n = q.remote.nvme;
-    n = {options.ssd_id,
-         e.nsid,
-         e.qid,
-         e.lba_bytes,
-         e.ns_blocks,
-         e.depth,
-         e.buffer_slots,
-         options.first_block,
-         options.block_count ? options.block_count : total - options.first_block};
+    if (int rc = import_geometry(q.remote, e, options.ssd_id, options.first_block, options.block_count))
+        return rc;
     auto& m = q.remote.memory;
     m.sq = e.sq;
     m.cq = e.cq;
     m.data = e.data;
     m.sqdb = e.sqdb;
     m.cqdb = e.cqdb;
-    m.buffer_kind = e.buffer_kind;
-    for (uint32_t i = 0; i < e.depth; ++i) {
-        if (!e.data_dma[i] || (e.data_dma[i] & 4095))
-            return -EINVAL;
-        m.data_dma[i] = e.data_dma[i];
-    }
-    return 0;
+    return import_slots(q.remote, e);
 }
 } // namespace mflashkv::cuda::detail
 
@@ -472,6 +436,8 @@ int create_context(const ContextOptions& options, IoContext** out) {
         int major = 0;
         detail::checked(c, cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, options.gpu));
         detail::require(major >= 7, ENOTSUP);
+        if (major >= 9)
+            detail::checked(c, detail::configure_finish_kernels());
         int ordering = 0;
         detail::require(cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
                                              options.gpu) == CUDA_SUCCESS);
@@ -517,11 +483,12 @@ int create_context(const ContextOptions& options, IoContext** out) {
     return 0;
 }
 int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashkv_endpoint* peer) {
-    if (!c || !link || !peer || link->resources || link->context)
+    if (!c || !link || !peer || link->transport != LinkTransport::None)
         return -EINVAL;
     if (c->closing)
         return -ESHUTDOWN;
     DeviceLink initial{};
+    initial.transport = LinkTransport::RoCE;
     if (int rc = detail::import_endpoint(options, initial))
         return rc;
     for (const auto& r : c->links)
@@ -561,13 +528,15 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         initial.link_id = r->id;
         initial.timeout_ns = c->options.timeout_ns;
         initial.mcst = c->mcst ? 1u : 0u;
-        initial.local = {static_cast<LocalStorage*>(r->storage.address), r->storage_mr->lkey};
+        initial.local.storage = static_cast<LocalStorage*>(r->storage.address);
+        initial.local.lkey = r->storage_mr->lkey;
         initial.remote.connection = static_cast<detail::RdmaQueue*>(r->backend.address);
         detail::checked(c, cudaMalloc(&r->device, sizeof(DeviceLink)));
         detail::checked(c, cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         // The caller can launch the first batch on a nonblocking stream.
         detail::checked(c, cudaStreamSynchronize(nullptr));
         r->lifecycle = LinkLifecycle::Prepared;
+        link->transport = initial.transport;
         link->context = c;
         link->resources = r;
         link->link_id = r->id;
@@ -601,23 +570,13 @@ int activate_link(IoLink* link) {
     link->resources->lifecycle = LinkLifecycle::Ready;
     return 0;
 }
-int query_link_state(const IoLink* link, LinkLifecycle* out) {
-    if (!link || !out)
-        return -EINVAL;
-    if (!link->context && !link->resources) {
-        *out = LinkLifecycle::Empty;
-        return 0;
-    }
-    if (!detail::known_link(link->context, link->resources))
+int detail::query_roce_link(const IoLink* link, LinkLifecycle* out) {
+    if (!known_link(link->context, link->resources))
         return -EINVAL;
     *out = link->context->closing ? LinkLifecycle::RecoveryRequired : link->resources->lifecycle;
     return 0;
 }
-int close_link(IoLink* link) {
-    if (!link)
-        return -EINVAL;
-    if (!link->resources && !link->context)
-        return 0;
+int detail::close_roce_link(IoLink* link) {
     auto* c = link->context;
     auto* r = link->resources;
     if (!detail::known_link(c, r))
@@ -637,9 +596,10 @@ int close_link(IoLink* link) {
         return rc;
     c->links.erase(
         std::find_if(c->links.begin(), c->links.end(), [r](const auto& p) { return p.get() == r; }));
+    link->transport = LinkTransport::None;
+    link->device = nullptr;
     link->context = nullptr;
     link->resources = nullptr;
-    link->device = nullptr;
     link->local = {};
     link->remote = {};
     link->link_id = 0;

@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#include "mflashkv/target_uapi.h"
+#include "mflashkv/local_uapi.h"
 
 static volatile sig_atomic_t stopping;
 static void stop_signal(int signal) { (void)signal; stopping=1; }
@@ -19,6 +19,27 @@ static bool cuda_ok(CUresult status,const char *operation)
     if(status==CUDA_SUCCESS)return true;
     cuGetErrorName(status,&name);
     fprintf(stderr,"%s: %s\n",operation,name);return false;
+}
+static bool bind_hbm(int fd,CUdevice gpu,CUdeviceptr buffer,struct mflashkv_hbm_request request)
+{
+    struct mflashkv_local_hbm h={.target=request};
+    CUipcMemHandle ipc;
+    CUuuid uuid;
+    CUresult exported=cuIpcGetMemHandle(&ipc,buffer);
+    int rc;
+    _Static_assert(sizeof(uuid)==sizeof(h.ipc.gpu_uuid),"CUDA UUID size");
+    _Static_assert(sizeof(ipc)==sizeof(h.ipc.ipc_handle),"CUDA IPC handle size");
+    if(exported==CUDA_ERROR_NOT_SUPPORTED) {
+        /* A DMA-BUF alone is sufficient for a RoCE QID. */
+        rc=ioctl(fd,MFLASHKV_SET_HBM,&request);
+    } else {
+        if(!cuda_ok(exported,"export local queues and slots") ||
+           !cuda_ok(cuDeviceGetUuid(&uuid,gpu),"get GPU UUID"))return false;
+        memcpy(h.ipc.gpu_uuid,&uuid,sizeof(uuid));memcpy(h.ipc.ipc_handle,&ipc,sizeof(ipc));
+        rc=ioctl(fd,MFLASHKV_LOCAL_SET_HBM,&h);
+    }
+    if(rc)perror("bind HBM");
+    return rc==0;
 }
 static int number(const char *text,int maximum)
 {
@@ -37,9 +58,12 @@ int main(int argc,char **argv)
     bool selected[MFLASHKV_QPS]={},bound=false,probe;
     int gpu,index=0,fd=-1,export_fd=-1,supported=0,result=1;
     unsigned int i,count=0,sync=1;
-    unsigned long long export_flags=CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
+    unsigned long long export_flags=0;
     struct sigaction action={};
     struct mflashkv_request request={};
+#if CUDA_VERSION >= 12080
+    export_flags=CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
+#endif
     if(argc<3) {
         fprintf(stderr,"target_hbm GPU INDEX [QID ...] | target_hbm probe GPU\n");
         return 2;
@@ -90,7 +114,7 @@ int main(int argc,char **argv)
         if(!cuda_ok(exported,"export GPU DMA-BUF"))goto cleanup;
         if(!probe) {
             h.dma_buf_fd=export_fd;
-            if(ioctl(fd,MFLASHKV_SET_HBM,&h)){perror("MFLASHKV_SET_HBM");goto cleanup;}
+            if(!bind_hbm(fd,device,buffers[i],h))goto cleanup;
             bound=true;
         }
         close(export_fd);export_fd=-1;++count;

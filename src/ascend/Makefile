@@ -17,8 +17,16 @@ HOST_OBJ := $(addprefix $(BUILD)/,queue_host.o urma_host.o link.o)
 PUBLIC := $(addprefix $(ROOT)/include/mflashkv/,ascend.hpp batch.hpp nvme.hpp urma_uapi.h target_uapi.h)
 EXAMPLES := $(ROOT)/examples/ascend
 
-.PHONY: all
+.PHONY: all check-deps
 all: $(LIB) $(BUILD)/read $(BUILD)/write
+
+check-deps:
+	@check() { test -f "$$2" || { printf 'Missing %s; check %s\n' "$$2" "$$1" >&2; exit 1; }; }; \
+	check SHMEM_SRC "$(SHMEM_SRC)/src/device/gm2gm/engine/shmemi_device_udma.h"; \
+	check SHMEM_PREFIX "$(SHMEM_PREFIX)/lib/libshmem.so"; \
+	for h in hccp_ctx.h hccp_async.h hccp_async_ctx.h; do check HCCP_INCLUDE "$(HCCP_INCLUDE)/$$h"; done
+
+$(BUILD)/queue_udma.o $(HOST_OBJ): | check-deps
 
 $(BUILD):
 	mkdir -p $@

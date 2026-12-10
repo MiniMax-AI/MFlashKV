@@ -7,7 +7,11 @@ ARCH ?= sm_90
 DEPTH ?= 2048
 empty :=
 space := $(empty) $(empty)
-BUILD ?= $(ROOT)/build/cuda/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
+ifeq ($(origin BUILD),undefined)
+BUILD := $(ROOT)/build/$(if $(filter 1,$(LOCAL_ONLY)),cuda-local,cuda)/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
+else ifeq ($(LOCAL_ONLY),1)
+override BUILD := $(BUILD)/cuda-local
+endif
 # Honor caller overrides while using g++ for the default C++ compiler.
 ifeq ($(origin CXX),default)
 CXX := g++
@@ -15,18 +19,25 @@ endif
 CXX ?= g++
 NVCC := $(CUDA)/bin/nvcc
 # Keep the public layout and SDK headers in sync with every caller.
-override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include -I$(DOCA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH) \
-	-DDOCA_ALLOW_EXPERIMENTAL_API
+override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
 # Include native code for each requested architecture and PTX for the first.
 PTX := $(patsubst sm_%,compute_%,$(firstword $(ARCH)))
 GENCODE := $(foreach sm,$(ARCH),-gencode arch=$(patsubst sm_%,compute_%,$(sm)),code=$(sm))
-NVFLAGS := -std=c++17 -O2 $(GENCODE) -gencode arch=$(PTX),code=$(PTX) -ccbin $(CXX) -DDOCA_GPUNETIO_VERBS_ENABLE_DEBUG=1 -Xcompiler=-Wall,-Wextra,-fPIC
+NVFLAGS := -std=c++17 -O2 $(GENCODE) -gencode arch=$(PTX),code=$(PTX) -ccbin $(CXX) -Xcompiler=-Wall,-Wextra,-fPIC
 CUDA_LDFLAGS := -L$(CUDA)/lib64 -L$(CUDA)/lib64/stubs -Wl,-rpath,$(CUDA)/lib64
 CUDA_LIBS := -lcudart
 DOCA_LDFLAGS := -L$(DOCA)/lib/x86_64-linux-gnu -Wl,-rpath,$(DOCA)/lib/x86_64-linux-gnu
-HOST_LIBS := $(DOCA_LDFLAGS) -ldoca_verbs -ldoca_common -libverbs -lmlx5 -lcuda
-OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
+HOST_LIBS := -lcuda
+OBJECTS := $(BUILD)/batch_kernels.o $(BUILD)/local_host.o
+ifeq ($(LOCAL_ONLY),1)
+override CPPFLAGS += -DMFLASHKV_CUDA_LOCAL_ONLY
+else
+override CPPFLAGS += -I$(DOCA)/include -DDOCA_ALLOW_EXPERIMENTAL_API
+NVFLAGS += -DDOCA_GPUNETIO_VERBS_ENABLE_DEBUG=1
+HOST_LIBS += $(DOCA_LDFLAGS) -ldoca_verbs -ldoca_common -libverbs -lmlx5
+OBJECTS += $(BUILD)/host.o
+endif
 
 EXAMPLES := $(addprefix $(BUILD)/,read write)
 

@@ -46,14 +46,9 @@ struct Session {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
 
-    // Both commands start with RUN_DIRECTORY GPU HCA GID_INDEX BLOCK_ID.
-    void open(char** argv) {
+#ifndef MFLASHKV_CUDA_LOCAL_ONLY
+    void open_roce(char** argv) {
         const std::string dir = argv[1];
-        uint64_t block_id;
-        const char* end = argv[5] + std::strlen(argv[5]);
-        const auto parsed = std::from_chars(argv[5], end, block_id);
-        if (parsed.ec != std::errc{} || parsed.ptr != end)
-            throw std::runtime_error("BLOCK_ID must be an unsigned decimal block number");
         io::ContextOptions options;
         options.gpu = std::stoi(argv[2]);
         options.hca = argv[3];
@@ -74,8 +69,36 @@ struct Session {
 
         check(cudaMalloc(&page, kBlockBytes));
         check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+    }
+#endif
+
+    template <class T> static T number(const char* text) {
+        const char* end = text + std::strlen(text);
+        T value;
+        const auto parsed = std::from_chars(text, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::runtime_error(std::string("Invalid decimal number: ") + text);
+        return value;
+    }
+
+    void open(char** argv) {
+        const auto block_id = number<uint64_t>(argv[5]);
+        if (std::strcmp(argv[1], "--local") == 0) {
+            io::LocalLinkOptions options;
+            options.gpu = number<int>(argv[2]);
+            options.index = number<uint32_t>(argv[3]);
+            options.qid = number<uint32_t>(argv[4]);
+            check(io::open_local_link(options, &link), "open_local_link");
+            check(cudaMalloc(&page, kBlockBytes));
+        } else {
+#ifdef MFLASHKV_CUDA_LOCAL_ONLY
+            throw std::runtime_error("Use --local with the local-only build");
+#else
+            open_roce(argv);
+#endif
+        }
         check(cudaMalloc(&device, sizeof(Input)));
-        input.request = {block_id, buffer.view.address, buffer.view.lkey};
+        input.request = {block_id, page, buffer.view.lkey};
         input.count = 1;
         input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -102,9 +125,15 @@ struct Session {
             exit_code = 1;
         if (graph && cudaGraphDestroy(graph) != cudaSuccess)
             exit_code = 1;
-        // Isolate the QP and release its registrations before freeing caller memory.
-        if (int rc = io::close_context(&context)) {
-            std::fprintf(stderr, "close_context: %s\n", std::strerror(-rc));
+        int rc;
+#ifndef MFLASHKV_CUDA_LOCAL_ONLY
+        if (context)
+            rc = io::close_context(&context);
+        else
+#endif
+            rc = io::close_link(&link);
+        if (rc) {
+            std::fprintf(stderr, "close: %s\n", std::strerror(-rc));
             return 1;
         }
         if (stream && cudaStreamDestroy(stream) != cudaSuccess)
