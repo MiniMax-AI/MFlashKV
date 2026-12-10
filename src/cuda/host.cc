@@ -435,12 +435,16 @@ int create_context(const ContextOptions& options, IoContext** out) {
     try {
         int major = 0;
         detail::checked(c, cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, options.gpu));
-        detail::require(major >= 9, ENOTSUP);
-        detail::checked(c, detail::configure_finish_kernels());
+        detail::require(major >= 7, ENOTSUP);
+        if (major >= 9)
+            detail::checked(c, detail::configure_finish_kernels());
         int ordering = 0;
         detail::require(cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING,
                                              options.gpu) == CUDA_SUCCESS);
-        detail::require(ordering >= CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER, ENOTSUP);
+        // Hopper and newer flush GPUDirect RDMA writes to the owner. Pre-Hopper GPUs
+        // cannot, so the kernel posts a Dump WQE after every RDMA Read it consumes
+        // (DOCA GPUNetIO software MCST) instead of rejecting the device.
+        c->mcst = !(major >= 9 && ordering >= CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER);
         int count = 0;
         auto** list = ibv_get_device_list(&count);
         detail::require(list);
@@ -523,6 +527,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         detail::checked(c, cudaMemcpy(r->backend.address, &backend, sizeof(backend), cudaMemcpyHostToDevice));
         initial.link_id = r->id;
         initial.timeout_ns = c->options.timeout_ns;
+        initial.mcst = c->mcst ? 1u : 0u;
         initial.local.storage = static_cast<LocalStorage*>(r->storage.address);
         initial.local.lkey = r->storage_mr->lkey;
         initial.remote.connection = static_cast<detail::RdmaQueue*>(r->backend.address);

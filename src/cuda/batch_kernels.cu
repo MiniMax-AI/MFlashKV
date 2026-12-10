@@ -3,6 +3,7 @@
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
 #include "batch.cuh"
 #endif
+#include <atomic>
 #include <cuda_runtime.h>
 
 namespace mflashkv::cuda {
@@ -118,6 +119,60 @@ int launch_status(cudaError_t e) {
         return -ECANCELED;
     return -EIO;
 }
+
+// Cache GPU compute capability across calls: homogeneous hosts take a single
+// atomic load without invoking CUDA APIs; mixed hosts look up per-device cache.
+cudaError_t current_device_is_hopper(bool& hopper) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> mode_cache{0}; // 0=uninit, 1=all <9, 2=all >=9, 3=mixed
+    static std::atomic<int> per_dev_major[kMaxCachedDevices]{};
+
+    int mode = mode_cache.load(std::memory_order_acquire);
+    if (mode == 1 || mode == 2) {
+        hopper = (mode == 2);
+        return cudaSuccess;
+    }
+    if (mode == 0) {
+        int count = 0;
+        if (auto e = cudaGetDeviceCount(&count); e != cudaSuccess)
+            return e;
+        bool any_hopper = false, any_pre = false;
+        for (int i = 0; i < count; ++i) {
+            int major = 0;
+            if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, i);
+                e != cudaSuccess)
+                return e;
+            if (i < kMaxCachedDevices)
+                per_dev_major[i].store(major, std::memory_order_relaxed);
+            if (major >= 9)
+                any_hopper = true;
+            else
+                any_pre = true;
+        }
+        if (count > 0) {
+            mode = (any_hopper && any_pre) ? 3 : (any_hopper ? 2 : 1);
+            mode_cache.store(mode, std::memory_order_release);
+            if (mode != 3) {
+                hopper = (mode == 2);
+                return cudaSuccess;
+            }
+        }
+    }
+    int dev = 0, major = 0;
+    if (auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    if (dev >= 0 && dev < kMaxCachedDevices)
+        major = per_dev_major[dev].load(std::memory_order_relaxed);
+    if (!major) {
+        if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            e != cudaSuccess)
+            return e;
+        if (dev >= 0 && dev < kMaxCachedDevices)
+            per_dev_major[dev].store(major, std::memory_order_relaxed);
+    }
+    hopper = (major >= 9);
+    return cudaSuccess;
+}
 } // namespace
 
 namespace detail {
@@ -142,18 +197,17 @@ int submit_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Oper
 int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, ReadPolicy policy) {
     if (!n)
         return 0;
-    if (!batches)
+    if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
-    switch (policy) {
-    case ReadPolicy::Fused:
-        finish<false><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
-        break;
-    case ReadPolicy::Pipelined:
-        finish<true><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
-        break;
-    default:
-        return -EINVAL;
-    }
+    bool hopper = false;
+    if (auto e = current_device_is_hopper(hopper); e != cudaSuccess)
+        return launch_status(e);
+    const unsigned threads = detail::kFinishThreads;
+    const size_t smem = hopper ? sizeof(detail::LocalReadScratch) : 0u;
+    if (policy == ReadPolicy::Fused)
+        finish<false><<<n, threads, smem, stream>>>(batches);
+    else
+        finish<true><<<n, threads, smem, stream>>>(batches);
     return launch_status(cudaGetLastError());
 }
 } // namespace mflashkv::cuda

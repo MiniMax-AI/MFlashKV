@@ -129,10 +129,12 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         return rc;
     if (int rc = detail::cuda_error(cudaGetDeviceProperties(&gpu, o.gpu)))
         return rc;
-    if (gpu.major < 9)
+    if (gpu.major < 7)
         return -ENOTSUP;
-    if (int rc = detail::cuda_error(detail::configure_finish_kernels()))
-        return rc;
+    if (gpu.major >= 9) {
+        if (int rc = detail::cuda_error(detail::configure_finish_kernels()))
+            return rc;
+    }
     try {
         auto owner = std::make_unique<detail::LinkResources>();
         auto* r = owner.get();
@@ -159,8 +161,13 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         if (initial.remote.memory.buffer_kind == MFLASHKV_BUFFER_HBM) {
             if (memcmp(gpu.uuid.bytes, claim.ipc.gpu_uuid, sizeof(gpu.uuid.bytes)))
                 throw -EXDEV;
-            if (gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
-                throw -ENOTSUP;
+            if (gpu.major >= 9) {
+                if (gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
+                    throw -ENOTSUP;
+            } else {
+                // Pre-Hopper GPUs lack GPUDirect RDMA write ordering; enable device-side MCST.
+                initial.mcst = 1u;
+            }
         }
         // A claim consumes the QID. Only the successful claim owns the current slot addresses.
         if (ioctl(r->target_fd, MFLASHKV_LOCAL_CLAIM, &claim))

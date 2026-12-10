@@ -2,6 +2,16 @@
 #include "queue.cuh"
 
 namespace mflashkv::cuda::detail {
+inline constexpr unsigned kLocalReadWarps = 16;
+inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
+
+struct LocalReadScratch {
+    alignas(128) uint8_t pages[kLocalReadWarps][kBlockBytes];
+    uint64_t barriers[kLocalReadWarps];
+    uint32_t slots[32], count, completed;
+    const IoRequest* requests;
+};
+
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
     return reinterpret_cast<uint8_t*>(q->remote.memory.data.addr) + slot * kBlockBytes;
 }
@@ -47,16 +57,9 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
     return true;
 }
 
-inline constexpr unsigned kLocalReadWarps = 16;
-inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
-
-struct LocalReadScratch {
-    alignas(128) uint8_t pages[kLocalReadWarps][kBlockBytes];
-    uint64_t barriers[kLocalReadWarps];
-    uint32_t slots[32], count, completed;
-    const IoRequest* requests;
-};
-
+// Hopper+ (sm_90+) uses TMA/mbarrier PTX and dynamic LocalReadScratch.
+// Pre-Hopper (< sm_90) uses the isolated path in local_nvme_mcst.cuh.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ inline LocalReadScratch& local_read_scratch() {
     extern __shared__ LocalReadScratch scratch[];
     return scratch[0];
@@ -190,4 +193,9 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
     sync(lanes);
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
+#endif
 } // namespace mflashkv::cuda::detail
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#include "local_nvme_mcst.cuh"
+#endif
