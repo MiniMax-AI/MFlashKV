@@ -74,8 +74,10 @@ __device__ inline bool consume_cq(DeviceLink* q, const Lanes& L, const SubmitSta
             const uint32_t bit = 1u << (i % 32);
             bad = (atomicOr(&seen[i / 32], bit) & bit) != 0;
         }
-        if (__any_sync(L.mask, bad))
+        if (__any_sync(L.mask, bad)) {
+            sync(L);
             return false;
+        }
         if (take && (status >> 1))
             results[i] = {IoCode::NvmeError, uint8_t((status >> 9) & 7), uint8_t(status >> 1), 0};
         on_success(i, take && !(status >> 1));
