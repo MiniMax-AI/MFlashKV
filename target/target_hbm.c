@@ -73,7 +73,6 @@ int main(int argc,char **argv)
     if(gpu<0 || (probe && argc!=3))return 2;
     if(!probe) {
         index=number(argv[2],MFLASHKV_MAX_TARGETS-1);if(index<0)return 2;
-        if(argc==3)for(i=0;i<MFLASHKV_QPS;i++)selected[i]=true;
         for(int n=3;n<argc;n++) {
             int qid=number(argv[n],MFLASHKV_QPS);
             if(qid<=0 || selected[qid-1])return 2;
@@ -91,6 +90,15 @@ int main(int argc,char **argv)
     if(!probe) {
         fd=open(getenv("MFLASHKV_TARGET_DEVICE")?getenv("MFLASHKV_TARGET_DEVICE"):"/dev/mflashkv_target",O_RDWR|O_CLOEXEC);
         if(fd<0){perror("open target");goto cleanup;}
+        if(argc==3) {
+            request.index=index;request.qid=1;
+            if(ioctl(fd,MFLASHKV_QUERY,&request)){perror("query target queues");goto cleanup;}
+            if(!request.initialized_qps || request.initialized_qps>MFLASHKV_QPS) {
+                fprintf(stderr,"invalid initialized queue count: %u\n",request.initialized_qps);
+                goto cleanup;
+            }
+            for(i=0;i<request.initialized_qps;i++)selected[i]=true;
+        }
     }
     for(i=0;i<MFLASHKV_QPS;i++)if(selected[i]) {
         struct mflashkv_hbm_request h={.index=index,.qid=i+1};
