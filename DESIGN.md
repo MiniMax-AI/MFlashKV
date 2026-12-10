@@ -13,11 +13,26 @@ Wave scheduling stays on the accelerator. Updating the requests and counts in de
 
 ## Backends
 
-Both backends use the same batch descriptors in `mflashkv`. Each provides its own link setup and runs submit and finish on its native stream.
+All backends use the same batch descriptors in `mflashkv`. Each provides its own link setup and runs submit and finish on its native stream.
 
 | Backend | Transport | Host API |
 |---|---|---|
 | NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
+| NVIDIA CUDA on AWS EFA | SRD to a userspace target on the SSD host | [mflashkv::efa](include/mflashkv/efa.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).
+
+## AWS EFA
+
+The EFA backend keeps the same contract (GPU-initiated I/O, CUDA Graph replay, one warp per link) but EFA differs from RoCE RC in three ways that shape the protocol. The wire format is in [efa_uapi.h](include/mflashkv/efa_uapi.h).
+
+**No MRs over NVMe BAR space on current EC2 instances.** By EC2 system design (not an EFA limitation), current instances do not allow EFA to register MRs over NVMe BAR space, so the initiator cannot RDMA-write the controller's doorbells. The [userspace target](target/efa/mflashkv_efa_target.c) owns the unbound controller through sysfs `resource0` and keeps its queues and 4 KiB data slots in hugepages. One relay thread per target forwards commands to the SQ, rings the doorbells and owns the CQ. It never copies payload.
+
+**SRD is unordered.** Instead of SQEs plus a separate tail write (which SRD can deliver first), each wave writes one 64-byte *command record* per request into a command ring in target DRAM: the NVMe SQE, with the completion route (initiator address, key, data slot) in fields a 4 KiB read or write without metadata does not use, and a second copy of the CID in CDW15. The relay forwards records in order once both CID copies match the expected CID (CIDs advance modulo 65535, and unwritten entries hold 0xffff), clears the route fields and rings the SQ doorbell. A wave is one RDMA write (two at the ring wrap) and needs no fence. Write payload is pushed into the target slots and drained before its records are posted.
+
+**Completions are pushed.** When the relay sees an NVMe completion, it posts an RDMA write with immediate data (`cid | status << 16`) to the command's route: the 4 KiB slot straight into the caller's buffer for a successful read, 4 bytes otherwise. Both QPs use `EFADV_QP_FLAGS_UNSOLICITED_WRITE_RECV`, so no receive buffers are posted. Write-with-immediate places the data before its completion, so `finish` only polls a receive CQ in local GPU memory; it never reads remote memory. The relay then rings the CQ head doorbell locally.
+
+**No GPUNetIO.** The GPU builds `efa_io_tx_wqe` entries itself and writes them to the send queue's low-latency queue (LLQ) in the EFA BAR, mapped with `cudaHostRegisterIoMemory`. This needs root and is a known design problem of this prototype, not the intended long-term approach. Both CQs live in GPU memory (`EFADV_CQ_INIT_FLAGS_EXT_MEM_DMABUF`). Every WQE is signaled and gets its own doorbell: in our prototype, batching several GPU-written WQEs behind one doorbell stalled the queue. We have not root-caused this and it may be a bug in our WQE construction.
+
+Each link has its own SRD QP and pair of GPU CQs; links can be spread over several local EFA NICs by creating one context per NIC. A target uses one SRD QP for all of its queues and an address handle per initiator. Sharing initiator QPs across links (one QP per peer, address handles per WQE) is future work.

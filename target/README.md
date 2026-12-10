@@ -2,7 +2,7 @@
 
 The `mflashkv_target.ko` module manages the NVMe controller directly and needs exclusive access to an offline device. Before takeover, run `getconf PAGESIZE` on the SSD host and confirm it reports 4096. Verify the PCI bus, device and function (BDF), serial number and all namespaces on the controller. Check for active mounts, swap and other users, and record the native driver binding. Unbinding the native driver removes filesystem access through this controller. For the effects of takeover, writes and driver restoration, see [SSD access while the target module is active](../README.md#ssd-access-while-the-target-module-is-active).
 
-The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda) and [Ascend](../README.md#ascend) examples.
+The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda), [Ascend](../README.md#ascend) and [AWS EFA](../README.md#cuda-on-aws-efa) examples.
 
 ## Shared controller parameters
 
@@ -56,3 +56,22 @@ Build against the UBCORE and UDMA headers and symbols from the running kernel. C
 Export each QID to a new file with `target/target_ctl prepare-urma INDEX QID endpoint.bin`. The endpoint carries NVMe geometry, SSD DMA addresses and a UDMA segment EID, extent, token ID and token value. If the file write fails after the queue is prepared, stop and reinitialize the target before preparing that QID again. [URMA endpoint format](../include/mflashkv/urma_uapi.h)
 
 The driver registers the DRAM buffers and `pci_iomap` mappings with UBCORE `non_pin=1` and a kernel context. SQ and payload segments allow reads and writes. CQ allows reads. Each doorbell has a logical extent of four bytes and allows reads and writes. **The hardware grant covers an entire page, including adjacent doorbells.** Give these tokens only to the trusted queue owner. STOP revokes segments before freeing queues or unmapping BAR. If revocation fails, the mappings stay live for recovery.
+
+## AWS EFA (userspace target)
+
+Current EC2 instances do not allow EFA to register MRs over NVMe BAR space (an EC2 system design choice, not an EFA limitation), so the experimental EFA backend uses [`target/efa/mflashkv_efa_target`](efa/mflashkv_efa_target.c) instead of the kernel module. Build it with `make target-efa`. Run it as root on an unbound controller:
+
+```sh
+sudo target/efa/mflashkv_efa_target BDF SERIAL EFA_DEVICE RUN_DIRECTORY [-q QUEUES] [-d DEPTH] [-c RELAY_CPU]
+```
+
+| Option | Behavior |
+|---|---|
+| `BDF`, `SERIAL` | The controller must have no driver bound; the serial is checked against Identify Controller. Any vendor is accepted. NSID 1 is used. |
+| `-q` | NVMe I/O queue pairs (QIDs 1..N, default 1). Each gets `target.q<QID>.bin` (and `target.bin` for QID 1). |
+| `-d` | Queue depth, a power of two from 128 to 2048, capped by the controller's MQES (default 2048). EC2 instance-store SSDs report 128. |
+| `-c` | CPU for the doorbell relay thread (default unpinned). Pin it to a core near the SSD. |
+
+Queues, the command ring and data slots live in 2 MiB hugepages (reserve two per queue plus one). The target uses physical addresses from `/proc/self/pagemap` as NVMe DMA addresses, so it requires a host without a guest IOMMU (EC2 Nitro instances qualify). All queues share one SRD QP and one relay thread, which forwards command records to the NVMe SQ and pushes completions (read data included) back to the initiator with RDMA write-with-immediate. The target creates an address handle for each initiator when its `peer.q<QID>.bin` (or `peer.bin`) file appears in the run directory. Endpoint files are written with mode 0600 and contain access keys. Each queue is probed with a read before it is exported, because in our testing a freshly enabled instance-store controller sometimes rejected the first read. Run one target per SSD, each on the EFA device closest to it, to scale across SSDs.
+
+Stop with SIGINT or SIGTERM. The target deletes its I/O queues, shuts the controller down and prints how many doorbells it relayed. Rebind the native driver afterwards.

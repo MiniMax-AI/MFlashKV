@@ -15,6 +15,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | A GPU warp drives a local NVMe queue or a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
+| [NVIDIA CUDA on AWS EFA](#cuda-on-aws-efa) | A GPU warp drives an EFA SRD queue pair directly (LLQ writes and doorbells from the GPU); a userspace target pushes completions and read data back with RDMA write-with-immediate. | [Batch descriptors](include/mflashkv/batch.hpp), [EFA API](include/mflashkv/efa.hpp) |
 
 The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
@@ -37,6 +38,8 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (local uses the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
+| CUDA initiator for AWS EFA (experimental) | Linux x86-64, Hopper or newer GPU, AWS EFA with RDMA read and write (for example p5/p5en), C++17, CUDA Toolkit, rdma-core with `efadv` external-memory (DMA-BUF) CQs (tested: EFA installer 1.51, rdma-core 65, efa driver 3.3.1, NVIDIA driver 595, CUDA 13), root or `CAP_SYS_ADMIN` to map the EFA BAR into the GPU | `make -j efa DEPTH=128` |
+| SSD target for AWS EFA (experimental) | Linux x86-64, rdma-core with `efadv`, 2 MiB hugepages, root, no guest IOMMU | `make target-efa` |
 
 ## Examples
 
@@ -145,6 +148,31 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
    ```bash
    run_block build/ascend/write input.bin
    ```
+
+### CUDA on AWS EFA
+
+**Experimental prototype.** It requires root on both sides (see below) and is not a supported deployment model. Current EC2 instances do not allow EFA to register memory regions over NVMe BAR space (an EC2 system design choice, not an EFA limitation), so the EFA backend pairs with a small userspace target, [`target/efa`](target/efa/mflashkv_efa_target.c), instead of `mflashkv_target.ko`. The [read](examples/efa/read.cc), [write](examples/efa/write.cc) and [bench](examples/efa/bench.cc) examples run CUDA Graphs against it. EC2 instance-store SSDs report 128 entries per queue, so use several queues per SSD (`-q`) rather than a deeper one. [Transport design](DESIGN.md#aws-efa)
+
+1. On the SSD host, unbind the offline controller from `nvme`, reserve hugepages and start the target with its EFA device. It writes `$RUN_DIRECTORY/target.bin`; copy that file to the initiator.
+
+   ```sh
+   make target-efa
+   echo "$SSD_BDF" | sudo tee /sys/bus/pci/devices/"$SSD_BDF"/driver/unbind
+   sudo sysctl vm.nr_hugepages=64
+   sudo target/efa/mflashkv_efa_target "$SSD_BDF" "$SSD_SERIAL" "$TARGET_EFA" "$RUN_DIRECTORY" -d 128 -c "$RELAY_CPU"
+   ```
+
+2. On the initiator, run an example as root with a GPU and an EFA device on the same PCIe switch. It writes `$RUN_DIRECTORY/peer.bin` and waits; copy that file to the target's run directory, wait for `connected`, then press Enter.
+
+   ```sh
+   make -j efa DEPTH=128
+   sudo build/efa/sm_90/d128/read "$RUN_DIRECTORY" "$GPU" "$EFA" "$BLOCK"
+   sudo build/efa/sm_90/d128/bench "$RUN_DIRECTORY" "$GPU" "$EFA" 0 65536 100 verify   # overwrites blocks 0..65535
+   ```
+
+   `bench` also accepts a comma-separated list of endpoint files (for example one target per SSD, each with `-q 4`, `target.q1.bin` ... `target.q4.bin`) and a comma-separated list of local EFA devices; it spreads each batch over all links and reports host and GPU-side latency.
+
+3. Stop the target with Ctrl-C. It deletes its queues and shuts the controller down; rebind with `echo "$SSD_BDF" | sudo tee /sys/bus/pci/drivers/nvme/bind`.
 
 ### Restore the SSD
 
