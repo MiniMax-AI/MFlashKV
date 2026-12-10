@@ -12,9 +12,6 @@ struct LocalReadScratch {
     const IoRequest* requests;
 };
 
-// Local NVMe links require Hopper+ (open_local_link rejects major < 9) and use
-// sm_90 TMA/mbarrier PTX. Guard the device path so pre-Hopper RoCE builds compile.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
     return reinterpret_cast<uint8_t*>(q->remote.memory.data.addr) + slot * kBlockBytes;
 }
@@ -60,6 +57,9 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
     return true;
 }
 
+// Hopper+ (sm_90+) uses TMA/mbarrier PTX and dynamic LocalReadScratch.
+// Pre-Hopper (< sm_90) uses the isolated path in local_nvme_mcst.cuh.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ inline LocalReadScratch& local_read_scratch() {
     extern __shared__ LocalReadScratch scratch[];
     return scratch[0];
@@ -195,3 +195,7 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
 }
 #endif
 } // namespace mflashkv::cuda::detail
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#include "local_nvme_mcst.cuh"
+#endif

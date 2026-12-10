@@ -86,12 +86,7 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         return;
     }
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     issue_link<detail::post_local>(b, op);
-#else
-    (void)b;
-    (void)op;
-#endif
 }
 
 template <bool Pipelined>
@@ -105,7 +100,6 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
         return;
     }
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     auto& scratch = detail::local_read_scratch();
     detail::init_read_barriers(scratch);
     if (threadIdx.x >= 32) {
@@ -116,10 +110,6 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
     if (!threadIdx.x)
         scratch.count = 0;
     detail::read_barrier<1>();
-#else
-    (void)b;
-    (void)seen;
-#endif
 }
 
 int launch_status(cudaError_t e) {
@@ -212,9 +202,7 @@ int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Read
     bool hopper = false;
     if (auto e = current_device_is_hopper(hopper); e != cudaSuccess)
         return launch_status(e);
-    // Pre-Hopper GPUs only support RoCE (1 warp, no LocalReadScratch), avoiding
-    // >64 KiB dynamic shared memory requirements on Turing and wasted warps on pre-Hopper.
-    const unsigned threads = hopper ? detail::kFinishThreads : 32u;
+    const unsigned threads = detail::kFinishThreads;
     const size_t smem = hopper ? sizeof(detail::LocalReadScratch) : 0u;
     if (policy == ReadPolicy::Fused)
         finish<false><<<n, threads, smem, stream>>>(batches);
