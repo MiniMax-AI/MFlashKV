@@ -25,6 +25,33 @@ __device__ inline void scatter_pages(DeviceLink* q, const Lanes& L, const IoRequ
     sync(L);
 }
 
+// Retry after the previous NIC chain was retired. Each pending page uses at
+// most one WQEBB; a wave leaves one ring slot unused and at least one request
+// has completed, so the two CQ Reads still fit alongside these runs.
+__device__ inline void scatter_pending(DeviceLink* q, const Lanes& L, const IoRequest* req,
+                                       const IoStatus* results, uint32_t count) {
+    uint64_t pi = q->state.nic.sq_reclaim_index + q->state.nic.sq_pending_blocks;
+    uint32_t i = 0, pages = 0;
+    while (i < count && results[i].code != IoCode::Pending)
+        ++i;
+    while (i < count) {
+        const uint32_t first = i++;
+        while (i < count && i - first < kReadSge && results[i].code == IoCode::Pending)
+            ++i;
+        const uint32_t n = i - first;
+        while (i < count && results[i].code != IoCode::Pending)
+            ++i;
+        pi += prepare_sgl(L, q, pi, req, first, n, i == count, false, pages == 0);
+        pages += n;
+    }
+    sync(L);
+    if (!L.rank) {
+        q->state.nic.sq_pending_blocks = uint32_t(pi - q->state.nic.sq_reclaim_index);
+        q->statistics.data_reads += pages;
+    }
+    sync(L);
+}
+
 // On rejection no command or payload has been posted. Write block uniqueness is
 // a caller invariant. Each request's address and lkey refer to the same registration.
 __device__ inline bool post_roce(DeviceLink* q, const Lanes& L, Operation op, const IoRequest* req,
@@ -141,21 +168,10 @@ __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& L, const Su
                     cq_only);
         sync(L);
         if (!cq_only) {
-            uint32_t begin = 0, end = wave.count;
-            if (completed) {
-                begin = wave.count;
-                end = 0;
-                for (uint32_t j = 0; j < wave.count; j += L.size) {
-                    const uint32_t i = j + L.rank;
-                    const unsigned pending =
-                        __ballot_sync(L.mask, i < wave.count && results[i].code == IoCode::Pending);
-                    if (pending) {
-                        begin = min(begin, j + uint32_t(__ffs(pending) - 1));
-                        end = max(end, j + uint32_t(32 - __clz(pending)));
-                    }
-                }
-            }
-            scatter_pages(q, L, req, begin, end, false);
+            if (completed)
+                scatter_pending(q, L, req, results, wave.count);
+            else
+                scatter_pages(q, L, req, 0, wave.count, false);
         }
         if (!L.rank)
             ++q->statistics.cq_reads;
