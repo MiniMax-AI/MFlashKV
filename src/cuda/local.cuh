@@ -2,6 +2,19 @@
 #include "queue.cuh"
 
 namespace mflashkv::cuda::detail {
+inline constexpr unsigned kLocalReadWarps = 16;
+inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
+
+struct LocalReadScratch {
+    alignas(128) uint8_t pages[kLocalReadWarps][kBlockBytes];
+    uint64_t barriers[kLocalReadWarps];
+    uint32_t slots[32], count, completed;
+    const IoRequest* requests;
+};
+
+// Local NVMe links require Hopper+ (open_local_link rejects major < 9) and use
+// sm_90 TMA/mbarrier PTX. Guard the device path so pre-Hopper RoCE builds compile.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
     return reinterpret_cast<uint8_t*>(q->remote.memory.data.addr) + slot * kBlockBytes;
 }
@@ -46,16 +59,6 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
         nvme_doorbell(q->remote.memory.sqdb.addr, tail);
     return true;
 }
-
-inline constexpr unsigned kLocalReadWarps = 16;
-inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
-
-struct LocalReadScratch {
-    alignas(128) uint8_t pages[kLocalReadWarps][kBlockBytes];
-    uint64_t barriers[kLocalReadWarps];
-    uint32_t slots[32], count, completed;
-    const IoRequest* requests;
-};
 
 __device__ inline LocalReadScratch& local_read_scratch() {
     extern __shared__ LocalReadScratch scratch[];
@@ -190,4 +193,5 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
     sync(lanes);
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
+#endif
 } // namespace mflashkv::cuda::detail

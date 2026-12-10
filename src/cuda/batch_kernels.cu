@@ -3,6 +3,7 @@
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
 #include "batch.cuh"
 #endif
+#include <atomic>
 #include <cuda_runtime.h>
 
 namespace mflashkv::cuda {
@@ -85,7 +86,12 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         return;
     }
 #endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     issue_link<detail::post_local>(b, op);
+#else
+    (void)b;
+    (void)op;
+#endif
 }
 
 template <bool Pipelined>
@@ -99,6 +105,7 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
         return;
     }
 #endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     auto& scratch = detail::local_read_scratch();
     detail::init_read_barriers(scratch);
     if (threadIdx.x >= 32) {
@@ -109,6 +116,10 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
     if (!threadIdx.x)
         scratch.count = 0;
     detail::read_barrier<1>();
+#else
+    (void)b;
+    (void)seen;
+#endif
 }
 
 int launch_status(cudaError_t e) {
@@ -117,6 +128,60 @@ int launch_status(cudaError_t e) {
     if (e == cudaErrorStreamCaptureInvalidated || e == cudaErrorStreamCaptureUnsupported)
         return -ECANCELED;
     return -EIO;
+}
+
+// Cache GPU compute capability across calls: homogeneous hosts take a single
+// atomic load without invoking CUDA APIs; mixed hosts look up per-device cache.
+cudaError_t current_device_is_hopper(bool& hopper) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> mode_cache{0}; // 0=uninit, 1=all <9, 2=all >=9, 3=mixed
+    static std::atomic<int> per_dev_major[kMaxCachedDevices]{};
+
+    int mode = mode_cache.load(std::memory_order_acquire);
+    if (mode == 1 || mode == 2) {
+        hopper = (mode == 2);
+        return cudaSuccess;
+    }
+    if (mode == 0) {
+        int count = 0;
+        if (auto e = cudaGetDeviceCount(&count); e != cudaSuccess)
+            return e;
+        bool any_hopper = false, any_pre = false;
+        for (int i = 0; i < count; ++i) {
+            int major = 0;
+            if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, i);
+                e != cudaSuccess)
+                return e;
+            if (i < kMaxCachedDevices)
+                per_dev_major[i].store(major, std::memory_order_relaxed);
+            if (major >= 9)
+                any_hopper = true;
+            else
+                any_pre = true;
+        }
+        if (count > 0) {
+            mode = (any_hopper && any_pre) ? 3 : (any_hopper ? 2 : 1);
+            mode_cache.store(mode, std::memory_order_release);
+            if (mode != 3) {
+                hopper = (mode == 2);
+                return cudaSuccess;
+            }
+        }
+    }
+    int dev = 0, major = 0;
+    if (auto e = cudaGetDevice(&dev); e != cudaSuccess)
+        return e;
+    if (dev >= 0 && dev < kMaxCachedDevices)
+        major = per_dev_major[dev].load(std::memory_order_relaxed);
+    if (!major) {
+        if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            e != cudaSuccess)
+            return e;
+        if (dev >= 0 && dev < kMaxCachedDevices)
+            per_dev_major[dev].store(major, std::memory_order_relaxed);
+    }
+    hopper = (major >= 9);
+    return cudaSuccess;
 }
 } // namespace
 
@@ -142,18 +207,19 @@ int submit_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Oper
 int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, ReadPolicy policy) {
     if (!n)
         return 0;
-    if (!batches)
+    if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
-    switch (policy) {
-    case ReadPolicy::Fused:
-        finish<false><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
-        break;
-    case ReadPolicy::Pipelined:
-        finish<true><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
-        break;
-    default:
-        return -EINVAL;
-    }
+    bool hopper = false;
+    if (auto e = current_device_is_hopper(hopper); e != cudaSuccess)
+        return launch_status(e);
+    // Pre-Hopper GPUs only support RoCE (1 warp, no LocalReadScratch), avoiding
+    // >64 KiB dynamic shared memory requirements on Turing and wasted warps on pre-Hopper.
+    const unsigned threads = hopper ? detail::kFinishThreads : 32u;
+    const size_t smem = hopper ? sizeof(detail::LocalReadScratch) : 0u;
+    if (policy == ReadPolicy::Fused)
+        finish<false><<<n, threads, smem, stream>>>(batches);
+    else
+        finish<true><<<n, threads, smem, stream>>>(batches);
     return launch_status(cudaGetLastError());
 }
 } // namespace mflashkv::cuda
