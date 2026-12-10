@@ -456,8 +456,9 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
         if(!remaining)break;
     }
     if(remaining || slots!=MFLASHKV_HBM_PAGES){ret=-EINVAL;goto fail;}
-    ret=mflashkv_contiguous_dma_slots(dma,slots,0,MFLASHKV_SQ_BYTES/PAGE_SIZE);
-    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,MFLASHKV_SQ_BYTES/PAGE_SIZE,MFLASHKV_CQ_BYTES/PAGE_SIZE);
+    /* Only live entries need continuity; the CQ keeps its fixed HBM offset. */
+    ret=mflashkv_contiguous_dma_slots(dma,slots,0,(size_t)t->ep.depth*64/PAGE_SIZE);
+    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,MFLASHKV_SQ_BYTES/PAGE_SIZE,(size_t)t->ep.depth*16/PAGE_SIZE);
     if(ret)goto fail;
     t->sq_dma=dma[0];t->cq_dma=dma[MFLASHKV_SQ_BYTES/PAGE_SIZE];
     memcpy(t->ep.data_dma,dma+MFLASHKV_QUEUE_BYTES/PAGE_SIZE,sizeof(t->ep.data_dma));
