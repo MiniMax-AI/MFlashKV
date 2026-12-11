@@ -59,7 +59,7 @@ The driver registers the DRAM buffers and `pci_iomap` mappings with UBCORE `non_
 
 ## AWS EFA (userspace target)
 
-Current EC2 instances do not allow EFA to register MRs over NVMe BAR space (an EC2 system design choice, not an EFA limitation), so the experimental EFA backend uses [`target/efa/mflashkv_efa_target`](efa/mflashkv_efa_target.c) instead of the kernel module. Build it with `make target-efa`. Run it as root on an unbound controller:
+The experimental EFA backend uses [`target/efa/mflashkv_efa_target`](efa/mflashkv_efa_target.c) instead of the kernel module ([why](../DESIGN.md#aws-efa)). Build it with `make target-efa`. Run it as root on an unbound controller:
 
 ```sh
 sudo target/efa/mflashkv_efa_target BDF SERIAL EFA_DEVICE RUN_DIRECTORY [-q QUEUES] [-d DEPTH] [-c RELAY_CPU]
@@ -69,9 +69,11 @@ sudo target/efa/mflashkv_efa_target BDF SERIAL EFA_DEVICE RUN_DIRECTORY [-q QUEU
 |---|---|
 | `BDF`, `SERIAL` | The controller must have no driver bound; the serial is checked against Identify Controller. Any vendor is accepted. NSID 1 is used. |
 | `-q` | NVMe I/O queue pairs (QIDs 1..N, 1 to 64, default 1), limited by the controller's queue count (EC2 instance-store SSDs allow 64). Each gets `target.q<QID>.bin` (and `target.bin` for QID 1). |
-| `-d` | Queue depth, a power of two from 128 to 2048, capped by the controller's MQES with a warning (default 2048). EC2 instance-store SSDs report 128. |
+| `-d` | Queue depth, 128 to 2048 (default 2048), capped by the controller's MQES with a warning and rounded down to a power of two. EC2 instance-store SSDs report 128. |
 | `-c` | CPU for the doorbell relay thread (default unpinned). Pin it to a core near the SSD. |
 
-Queues, the command ring and data slots live in 2 MiB hugepages (reserve two per queue plus one). The target uses physical addresses from `/proc/self/pagemap` as NVMe DMA addresses, so it requires a host without a guest IOMMU (EC2 Nitro instances qualify). All queues share one SRD QP and one relay thread, which forwards command records to the NVMe SQ and pushes completions (read data included) back to the initiator with RDMA write-with-immediate. The relay does not trust command records: it fills the PRP from the record's own data slot and accepts only single 4 KiB reads or writes of namespace 1 inside the namespace. A rejected record stops the target. The target creates an address handle for each initiator when its `peer.q<QID>.bin` (or `peer.bin`) file appears in the run directory. Endpoint files are written with mode 0600 and contain access keys. Each queue is probed with a read before it is exported, because in our testing a freshly enabled instance-store controller sometimes rejected the first read. Run one target per SSD, each on the EFA device closest to it, to scale across SSDs.
+Queues, the command ring and data slots live in 2 MiB hugepages: reserve 1 + ⌈depth/512⌉ per queue, plus one. The target uses physical addresses from `/proc/self/pagemap` as NVMe DMA addresses, so it requires a host without a guest IOMMU (EC2 Nitro instances qualify). All queues share one SRD QP and one relay thread ([design](../DESIGN.md#aws-efa)).
 
-Stop with SIGINT or SIGTERM. The target deletes its I/O queues, shuts the controller down and prints how many doorbells it relayed. Rebind the native driver afterwards.
+The peer can write only the command ring and the data slots. The relay validates every command record and takes the PRP from the record's own data slot. A rejected record, like any fatal error, disables the controller and stops the target. The target creates an address handle for a queue when its `peer.q<QID>.bin` (or `peer.bin`) file appears in the run directory. Endpoint files are written with mode 0600 and contain access keys. Each queue is probed with a read before it is exported, because a freshly enabled instance-store controller sometimes rejected the first read in our testing. Run one target per SSD, each on the EFA device closest to it.
+
+Stop with SIGINT or SIGTERM. The target deletes its I/O queues, shuts the controller down and prints per-queue counters. Rebind the native driver afterwards.

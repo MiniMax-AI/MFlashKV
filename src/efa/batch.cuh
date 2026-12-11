@@ -96,9 +96,11 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
     while (completed < wave.count) {
         const uint32_t ci = q->state.nic.rx_ci, span = min(wave.count - completed, L.size);
         const uint32_t pos = ci + L.rank;
-        const auto* c = reinterpret_cast<const volatile RxCqe*>(n.rx_ring + size_t(pos & (n.rx_entries - 1)) *
-                                                                                n.rx_entry_size);
-        const bool here = L.rank < span && (c->common.flags & 1) == (((pos / n.rx_entries) & 1) ^ 1);
+        uint4 cqe{};
+        if (L.rank < span)
+            cqe = load_rx_cqe(n.rx_ring + size_t(pos & (n.rx_entries - 1)) * n.rx_entry_size);
+        const uint32_t nic_status = (cqe.x >> 16) & 0xff;
+        const bool here = L.rank < span && ((cqe.x >> 24) & 1) == (((pos / n.rx_entries) & 1) ^ 1);
         const unsigned live = __ballot_sync(L.mask, here);
         const unsigned prefix = ~live ? __ffs(~live) - 1 : 32u;
         if (!prefix) {
@@ -113,10 +115,10 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
         bool bad = false;
         uint32_t nvme_status = 0;
         if (take) {
-            const uint32_t imm = c->imm;
+            const uint32_t imm = cqe.w;
             const uint32_t i = nvme::cid_slot(uint16_t(imm), wave.base_cid);
             nvme_status = imm >> 16;
-            bad = c->common.status != 0 || i >= wave.count;
+            bad = nic_status != 0 || i >= wave.count;
             if (!bad) {
                 const uint32_t bit = 1u << (i % 32);
                 bad = (atomicOr(&seen[i / 32], bit) & bit) != 0;
@@ -125,11 +127,13 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
                 results[i] = nvme_status ? IoStatus{IoCode::NvmeError, uint8_t((nvme_status >> 8) & 7),
                                                     uint8_t(nvme_status), 0}
                                          : IoStatus{IoCode::Success, 0, 0, 0};
-            if (c->common.status && !q->state.nic_error)
-                q->state.nic_error = c->common.status;
+            if (nic_status && !q->state.nic_error)
+                q->state.nic_error = nic_status;
         }
-        if (__any_sync(L.mask, bad))
+        if (__any_sync(L.mask, bad)) {
+            sync(L); // results[] written above are read by other lanes in finish()
             return WaveResult::TransportError;
+        }
         errors += __popc(__ballot_sync(L.mask, take && nvme_status));
         completed += prefix;
         sync(L);

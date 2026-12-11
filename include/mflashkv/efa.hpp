@@ -5,11 +5,8 @@
 #include <cstddef>
 #include <type_traits>
 
-// AWS EFA (SRD) initiator. A GPU warp builds EFA work requests itself, writes
-// them to the EFA LLQ and rings the EFA doorbell, so submit/finish stay inside
-// CUDA Graphs exactly like mflashkv::cuda. The target pushes each completed
-// command back with RDMA write-with-immediate (read data straight into the
-// caller's buffer), so finish only polls a receive CQ in local GPU memory.
+// AWS EFA (SRD) initiator with the same submit/finish contract as
+// mflashkv::cuda. See DESIGN.md, "AWS EFA".
 namespace mflashkv::efa {
 namespace detail {
 struct BufferResources;
@@ -53,7 +50,7 @@ struct IoBuffer {
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 // Writes the initiator's identity to local_peer; hand it to the target's connect step.
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_efa_endpoint* local_peer);
-// Call only after the target has acknowledged the peer.
+// Call after the target prints "connected" for this peer (there is no handshake yet).
 [[nodiscard]] int activate_link(IoLink*);
 [[nodiscard]] int query_link_state(const IoLink*, LinkLifecycle*);
 [[nodiscard]] int close_link(IoLink*);

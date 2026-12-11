@@ -294,7 +294,7 @@ static void configure_nic(LinkResources* r, DeviceLink& q) {
     init.cap.max_recv_sge = 1;
     init.pd = c->pd;
     init.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
-    init.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE | IBV_QP_EX_WITH_RDMA_READ;
+    init.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE;
     efadv_qp_init_attr efa_qp{};
     efa_qp.driver_qp_type = EFADV_QP_DRIVER_TYPE_SRD;
     // Target pushes arrive as RDMA writes with immediate and need no posted receives.
@@ -379,8 +379,7 @@ int create_context(const ContextOptions& options, IoContext** out) {
         detail::require(c->nic, ENODEV);
         efadv_device_attr attr{};
         detail::require(!efadv_query_device(c->nic, &attr, sizeof(attr)), ENODEV);
-        detail::require((attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_READ) &&
-                            (attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_WRITE) &&
+        detail::require((attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_WRITE) &&
                             (attr.device_caps & EFADV_DEVICE_ATTR_CAPS_CQ_WITH_EXT_MEM_DMABUF) &&
                             (attr.device_caps & EFADV_DEVICE_ATTR_CAPS_UNSOLICITED_WRITE_RECV),
                         ENOTSUP);

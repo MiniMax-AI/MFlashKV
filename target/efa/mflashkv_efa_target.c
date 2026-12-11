@@ -2,19 +2,20 @@
 /*
  * Userspace SSD target for the AWS EFA (SRD) transport.
  *
- * Experimental prototype; requires root. Current EC2 instances do not allow
- * EFA to register MRs over NVMe BAR space (an EC2 system design choice, not an
- * EFA limitation), so this target differs from mflashkv_target.ko in two ways:
+ * Experimental prototype; requires root (a known design problem). Current EC2
+ * instances do not allow EFA MRs over NVMe BAR space (an EC2 system design
+ * choice), so this target differs from mflashkv_target.ko in two ways:
  *   - it owns the (driver-unbound) NVMe controller from userspace through
  *     sysfs resource0, with queues and 4 KiB slots in hugepages;
  *   - the initiator RDMA-writes one 64-byte command record per request
  *     (the SQE plus its route) into a command ring in DRAM. One relay thread
- *     forwards each record to the NVMe SQ once both of its CID copies match
- *     the expected CID (SRD may deliver a write's records in any order), and
- *     rings the doorbell. The relay also owns the NVMe CQ: for each
- *     completion it pushes the result to the initiator with RDMA write with
- *     immediate (read data straight into the initiator's buffer), then rings
- *     the CQ head doorbell. See include/mflashkv/efa_uapi.h.
+ *     validates each record and forwards it to the NVMe SQ once both of its
+ *     CID copies match the expected CID (SRD may deliver a write's records in
+ *     any order), and rings the doorbell. A rejected record stops the
+ *     target. The relay also owns the NVMe CQ: for each completion it pushes
+ *     the result to the initiator with RDMA write with immediate (read data
+ *     straight into the initiator's buffer), then rings the CQ head doorbell.
+ *     See include/mflashkv/efa_uapi.h.
  *
  * Usage (root, controller unbound from nvme and not in use):
  *   mflashkv_efa_target BDF SERIAL EFA_DEVICE RUN_DIRECTORY [-q QUEUES] [-d DEPTH] [-c RELAY_CPU]
@@ -50,10 +51,12 @@
 #define MAX_QUEUES 64
 #define HUGE (2UL << 20)
 
+static void emergency_stop(void);
 #define DIE(...)                                                                                             \
     do {                                                                                                     \
         fprintf(stderr, "mflashkv_efa_target: " __VA_ARGS__);                                                \
         fprintf(stderr, "\n");                                                                               \
+        emergency_stop();                                                                                    \
         exit(1);                                                                                             \
     } while (0)
 #define CHECK(c, ...)                                                                                        \
@@ -86,12 +89,12 @@ struct queue {
     uint8_t* mem;  /* hugepage: SQ at 0, CQ at 128 KiB, command ring at 256 KiB, ack word at 512 KiB */
     uint8_t* data; /* depth x 4 KiB slots */
     size_t data_bytes;
-    struct ibv_mr *mem_mr, *data_mr;
+    struct ibv_mr *cmd_mr, *ack_mr, *data_mr; /* only the command ring and data slots are remote-writable */
     int connected;
     struct ibv_ah* _Atomic ah; /* published by the main thread once the peer file arrives */
     uint32_t peer_qpn;
     /* relay state */
-    uint32_t rung_tail, cq_head, cq_phase;
+    uint32_t rung_tail, cq_head, cq_phase, inflight; /* inflight: forwarded, not yet completed */
     uint16_t next_cid;
     struct route* routes; /* copied when forwarded, indexed by SQ position */
     uint8_t* opcodes;
@@ -132,6 +135,17 @@ static void wr32(uint32_t o, uint32_t v) {
 static void wr64(uint32_t o, uint64_t v) {
     __sync_synchronize();
     *(volatile uint64_t*)(bar + o) = v;
+}
+/* On a fatal error, disable the controller before exiting: a reset aborts in-flight commands, so the SSD
+   stops DMA into the hugepages that exit() releases. */
+static void emergency_stop(void) {
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    if (!bar || atomic_flag_test_and_set(&once))
+        return;
+    wr32(0x14, rd32(0x14) & ~1u);
+    const uint64_t t0 = now_ns();
+    while ((rd32(0x1c) & 1) && now_ns() - t0 < 30000000000ull)
+        usleep(1000);
 }
 static uint32_t db(uint32_t qid, int cq) {
     return 0x1000 + (2 * qid + cq) * (4u << dstrd);
@@ -219,7 +233,8 @@ static void controller_open(const char* bdf, const char* serial) {
     dstrd = (cap >> 32) & 0xf;
     CHECK(((cap >> 48) & 0xf) == 0, "controller does not support 4 KiB pages");
     if (depth > mqes) {
-        fprintf(stderr, "queue depth %u exceeds the controller limit (MQES %u); using %u\n", depth, mqes, mqes);
+        fprintf(stderr, "queue depth %u exceeds the controller limit (MQES %u); using %u\n", depth, mqes,
+                mqes);
         depth = mqes;
     }
     while (depth & (depth - 1))
@@ -255,9 +270,10 @@ static void controller_open(const char* bdf, const char* serial) {
     s.prp1 = dma_addr(id);
     admin(s);
     ns_blocks = *(uint64_t*)id;
-    const uint8_t flbas = id[26] & 0xf;
-    lba_bytes = 1u << ((*(uint32_t*)(id + 128 + 4 * flbas) >> 16) & 0xff);
+    const uint32_t flbas = (id[26] & 0xf) | ((id[26] >> 1) & 0x30), lbaf = *(uint32_t*)(id + 128 + 4 * flbas);
+    lba_bytes = 1u << ((lbaf >> 16) & 0xff);
     CHECK(lba_bytes >= 512 && lba_bytes <= 4096, "LBA size %u unsupported", lba_bytes);
+    CHECK(!(lbaf & 0xffff), "namespaces with metadata are unsupported");
     s = (struct sqe){0};
     s.opc = 0x09;
     s.cdw10 = 0x07;
@@ -380,24 +396,28 @@ static void relay_sq(struct queue* q) {
     volatile struct mflashkv_efa_command* ring = (volatile struct mflashkv_efa_command*)(q->mem + Q_CMD);
     struct sqe* sq = (struct sqe*)(q->mem + Q_SQ);
     uint32_t n = 0;
-    for (; n < depth - 1; ++n) {
+    /* At most depth - 1 commands in the SQ: a peer that publishes records ahead cannot overrun it. */
+    for (; q->inflight + n < depth - 1; ++n) {
         const uint32_t p = (q->rung_tail + n) % depth;
         const uint16_t cid = (uint16_t)((q->next_cid + n) % 65535u);
         if (ring[p].cid != cid)
             break;
-        if (ring[p].cid_check != cid) {
+        atomic_thread_fence(memory_order_acquire);
+        struct mflashkv_efa_command c;
+        memcpy(&c, (const void*)&ring[p], sizeof c);
+        if (c.cid != cid || c.cid_check != cid) {
             ++q->reorders; /* record still landing */
             break;
         }
-        struct mflashkv_efa_command c = *(const struct mflashkv_efa_command*)&ring[p];
         CHECK(c.slot < depth && (c.opcode == 0x01 || c.opcode == 0x02), "QID %u: bad command record", q->qid);
         /* Never trust initiator-supplied DMA addresses or ranges: one 4 KiB block of namespace 1,
            PRP data transfer, no fused operation, only the FUA control bit. */
         {
             const uint64_t slba = (uint64_t)c.cdw10 | ((uint64_t)c.cdw11 << 32);
             const uint32_t lbas = 4096 / lba_bytes;
-            CHECK(c.nsid == 1 && c.flags == 0 && (c.cdw12 & 0xffff) == lbas - 1 && !(c.cdw12 & ~0x4000ffffu) &&
-                      slba % lbas == 0 && slba < ns_blocks && ns_blocks - slba >= lbas,
+            CHECK(c.nsid == 1 && c.flags == 0 && (c.cdw12 & 0xffff) == lbas - 1 &&
+                      !(c.cdw12 & ~0x4000ffffu) && slba % lbas == 0 && slba < ns_blocks &&
+                      ns_blocks - slba >= lbas,
                   "QID %u: rejected command (nsid %u flags %#x cdw12 %#x slba %lu)", q->qid, c.nsid, c.flags,
                   c.cdw12, (unsigned long)slba);
             c.prp1 = q->slot_dma[c.slot];
@@ -413,6 +433,7 @@ static void relay_sq(struct queue* q) {
     }
     if (!n)
         return;
+    q->inflight += n;
     q->rung_tail = (q->rung_tail + n) % depth;
     q->next_cid = (uint16_t)((q->next_cid + n) % 65535u);
     wr32(db(q->qid, 0), q->rung_tail);
@@ -432,6 +453,7 @@ static void relay_cq(struct efa* e, struct queue* q) {
                 reap(e, e->send_depth - depth);
             ibv_wr_start(e->qpx);
         }
+        atomic_thread_fence(memory_order_acquire);
         const uint16_t cid = cq[q->cq_head].cid, status = (uint16_t)(cq[q->cq_head].status >> 1);
         const uint32_t p = q->position[cid];
         const struct route* r = &q->routes[p];
@@ -442,7 +464,7 @@ static void relay_cq(struct efa* e, struct queue* q) {
         if (data)
             ibv_wr_set_sge(e->qpx, q->data_mr->lkey, (uintptr_t)(q->data + (size_t)r->slot * 4096), 4096);
         else
-            ibv_wr_set_sge(e->qpx, q->mem_mr->lkey, (uintptr_t)(q->mem + Q_ACK), 4);
+            ibv_wr_set_sge(e->qpx, q->ack_mr->lkey, (uintptr_t)(q->mem + Q_ACK), 4);
         ibv_wr_set_ud_addr(e->qpx, ah, q->peer_qpn, QKEY);
         ++n;
         q->nvme_errors += status != 0;
@@ -455,6 +477,7 @@ static void relay_cq(struct efa* e, struct queue* q) {
         return;
     CHECK(!ibv_wr_complete(e->qpx), "post push: %s", strerror(errno));
     e->outstanding += n;
+    q->inflight -= n;
     q->pushes += n;
     wr32(db(q->qid, 1), q->cq_head);
 }
@@ -535,10 +558,12 @@ static void write_private(const char* path, const void* p, size_t n) {
 }
 
 static void export_endpoint(struct efa* e, struct queue* q, const char* dir) {
-    const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
-    q->mem_mr = ibv_reg_mr(e->pd, q->mem, HUGE, access);
+    /* The peer may write only the command ring and the data slots; the SQ and CQ stay private. */
+    const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    q->cmd_mr = ibv_reg_mr(e->pd, q->mem + Q_CMD, (size_t)depth * 64, access);
+    q->ack_mr = ibv_reg_mr(e->pd, q->mem + Q_ACK, 4096, IBV_ACCESS_LOCAL_WRITE);
     q->data_mr = ibv_reg_mr(e->pd, q->data, q->data_bytes, access);
-    CHECK(q->mem_mr && q->data_mr, "register queue memory: %s", strerror(errno));
+    CHECK(q->cmd_mr && q->ack_mr && q->data_mr, "register queue memory: %s", strerror(errno));
     q->routes = calloc(depth, sizeof *q->routes);
     q->opcodes = calloc(depth, 1);
     q->position = calloc(65536, sizeof *q->position);
@@ -549,7 +574,7 @@ static void export_endpoint(struct efa* e, struct queue* q, const char* dir) {
     ep->abi = MFLASHKV_EFA_ABI;
     ep->qpn = e->qp->qp_num;
     memcpy(ep->gid, e->gid.raw, 16);
-    ep->cmd = (struct mflashkv_region){(uintptr_t)(q->mem + Q_CMD), q->mem_mr->rkey, depth * 64};
+    ep->cmd = (struct mflashkv_region){(uintptr_t)(q->mem + Q_CMD), q->cmd_mr->rkey, depth * 64};
     ep->data = (struct mflashkv_region){(uintptr_t)q->data, q->data_mr->rkey, depth * 4096};
     q->slot_dma = calloc(depth, sizeof *q->slot_dma);
     CHECK(q->slot_dma, "allocation");
@@ -638,6 +663,8 @@ int main(int argc, char** argv) {
     CHECK(sysconf(_SC_PAGESIZE) == 4096, "page size must be 4096");
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
     controller_open(bdf, serial);
     queues_create();
     struct efa* e = &nic;
@@ -647,8 +674,6 @@ int main(int argc, char** argv) {
     printf("exported %u endpoint(s) to %s via %s (QPN %u); waiting for peer files\n", nqueues, dir, dev,
            e->qp->qp_num);
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
     pthread_t thread;
     CHECK(!pthread_create(&thread, NULL, relay, &relay_cpu), "relay thread");
     while (!stop) {
@@ -667,7 +692,8 @@ int main(int argc, char** argv) {
                (unsigned long)nic.send_errors);
     ibv_destroy_qp(e->qp);
     for (uint32_t i = 0; i < nqueues; ++i) {
-        ibv_dereg_mr(queues[i].mem_mr);
+        ibv_dereg_mr(queues[i].cmd_mr);
+        ibv_dereg_mr(queues[i].ack_mr);
         ibv_dereg_mr(queues[i].data_mr);
     }
     controller_close();

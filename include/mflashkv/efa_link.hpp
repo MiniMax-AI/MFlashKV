@@ -63,9 +63,8 @@ struct RemoteNvme {
     uint64_t first_block = 0;
     uint64_t block_count = 0;
 };
-// The command ring lives in target DRAM: current EC2 instances do not allow
-// EFA MRs over NVMe BAR space,
-// so the target relay forwards records to the SQ and rings the doorbell.
+// The command ring lives in target DRAM (current EC2 instances do not allow EFA
+// MRs over NVMe BAR space); the target relay forwards records to the SQ.
 struct RemoteMemory {
     mflashkv_region cmd{}, data{};
     uint64_t data_dma[kQueueDepth]{};

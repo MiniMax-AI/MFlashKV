@@ -42,7 +42,20 @@ struct __attribute__((packed)) RxCqe {
     uint32_t imm;
 };
 static_assert(sizeof(TxMeta) == 32 && sizeof(TxWqe) == 64 && sizeof(RxCqe) == 16);
-inline constexpr uint8_t kRdmaRead = 1, kRdmaWrite = 2;
+inline constexpr uint8_t kRdmaWrite = 2;
+// CQE words are loaded in one access so the phase bit and the fields come from the same NIC write:
+// word 0 holds req_id, status (bits 16-23) and flags (bit 24 = phase).
+__device__ inline uint32_t load_cqe_word0(const void* p) {
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+}
+__device__ inline uint4 load_rx_cqe(const void* p) { // 16-byte aligned; .w is the immediate
+    uint4 v;
+    asm volatile("ld.volatile.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
 
 struct Lanes {
     unsigned mask;
@@ -123,13 +136,12 @@ __device__ inline bool drain(DeviceLink* q, const Lanes& L, uint64_t deadline) {
         auto& n = q->nic;
         while (q->state.nic.cq_ci != q->state.nic.sq_pc) {
             const uint32_t ci = q->state.nic.cq_ci;
-            const auto* c = reinterpret_cast<const volatile Cqe*>(
-                n.cq_ring + size_t(ci & (n.cq_entries - 1)) * n.cq_entry_size);
+            const uint32_t w = load_cqe_word0(n.cq_ring + size_t(ci & (n.cq_entries - 1)) * n.cq_entry_size);
             const uint32_t phase = ((ci / n.cq_entries) & 1) ^ 1;
-            if ((c->flags & 1) == phase) {
-                if (c->status) {
+            if (((w >> 24) & 1) == phase) {
+                if ((w >> 16) & 0xff) {
                     ok = 0;
-                    q->state.nic_error = c->status;
+                    q->state.nic_error = (w >> 16) & 0xff;
                 }
                 q->state.nic.cq_ci = ci + 1;
                 continue;
