@@ -36,7 +36,7 @@
 #include "nvme_qos.h"
 
 #define DEPTH 16
-#define KT_DATA_CHUNKS (MFLASHKV_DATA_BYTES / MFLASHKV_DATA_CHUNK_BYTES)
+#define KT_DATA_CHUNKS (MFLASHKV_DATA_BYTES(MFLASHKV_DEPTH) / MFLASHKV_DATA_CHUNK_BYTES)
 static char *bdfs[MFLASHKV_MAX_TARGETS],*serials[MFLASHKV_MAX_TARGETS];
 static unsigned int nbdfs,nserials;
 module_param_array(bdfs,charp,&nbdfs,0400);
@@ -61,8 +61,8 @@ static unsigned int rd_atomic=16;
 module_param(rd_atomic,uint,0400);
 MODULE_PARM_DESC(rd_atomic,"Outstanding RDMA READ/ATOMIC per QP, responder and requester (1..16); the GPU side must use the same value");
 #endif
-/* Runtime depths share one endpoint ABI. DRAM queues and payload pools
- * are sized by each QID's actual depth; HBM buffers keep the ABI maximum. */
+/* Runtime depths share one endpoint ABI. DRAM and HBM queues and payload
+ * pools are sized by each QID's actual depth. */
 static unsigned int queue_depth=256;
 static unsigned int queue_count=MFLASHKV_QPS;
 module_param(queue_count,uint,0400);
@@ -358,16 +358,14 @@ static int nvme_start(struct kt_target *t,unsigned int index)
         q->ep.buffer_slots=q->ep.depth;q->ep.nsid=1;
         q->ep.db_stride=t->ep.db_stride;q->ep.lba_bytes=t->ep.lba_bytes;q->ep.ns_blocks=t->ep.ns_blocks;
         q->ep.buffer_kind=hbm?MFLASHKV_BUFFER_HBM:MFLASHKV_BUFFER_DRAM;
-        if(hbm) {
-            q->pool_bytes=MFLASHKV_DATA_BYTES;
-        } else {
-            const size_t sq_bytes=(size_t)q->ep.depth*64;
+        q->queue_bytes=MFLASHKV_QUEUE_BYTES(q->ep.depth);
+        q->pool_bytes=MFLASHKV_DATA_BYTES(q->ep.depth);
+        if(!hbm) {
+            const size_t sq_bytes=MFLASHKV_SQ_BYTES(q->ep.depth);
             unsigned int slots=0,c;
-            q->queue_bytes=sq_bytes+(size_t)q->ep.depth*16;
             ret=alloc_dram(&t->ssd->dev,q->queue_bytes,0,&q->queues,&q->queues_dma);
             if(ret)return ret;
             q->sq_dma=q->queues_dma;q->cq_dma=q->queues_dma+sq_bytes;
-            q->pool_bytes=(size_t)q->ep.buffer_slots*4096;
             for(c=0;(size_t)c*MFLASHKV_DATA_CHUNK_BYTES<q->pool_bytes;c++) {
                 const size_t bytes=chunk_bytes(q,c);
                 ret=alloc_dram(&t->ssd->dev,bytes,0xa5,&q->data[c],&q->data_dma[c]);
@@ -429,9 +427,9 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
 {
     struct kt_target *t;
     struct scatterlist *sg;
-    unsigned int i,slots=0;
+    unsigned int i,slots=0,pages,sq_pages,cq_pages;
     __u64 *dma;
-    size_t remaining=MFLASHKV_HBM_BYTES;
+    size_t remaining;
     int ret;
     if(!hbm || r->reserved || r->dma_buf_fd<0 || r->index>=nbdfs ||
        !r->qid || r->qid>queue_count)return -EINVAL;
@@ -440,27 +438,32 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
     for(i=0;i<queue_count;i++)
         if(targets[r->index][i].hbm_owner && targets[r->index][i].hbm_owner!=owner)return -EBUSY;
     if(t->state!=MFLASHKV_NVME_READY || t->hbm_buffer)return -EBUSY;
-    dma=kmalloc_array(MFLASHKV_HBM_PAGES,sizeof(*dma),GFP_KERNEL);
+    remaining=MFLASHKV_HBM_BYTES(t->ep.depth);
+    pages=MFLASHKV_HBM_PAGES(t->ep.depth);
+    sq_pages=MFLASHKV_SQ_BYTES(t->ep.depth)/PAGE_SIZE;
+    cq_pages=MFLASHKV_CQ_BYTES(t->ep.depth)/PAGE_SIZE;
+    dma=kmalloc_array(pages,sizeof(*dma),GFP_KERNEL);
     if(!dma)return -ENOMEM;
     t->hbm_buffer=dma_buf_get(r->dma_buf_fd);
     if(IS_ERR(t->hbm_buffer)){ret=PTR_ERR(t->hbm_buffer);t->hbm_buffer=NULL;goto free;}
-    if(t->hbm_buffer->size!=MFLASHKV_HBM_BYTES){ret=-EINVAL;goto fail;}
+    if(t->hbm_buffer->size!=remaining){ret=-EINVAL;goto fail;}
     ret=hbm_map(t->hbm_buffer,&t->ssd->dev,&t->hbm_ssd);if(ret)goto fail;
     for_each_sg(t->hbm_ssd.sgt->sgl,sg,t->hbm_ssd.sgt->nents,i) {
         size_t take=min_t(size_t,remaining,sg_dma_len(sg));
         /* Exporters may map trailing GPU-page padding beyond the logical FD. */
-        ret=mflashkv_append_dma_slots(dma,&slots,MFLASHKV_HBM_PAGES,
+        ret=mflashkv_append_dma_slots(dma,&slots,pages,
                                   sg_dma_address(sg),take);
         if(ret)goto fail;
         remaining-=take;
         if(!remaining)break;
     }
-    if(remaining || slots!=MFLASHKV_HBM_PAGES){ret=-EINVAL;goto fail;}
-    ret=mflashkv_contiguous_dma_slots(dma,slots,0,MFLASHKV_SQ_BYTES/PAGE_SIZE);
-    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,MFLASHKV_SQ_BYTES/PAGE_SIZE,MFLASHKV_CQ_BYTES/PAGE_SIZE);
+    if(remaining || slots!=pages){ret=-EINVAL;goto fail;}
+    ret=mflashkv_contiguous_dma_slots(dma,slots,0,sq_pages);
+    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,sq_pages,cq_pages);
     if(ret)goto fail;
-    t->sq_dma=dma[0];t->cq_dma=dma[MFLASHKV_SQ_BYTES/PAGE_SIZE];
-    memcpy(t->ep.data_dma,dma+MFLASHKV_QUEUE_BYTES/PAGE_SIZE,sizeof(t->ep.data_dma));
+    t->sq_dma=dma[0];t->cq_dma=dma[sq_pages];
+    memset(t->ep.data_dma,0,sizeof(t->ep.data_dma));
+    memcpy(t->ep.data_dma,dma+sq_pages+cq_pages,t->ep.buffer_slots*sizeof(t->ep.data_dma[0]));
     t->hbm_owner=owner;
     kfree(dma);
     return 0;

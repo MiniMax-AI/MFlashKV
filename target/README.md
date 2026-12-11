@@ -39,7 +39,7 @@ The target uses OFED headers by default. Set `OFED=` to build against in-tree ve
 | `rd_atomic` | Number of outstanding RDMA Read or Atomic operations per queue pair, from 1 to 16. Configure the same value on both ends. |
 | `hbm` | The default, 0, places queues and data slots in DRAM. With `hbm=1`, import GPU DMA-BUFs on the SSD host for each QID in use. The SSD, NIC and GPU must support PCIe peer DMA on that platform. |
 
-ABI version 6 carries the path MTU in a previously reserved field. Update both ends together and export fresh endpoint files. These files contain RDMA addresses and access keys for the connection. Transfer them over a controlled channel between the two hosts participating in the handshake. [Endpoint format](../include/mflashkv/target_uapi.h)
+ABI version 7 sizes each HBM allocation for its QID's runtime depth, with CQ immediately after SQ and data immediately after CQ. Rebuild the target, HBM owner, and initiators together and export fresh endpoint files. These files contain RDMA addresses and access keys for the connection. Transfer them over a controlled channel between the two hosts participating in the handshake. [Endpoint format](../include/mflashkv/target_uapi.h)
 
 The verbs target maps each DRAM chunk for the RNIC and registers the chunks together as one data memory region.
 

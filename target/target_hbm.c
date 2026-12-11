@@ -51,7 +51,7 @@ static int number(const char *text,int maximum)
 }
 int main(int argc,char **argv)
 {
-    const size_t bytes=MFLASHKV_HBM_BYTES;
+    size_t total_bytes=0;
     CUdevice device;
     CUcontext context;
     CUdeviceptr buffers[MFLASHKV_QPS]={};
@@ -94,12 +94,26 @@ int main(int argc,char **argv)
     }
     for(i=0;i<MFLASHKV_QPS;i++)if(selected[i]) {
         struct mflashkv_hbm_request h={.index=index,.qid=i+1};
+        unsigned int depth=MFLASHKV_DEPTH;
+        size_t bytes,queue_bytes,data_bytes;
         CUresult exported;
         if(stopping)goto cleanup;
+        if(!probe) {
+            memset(&request,0,sizeof(request));request.index=index;request.qid=i+1;
+            if(ioctl(fd,MFLASHKV_QUERY,&request)){perror("query HBM geometry");goto cleanup;}
+            depth=request.endpoint.depth;
+            if(request.endpoint.abi!=MFLASHKV_ABI || request.endpoint.buffer_kind!=MFLASHKV_BUFFER_HBM ||
+               request.endpoint.buffer_slots!=depth ||
+               (depth!=256 && depth!=512 && depth!=1024 && depth!=2048)) {
+                fprintf(stderr,"unsupported HBM geometry for QID %u\n",i+1);goto cleanup;
+            }
+        }
+        queue_bytes=MFLASHKV_QUEUE_BYTES(depth);data_bytes=MFLASHKV_DATA_BYTES(depth);
+        bytes=MFLASHKV_HBM_BYTES(depth);
         if(!cuda_ok(cuMemAlloc(&buffers[i],bytes),"cuMemAlloc") ||
            !cuda_ok(cuPointerSetAttribute(&sync,CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,buffers[i]),"SYNC_MEMOPS") ||
-           !cuda_ok(cuMemsetD8(buffers[i],0,MFLASHKV_QUEUE_BYTES),"initialize SQ/CQ") ||
-           !cuda_ok(cuMemsetD8(buffers[i]+MFLASHKV_QUEUE_BYTES,0xa5,MFLASHKV_DATA_BYTES),"initialize HBM data") ||
+           !cuda_ok(cuMemsetD8(buffers[i],0,queue_bytes),"initialize SQ/CQ") ||
+           !cuda_ok(cuMemsetD8(buffers[i]+queue_bytes,0xa5,data_bytes),"initialize HBM data") ||
            !cuda_ok(cuCtxSynchronize(),"initialize synchronization"))goto cleanup;
         exported=cuMemGetHandleForAddressRange(&export_fd,buffers[i],bytes,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,export_flags);
@@ -117,10 +131,10 @@ int main(int argc,char **argv)
             if(!bind_hbm(fd,device,buffers[i],h))goto cleanup;
             bound=true;
         }
-        close(export_fd);export_fd=-1;++count;
+        close(export_fd);export_fd=-1;++count;total_bytes+=bytes;
     }
     printf("HBM READY: gpu=%d index=%d buffers=%u bytes=%zu probe=%d export=%s\n",
-           gpu,index,count,count*bytes,probe,export_flags?"pcie":"default");fflush(stdout);
+           gpu,index,count,total_bytes,probe,export_flags?"pcie":"default");fflush(stdout);
     result=0;
     while(!probe && !stopping) {
         sleep(1);
