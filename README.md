@@ -4,6 +4,7 @@
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-B45309.svg)](docs/MFlashKV-MiniMax.pdf)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus&logoColor=white)](Makefile)
 [![CUDA: SM90+](https://img.shields.io/badge/CUDA-SM90%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#build)
+[![MUSA: mp_31](https://img.shields.io/badge/MUSA-mp__31-6741A5.svg)](#musa)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
@@ -14,9 +15,10 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 | Initiator | Data path | Public headers |
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | A GPU warp drives a local NVMe queue or a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
+| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
-The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns payload memory and chooses the link for each request. All three backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## SSD access while the target module is active
 
@@ -28,12 +30,13 @@ The `mflashkv_target.ko` kernel module runs on the SSD host. It takes exclusive 
 
 ## Build
 
-Run `make` to list the available targets. Each initiator target builds its library and both block I/O examples using its own SDK.
+Run `make` to list the available targets. Each initiator target builds its library and examples using its own SDK.
 
 | Component | Requirements | Command |
 |---|---|---|
 | CUDA local | Linux x86-64, Hopper or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA (local uses the kernel headers) | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
@@ -93,6 +96,46 @@ sudo build/cuda-local/sm_90/d256/read --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
 For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA and GPU ordering of incoming writes. The helper owns the HBM allocation for the session. Close the local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
+
+### MUSA
+
+The MUSA initiator uses an MTT S5000 (`mp_31`) and mlx5 RoCEv2. It supports a DRAM-backed verbs target with ABI 6 and a queue depth of 256, 512, 1024 or 2048 within the build-time maximum. On an S5000 (`mp_31`), `tests/musa_ram_e2e.sh` passed, including graph replay, a multi-block read, both read policies, mixed registrations and injected faults, with queue depths 256 and 512 in one launch. The same GPU was also verified against a real SSD through the verbs target at depth 256: a block read, a multi-block read, and a single-block write with FUA.
+
+1. Build `libmflashkv_musa.a`, `probe`, `read`, `ram_target`, `scale` and `graph` in `build/musa/mp_31/`. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`. Set `DEPTH` to lower the maximum queue depth (default 2048).
+
+   ```sh
+   make -j musa
+   ```
+
+2. Start with the RAM e2e. Use a fresh container scoped to one leased GPU, with access to the local verbs device and sufficient locked memory. Set `HCA` and `GID_INDEX` to the local mlx5 device and an active RoCEv2 GID index. The probe checks provider prerequisites; exit 77 means a prerequisite is missing. The e2e checks the 4 KiB payload, graph replay and a multi-block read, then runs the `scale` stages against scripted RAM peers: mixed registrations, two queue depths in one launch, both read policies and injected faults. It does not touch an SSD.
+
+   ```sh
+   build/musa/mp_31/probe "$HCA"
+   bash tests/musa_ram_e2e.sh "$HCA" "$GID_INDEX"
+   ```
+
+3. For a physical read on a separately reserved disposable SSD, build and load the DRAM-backed verbs target on the SSD host. Use the SSD host's HCA and RoCEv2 GID index, with one queue at depth 256.
+
+   ```sh
+   make target TRANSPORT=verbs
+   sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" \
+       hca="$TARGET_HCA" gid_index="$TARGET_GID_INDEX" queue_count=1 queue_depth=256
+   target/target_ctl prepare 0 1 "$TARGET_RUN/target.bin"
+   ```
+
+   Copy the prepared endpoint to `$INIT_RUN/target.bin`. On the initiator, run the read with a 4096-byte reference file captured from the selected block before takeover.
+
+   For a multi-block read, preseed 2–255 consecutive blocks from a nonzero `FIRST_BLOCK` and capture them in order as one `$N x 4096`-byte reference file. The sample scatters the blocks across two GPU registrations and checks the pages around them are untouched.
+
+   ```sh
+   build/musa/mp_31/read "$INIT_RUN" "$HCA" "$GID_INDEX" "$BLOCK" "$HOST_PRESEEDED_PAGE"
+   ```
+
+   ```sh
+   build/musa/mp_31/read "$INIT_RUN" "$HCA" "$GID_INDEX" "$FIRST_BLOCK" "$REFERENCE_Nx4096B" --read-count "$N"
+   ```
+
+4. Copy the initiator's `peer.bin` to the SSD host and run `target/target_ctl connect 0 1 "$TARGET_RUN/peer.bin"` there. Only after CONNECT succeeds, create the empty file `$INIT_RUN/connected` on the initiator. The sample compares all 4096 bytes and checks link health. Adding `--overwrite-one-scratch-block` writes one block with FUA and reads it back. Use that only on a disposable SSD whose contents you can overwrite.
 
 ### Ascend
 

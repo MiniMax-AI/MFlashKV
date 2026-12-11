@@ -84,6 +84,17 @@ A host launch returning 0 means the kernel was enqueued. Check CUDA synchronizat
 
 For mixed local and RoCE batches, perform both cleanup steps. After successful cleanup, free the caller-owned descriptors, metadata and payload allocations. Partial initialization can leave cleanup records, so use the corresponding close function even after a setup failure. If close fails, retain the affected memory and retry; `-EOWNERDEAD` requires exiting and restarting the process. Stop the SSD target separately with its STOP operation after all initiators have closed their links.
 
+## MUSA
+
+The MUSA initiator lives in `mflashkv::musa` and follows the CUDA interface with these differences:
+
+- The queue depth comes from the target endpoint and must be 256, 512, 1024 or 2048, within the build-time maximum (`make musa DEPTH=N`, default 2048). `prepare_link` refuses other depths with `-ENOTSUP`.
+- There are no elapsed-time deadlines. `LinkOptions::deadline_us` returns `-ENOTSUP` and `kElapsedDeadlines` is `false`. Use `max_polls` to bound the wait for a stopped target.
+- `MFLASHKV_BUFFER_HBM` is refused with `-ENOTSUP`.
+- The batch array must be in device memory. `submit_batches` and `finish_batches` read it in the kernel and return `-EINVAL` for a host array.
+- `finish_batches` takes a `ReadPolicy` (`Fused`, the default, or `Pipelined`). It is read at launch or capture. With `Fused`, the page of a request that later reports an SSD error may hold fetched data.
+- A read reports `Success` only after its page transfer is confirmed by the NIC. A later transport fault preserves those results, marks unconfirmed requests `TransportError`, and leaves the link requiring recovery.
+
 ## Ascend
 
 ### Connection and memory
