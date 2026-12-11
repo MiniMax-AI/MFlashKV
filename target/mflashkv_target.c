@@ -638,13 +638,14 @@ static int target_open(struct inode *inode,struct file *file)
     enum target_lifecycle state=READ_ONCE(lifecycle);
     file->private_data=NULL;
     if(state==INITIALIZING)return -EAGAIN;
-    return state==DEAD?-ENODEV:0;
+    if(state==DEAD)return -ENODEV;
+    return nonseekable_open(inode,file);
 }
 static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,
 #ifdef MFLASHKV_TARGET_LOCAL
     .mmap=local_mmap,
 #endif
-    .unlocked_ioctl=target_ioctl,.llseek=no_llseek};
+    .unlocked_ioctl=target_ioctl};
 static struct miscdevice target_misc={.minor=MISC_DYNAMIC_MINOR,.name="mflashkv_target",.fops=&target_fops,.mode=0600};
 static int __init target_init(void)
 {
