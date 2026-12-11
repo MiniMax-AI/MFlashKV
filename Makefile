@@ -7,6 +7,7 @@ help:
 	@echo "make target TRANSPORT=verbs    Build the SSD target for CUDA"
 	@echo "make target TRANSPORT=urma     Build the SSD target for Ascend"
 	@echo "make target-hbm                Build the CUDA HBM target and owner"
+	@echo "make test                      Run the host-side protocol tests (no SDK required)"
 
 cuda ascend:
 	$(MAKE) -C src/$@ $(if $(BUILD),BUILD="$(abspath $(BUILD))")
@@ -23,3 +24,7 @@ target-hbm:
 	$(MAKE) -C target hbm
 clean:
 	rm -rf build
+
+.PHONY: test
+test:
+	$(MAKE) -C tests $(if $(BUILD),BUILD="$(abspath $(BUILD))")
