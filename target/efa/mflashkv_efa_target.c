@@ -96,6 +96,7 @@ struct queue {
     struct route* routes; /* copied when forwarded, indexed by SQ position */
     uint8_t* opcodes;
     uint16_t* position; /* CID -> SQ position */
+    uint64_t* slot_dma; /* SSD DMA address of each data slot; the relay owns the PRPs */
     uint64_t rings, reorders, pushes, nvme_errors;
 };
 #define Q_SQ 0
@@ -217,8 +218,10 @@ static void controller_open(const char* bdf, const char* serial) {
     const uint32_t mqes = (uint32_t)(cap & 0xffff) + 1;
     dstrd = (cap >> 32) & 0xf;
     CHECK(((cap >> 48) & 0xf) == 0, "controller does not support 4 KiB pages");
-    if (depth > mqes)
+    if (depth > mqes) {
+        fprintf(stderr, "queue depth %u exceeds the controller limit (MQES %u); using %u\n", depth, mqes, mqes);
         depth = mqes;
+    }
     while (depth & (depth - 1))
         depth &= depth - 1;
     CHECK(depth >= 128 && depth <= MFLASHKV_DEPTH, "queue depth %u unsupported (MQES %u)", depth, mqes);
@@ -388,6 +391,18 @@ static void relay_sq(struct queue* q) {
         }
         struct mflashkv_efa_command c = *(const struct mflashkv_efa_command*)&ring[p];
         CHECK(c.slot < depth && (c.opcode == 0x01 || c.opcode == 0x02), "QID %u: bad command record", q->qid);
+        /* Never trust initiator-supplied DMA addresses or ranges: one 4 KiB block of namespace 1,
+           PRP data transfer, no fused operation, only the FUA control bit. */
+        {
+            const uint64_t slba = (uint64_t)c.cdw10 | ((uint64_t)c.cdw11 << 32);
+            const uint32_t lbas = 4096 / lba_bytes;
+            CHECK(c.nsid == 1 && c.flags == 0 && (c.cdw12 & 0xffff) == lbas - 1 && !(c.cdw12 & ~0x4000ffffu) &&
+                      slba % lbas == 0 && slba < ns_blocks && ns_blocks - slba >= lbas,
+                  "QID %u: rejected command (nsid %u flags %#x cdw12 %#x slba %lu)", q->qid, c.nsid, c.flags,
+                  c.cdw12, (unsigned long)slba);
+            c.prp1 = q->slot_dma[c.slot];
+            c.prp2 = 0;
+        }
         q->routes[p] = (struct route){c.route_addr, c.route_key, (uint16_t)c.slot};
         q->opcodes[p] = c.opcode;
         q->position[cid] = (uint16_t)p;
@@ -536,8 +551,10 @@ static void export_endpoint(struct efa* e, struct queue* q, const char* dir) {
     memcpy(ep->gid, e->gid.raw, 16);
     ep->cmd = (struct mflashkv_region){(uintptr_t)(q->mem + Q_CMD), q->mem_mr->rkey, depth * 64};
     ep->data = (struct mflashkv_region){(uintptr_t)q->data, q->data_mr->rkey, depth * 4096};
+    q->slot_dma = calloc(depth, sizeof *q->slot_dma);
+    CHECK(q->slot_dma, "allocation");
     for (uint32_t i = 0; i < depth; ++i)
-        ep->data_dma[i] = dma_addr(q->data + (size_t)i * 4096);
+        ep->data_dma[i] = q->slot_dma[i] = dma_addr(q->data + (size_t)i * 4096);
     ep->ns_blocks = ns_blocks;
     ep->lba_bytes = lba_bytes;
     ep->qid = q->qid;

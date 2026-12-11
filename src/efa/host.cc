@@ -263,8 +263,10 @@ static ibv_cq_ex* gpu_cq(IoContext* c, CUdeviceptr* memory, uint32_t entries) {
     efa.ext_mem_dmabuf.offset = 0;
     efa.ext_mem_dmabuf.fd = fd;
     ibv_cq_ex* cq = efadv_create_cq(c->nic, &attr, &efa, sizeof(efa));
+    const int cq_errno = errno;
     close(fd);
-    require(cq, ENOTSUP);
+    // ENOMEM: device CQ limit (max_cq) reached; other failures mean GPU-memory CQs are unsupported.
+    require(cq, cq_errno == ENOMEM ? ENOMEM : ENOTSUP);
     return cq;
 }
 static void query_gpu_cq(ibv_cq_ex* cq, CUdeviceptr memory, const uint8_t** ring, uint32_t* entries,
@@ -298,7 +300,8 @@ static void configure_nic(LinkResources* r, DeviceLink& q) {
     // Target pushes arrive as RDMA writes with immediate and need no posted receives.
     efa_qp.flags = EFADV_QP_FLAGS_UNSOLICITED_WRITE_RECV;
     r->qp = efadv_create_qp_ex(c->nic, &init, &efa_qp, sizeof(efa_qp));
-    require(r->qp);
+    // ENOMEM here usually means the device QP limit (max_qp, shared by all processes) is reached.
+    require(r->qp, errno ? errno : ENOMEM);
     ibv_qp_attr a{};
     a.qp_state = IBV_QPS_INIT;
     a.port_num = 1;
