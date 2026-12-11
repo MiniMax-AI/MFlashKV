@@ -97,7 +97,6 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
     const uint32_t sq_bytes = e.depth * sizeof(nvme::Command);
     const uint32_t cq_bytes = e.depth * sizeof(nvme::Completion);
     const uint32_t pool_bytes = e.depth * kBlockBytes;
-    size_t cq_offset = sq_bytes;
     uint8_t *queues, *pool;
     if (e.buffer_kind == MFLASHKV_BUFFER_HBM) {
         CUipcMemHandle handle;
@@ -107,14 +106,13 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
         if (int rc = cuda_error(cuIpcOpenMemHandle(&ptr, handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)))
             throw rc;
         queues = reinterpret_cast<uint8_t*>(ptr);
-        cq_offset = MFLASHKV_SQ_BYTES;
-        pool = queues + MFLASHKV_QUEUE_BYTES;
+        pool = queues + sq_bytes + cq_bytes;
     } else {
         queues = map_local(r, MFLASHKV_LOCAL_QUEUE_OFFSET, sq_bytes + cq_bytes);
         pool = map_local(r, MFLASHKV_LOCAL_DATA_OFFSET, pool_bytes);
     }
     memory.sq = {reinterpret_cast<uintptr_t>(queues), 0, sq_bytes};
-    memory.cq = {reinterpret_cast<uintptr_t>(queues + cq_offset), 0, cq_bytes};
+    memory.cq = {reinterpret_cast<uintptr_t>(queues + sq_bytes), 0, cq_bytes};
     memory.data = {reinterpret_cast<uintptr_t>(pool), 0, pool_bytes};
 }
 } // namespace mflashkv::cuda::detail
