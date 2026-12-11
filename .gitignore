@@ -8,5 +8,6 @@
 /target/modules.order
 /target/target_ctl
 /target/target_hbm
+/target/efa/mflashkv_efa_target
 /runs/
 .DS_Store

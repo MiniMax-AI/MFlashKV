@@ -2,7 +2,7 @@
 
 The `mflashkv_target.ko` module manages the NVMe controller directly and needs exclusive access to an offline device. Before takeover, run `getconf PAGESIZE` on the SSD host and confirm it reports 4096. Verify the PCI bus, device and function (BDF), serial number and all namespaces on the controller. Check for active mounts, swap and other users, and record the native driver binding. Unbinding the native driver removes filesystem access through this controller. For the effects of takeover, writes and driver restoration, see [SSD access while the target module is active](../README.md#ssd-access-while-the-target-module-is-active).
 
-The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda) and [Ascend](../README.md#ascend) examples.
+The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda), [Ascend](../README.md#ascend) and [AWS EFA](../README.md#cuda-on-aws-efa) examples.
 
 ## Shared controller parameters
 
@@ -56,3 +56,24 @@ Build against the UBCORE and UDMA headers and symbols from the running kernel. C
 Export each QID to a new file with `target/target_ctl prepare-urma INDEX QID endpoint.bin`. The endpoint carries NVMe geometry, SSD DMA addresses and a UDMA segment EID, extent, token ID and token value. If the file write fails after the queue is prepared, stop and reinitialize the target before preparing that QID again. [URMA endpoint format](../include/mflashkv/urma_uapi.h)
 
 The driver registers the DRAM buffers and `pci_iomap` mappings with UBCORE `non_pin=1` and a kernel context. SQ and payload segments allow reads and writes. CQ allows reads. Each doorbell has a logical extent of four bytes and allows reads and writes. **The hardware grant covers an entire page, including adjacent doorbells.** Give these tokens only to the trusted queue owner. STOP revokes segments before freeing queues or unmapping BAR. If revocation fails, the mappings stay live for recovery.
+
+## AWS EFA (userspace target)
+
+The experimental EFA backend uses [`target/efa/mflashkv_efa_target`](efa/mflashkv_efa_target.c) instead of the kernel module ([why](../DESIGN.md#aws-efa)). Build it with `make target-efa`. Run it as root on an unbound controller:
+
+```sh
+sudo target/efa/mflashkv_efa_target BDF SERIAL EFA_DEVICE RUN_DIRECTORY [-q QUEUES] [-d DEPTH] [-c RELAY_CPU]
+```
+
+| Option | Behavior |
+|---|---|
+| `BDF`, `SERIAL` | The controller must have no driver bound; the serial is checked against Identify Controller. Any vendor is accepted. NSID 1 is used. |
+| `-q` | NVMe I/O queue pairs (QIDs 1..N, 1 to 64, default 1), limited by the controller's queue count (EC2 instance-store SSDs allow 64). Each gets `target.q<QID>.bin` (and `target.bin` for QID 1). |
+| `-d` | Queue depth, 128 to 2048 (default 2048), capped by the controller's MQES with a warning and rounded down to a power of two. EC2 instance-store SSDs report 128. |
+| `-c` | CPU for the doorbell relay thread (default unpinned). Pin it to a core near the SSD. |
+
+Queues, the command ring and data slots live in 2 MiB hugepages: reserve 1 + ⌈depth/512⌉ per queue, plus one. The target uses physical addresses from `/proc/self/pagemap` as NVMe DMA addresses, so it requires a host without a guest IOMMU (EC2 Nitro instances qualify). All queues share one SRD QP and one relay thread ([design](../DESIGN.md#aws-efa)).
+
+The peer can write only the command ring and the data slots. The relay validates every command record and takes the PRP from the record's own data slot. A rejected record, like any fatal error, disables the controller and stops the target. The target creates an address handle for a queue when its `peer.q<QID>.bin` (or `peer.bin`) file appears in the run directory. Endpoint files are written with mode 0600 and contain access keys. Each queue is probed with a read before it is exported, because a freshly enabled instance-store controller sometimes rejected the first read in our testing. Run one target per SSD, each on the EFA device closest to it.
+
+Stop with SIGINT or SIGTERM. The target deletes its I/O queues, shuts the controller down and prints per-queue counters. Rebind the native driver afterwards.
