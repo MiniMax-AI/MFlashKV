@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <infiniband/efadv.h>
 #include <infiniband/verbs.h>
+#include <sys/random.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cstdio>
@@ -14,7 +15,6 @@
 #include <vector>
 
 namespace mflashkv::efa::detail {
-inline constexpr uint32_t kQkey = MFLASHKV_EFA_QKEY;
 struct BufferResources {
     ibv_mr* mr = nullptr;
 };
@@ -33,6 +33,7 @@ struct LinkResources {
     DeviceLink* device = nullptr;
     std::vector<uintptr_t> mappings; // EFA BAR ranges mapped into the GPU
     NicPeer self{}, peer{};
+    uint32_t qkey = 0; // this QP's QKEY, published in the peer endpoint
 };
 } // namespace mflashkv::efa::detail
 
@@ -217,7 +218,7 @@ static bool valid_region(const mflashkv_region& r, uint64_t minimum) {
 }
 static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
     const auto& e = options.endpoint;
-    if (e.abi != MFLASHKV_EFA_ABI || !e.qid || e.qid > MFLASHKV_QPS || !e.nsid ||
+    if (e.abi != MFLASHKV_EFA_ABI || !e.qkey || (e.qkey >> 31) || !e.qid || e.qid > MFLASHKV_QPS || !e.nsid ||
         !valid_queue_depth(e.depth) ||
         (e.lba_bytes != 512 && e.lba_bytes != 1024 && e.lba_bytes != 2048 && e.lba_bytes != 4096) ||
         !valid_region(e.cmd, uint64_t(e.depth) * sizeof(mflashkv_efa_command)) ||
@@ -235,6 +236,7 @@ static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
               e.depth,
               options.first_block,
               options.block_count ? options.block_count : total - options.first_block};
+    q.nic.qkey = e.qkey;
     auto& m = q.memory;
     m.cmd = e.cmd;
     m.data = e.data;
@@ -280,6 +282,15 @@ static void query_gpu_cq(ibv_cq_ex* cq, CUdeviceptr memory, const uint8_t** ring
     *entries = a.num_entries;
     *entry_size = a.entry_size;
 }
+// Nonzero with bit 31 clear: QKEYs with the high bit set are reserved for privileged use.
+static uint32_t random_qkey() {
+    uint32_t k = 0;
+    while (!k) {
+        require(getrandom(&k, sizeof k, 0) == ssize_t(sizeof k), EIO);
+        k &= 0x7fffffffu;
+    }
+    return k;
+}
 static void configure_nic(LinkResources* r, DeviceLink& q) {
     auto* c = r->context;
     r->cq = gpu_cq(c, &r->cq_memory, kCqEntries);
@@ -305,7 +316,8 @@ static void configure_nic(LinkResources* r, DeviceLink& q) {
     ibv_qp_attr a{};
     a.qp_state = IBV_QPS_INIT;
     a.port_num = 1;
-    a.qkey = kQkey;
+    r->qkey = random_qkey();
+    a.qkey = r->qkey;
     require(!ibv_modify_qp(r->qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY));
     a = {};
     a.qp_state = IBV_QPS_RTR;
@@ -341,7 +353,6 @@ static void configure_nic(LinkResources* r, DeviceLink& q) {
     n.sq_entries = sq.num_entries;
     n.sq_entry_size = sq.entry_size;
     n.remote_qpn = r->peer.qpn;
-    n.qkey = kQkey;
     n.ah = efa_ah.ahn;
 }
 } // namespace mflashkv::efa::detail
@@ -517,6 +528,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         peer->abi = MFLASHKV_EFA_ABI;
         peer->qid = options.endpoint.qid;
         peer->qpn = r->self.qpn;
+        peer->qkey = r->qkey;
         memcpy(peer->gid, r->self.gid, 16);
         return 0;
     } catch (int rc) {

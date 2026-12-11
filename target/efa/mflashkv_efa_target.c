@@ -39,13 +39,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "mflashkv/efa_uapi.h"
 
-#define QKEY MFLASHKV_EFA_QKEY
 #define SEND_DEPTH 4096 /* upper bound; capped by the device's max_sq_wr */
 #define ADMIN_DEPTH 32
 #define MAX_QUEUES 64
@@ -92,7 +92,7 @@ struct queue {
     struct ibv_mr *cmd_mr, *ack_mr, *data_mr; /* only the command ring and data slots are remote-writable */
     int connected;
     struct ibv_ah* _Atomic ah; /* published by the main thread once the peer file arrives */
-    uint32_t peer_qpn;
+    uint32_t peer_qpn, peer_qkey;
     /* relay state */
     uint32_t rung_tail, cq_head, cq_phase, inflight; /* inflight: forwarded, not yet completed */
     uint16_t next_cid;
@@ -374,6 +374,7 @@ struct efa {
     struct ibv_qp_ex* qpx;
     union ibv_gid gid;
     uint32_t outstanding, send_depth;
+    uint32_t qkey; /* random, published in every endpoint */
     uint64_t send_errors;
 };
 static struct efa nic;
@@ -465,7 +466,7 @@ static void relay_cq(struct efa* e, struct queue* q) {
             ibv_wr_set_sge(e->qpx, q->data_mr->lkey, (uintptr_t)(q->data + (size_t)r->slot * 4096), 4096);
         else
             ibv_wr_set_sge(e->qpx, q->ack_mr->lkey, (uintptr_t)(q->mem + Q_ACK), 4);
-        ibv_wr_set_ud_addr(e->qpx, ah, q->peer_qpn, QKEY);
+        ibv_wr_set_ud_addr(e->qpx, ah, q->peer_qpn, q->peer_qkey);
         ++n;
         q->nvme_errors += status != 0;
         if (++q->cq_head == depth) {
@@ -541,7 +542,12 @@ static void efa_open(struct efa* e, const char* name) {
     struct ibv_qp_attr qa = {0};
     qa.qp_state = IBV_QPS_INIT;
     qa.port_num = 1;
-    qa.qkey = QKEY;
+    /* Nonzero with bit 31 clear: QKEYs with the high bit set are reserved for privileged use. */
+    while (!e->qkey) {
+        CHECK(getrandom(&e->qkey, sizeof e->qkey, 0) == (ssize_t)sizeof e->qkey, "getrandom");
+        e->qkey &= 0x7fffffffu;
+    }
+    qa.qkey = e->qkey;
     CHECK(!ibv_modify_qp(e->qp, &qa, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY), "INIT");
     memset(&qa, 0, sizeof qa);
     qa.qp_state = IBV_QPS_RTR;
@@ -573,6 +579,7 @@ static void export_endpoint(struct efa* e, struct queue* q, const char* dir) {
     CHECK(ep, "allocation");
     ep->abi = MFLASHKV_EFA_ABI;
     ep->qpn = e->qp->qp_num;
+    ep->qkey = e->qkey;
     memcpy(ep->gid, e->gid.raw, 16);
     ep->cmd = (struct mflashkv_region){(uintptr_t)(q->mem + Q_CMD), q->cmd_mr->rkey, depth * 64};
     ep->data = (struct mflashkv_region){(uintptr_t)q->data, q->data_mr->rkey, depth * 4096};
@@ -615,8 +622,8 @@ static int try_connect(struct efa* e, struct queue* q, const char* dir) {
         free(peer);
         return 0; /* still being written */
     }
-    if (peer->abi != MFLASHKV_EFA_ABI || peer->qid != q->qid) {
-        fprintf(stderr, "ignoring %s: wrong ABI or QID\n", path);
+    if (peer->abi != MFLASHKV_EFA_ABI || peer->qid != q->qid || !peer->qkey || (peer->qkey >> 31)) {
+        fprintf(stderr, "ignoring %s: wrong ABI, QID or QKEY\n", path);
         free(peer);
         return 0;
     }
@@ -627,6 +634,7 @@ static int try_connect(struct efa* e, struct queue* q, const char* dir) {
     struct ibv_ah* ah = ibv_create_ah(e->pd, &attr);
     CHECK(ah, "address handle for peer of QID %u", q->qid);
     q->peer_qpn = peer->qpn;
+    q->peer_qkey = peer->qkey;
     atomic_store_explicit(&q->ah, ah, memory_order_release);
     printf("QID %u: peer QPN %u connected\n", q->qid, peer->qpn);
     free(peer);

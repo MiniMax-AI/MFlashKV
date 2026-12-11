@@ -37,6 +37,10 @@ inline constexpr uint32_t kSqEntries = 1024;
 inline constexpr uint32_t kCqEntries = 2048;
 // Receive CQ entries: one unsolicited write-with-immediate per NVMe command.
 inline constexpr uint32_t kRxEntries = 4096;
+// Writes that fail with an unresponsive, unknown or unreachable peer (EFA status 13, 14, 15) within
+// this window after a link's first post are re-posted, each at most once per backoff: the target
+// may not have created its address handle for this initiator yet.
+inline constexpr uint64_t kRetryWindowNs = 1000000000ull, kRetryBackoffNs = 10000000ull;
 static_assert(kRxEntries >= kQueueDepth);
 static_assert(sizeof(mflashkv_efa_command) == 64);
 
@@ -46,6 +50,7 @@ struct LinkStatistics {
     uint64_t rdma_ops = 0;    // EFA WQEs posted by the GPU
     uint64_t batches = 0;
     uint64_t failures = 0;
+    uint64_t retries = 0; // WQEs re-posted within kRetryWindowNs
 };
 
 struct alignas(4096) LocalStorage {
@@ -80,7 +85,7 @@ struct EfaQueue {
     uint32_t sq_entries = 0, sq_entry_size = 0;
     uint32_t cq_entries = 0, cq_entry_size = 0;
     uint32_t rx_entries = 0, rx_entry_size = 0;
-    uint32_t remote_qpn = 0, qkey = 0;
+    uint32_t remote_qpn = 0, qkey = 0; // the target QP and its QKEY
     uint16_t ah = 0;
 };
 struct NvmeState {
@@ -92,6 +97,12 @@ struct NicState {
     uint32_t sq_rung = 0; // WQEs covered by the last doorbell
     uint32_t cq_ci = 0;   // send CQEs consumed
     uint32_t rx_ci = 0;   // receive CQEs consumed
+    uint64_t first_post_ns = 0;
+};
+// Parameters of an in-flight WQE, kept so a retryable failure can be re-posted.
+struct PostedWqe {
+    uint64_t remote = 0, local = 0, posted_ns = 0;
+    uint32_t rkey = 0, lkey = 0, bytes = 0, op = 0;
 };
 struct SubmitState {
     uint32_t count = 0;
@@ -116,6 +127,7 @@ struct DeviceLink : IoLinkDevice {
     EfaQueue nic{};
     LinkStateDevice state{};
     LinkStatistics statistics{};
+    PostedWqe posted[kSqEntries]{};
 };
 
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };

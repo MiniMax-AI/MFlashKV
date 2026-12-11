@@ -19,12 +19,14 @@
  * a successful read, the 4 KiB slot to the caller's buffer; otherwise 4 bytes
  * to the route address. The initiator observes completions on its local
  * receive CQ only.
+ *
+ * Each side picks a random QKEY for its own QP and publishes it in its
+ * endpoint; the peer sends with that QKEY, and the NIC drops anything else.
  */
 #include <linux/types.h>
 #include "target_uapi.h"
 
-#define MFLASHKV_EFA_ABI 2
-#define MFLASHKV_EFA_QKEY 0x4d464b56u /* "MFKV" */
+#define MFLASHKV_EFA_ABI 3
 
 struct mflashkv_efa_command {
     __u8 opcode, flags;
@@ -45,4 +47,6 @@ struct mflashkv_efa_endpoint {
     /* SSD DMA addresses of the data slots. */
     __u64 data_dma[MFLASHKV_DEPTH], ns_blocks;
     __u32 lba_bytes, qid, depth, nsid;
+    __u32 qkey; /* QKEY of the sender's QP; nonzero, bit 31 clear */
+    __u32 reserved;
 };

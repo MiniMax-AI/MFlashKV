@@ -87,8 +87,9 @@ __device__ __forceinline__ void store16(uint8_t* p, uint4 v) {
     asm volatile("st.volatile.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                  : "memory");
 }
+// In-flight WQEs are bounded by kSqEntries (PostedWqe slots) even if the device SQ is larger.
 __device__ __forceinline__ uint32_t sq_free(const DeviceLink* q) {
-    return q->nic.sq_entries - (q->state.nic.sq_pc - q->state.nic.cq_ci);
+    return min(q->nic.sq_entries, kSqEntries) - (q->state.nic.sq_pc - q->state.nic.cq_ci);
 }
 // Leader only. Publishes every WQE posted since the last doorbell.
 __device__ inline void ring(DeviceLink* q) {
@@ -124,9 +125,17 @@ __device__ inline void post(DeviceLink* q, uint8_t op, uint64_t remote, uint32_t
         store16(slot + 16 * k, src[k]);
     for (uint32_t k = 4; k < n.sq_entry_size / 16; ++k)
         store16(slot + 16 * k, make_uint4(0, 0, 0, 0));
+    const uint64_t t = now_ns();
+    q->posted[pc & (kSqEntries - 1)] = {remote, l, t, rkey, lkey, bytes, op};
+    if (!q->state.nic.first_post_ns)
+        q->state.nic.first_post_ns = t;
     q->state.nic.sq_pc = pc + 1;
     ++q->statistics.rdma_ops;
     ring(q);
+}
+// EFA completion status: 13 unresponsive remote, 14 unknown peer, 15 unreachable remote.
+__device__ __forceinline__ bool retryable(DeviceLink* q, uint32_t status) {
+    return status >= 13 && status <= 15 && now_ns() - q->state.nic.first_post_ns < kRetryWindowNs;
 }
 // All lanes. Waits until every posted WQE completed. False on error or deadline.
 __device__ inline bool drain(DeviceLink* q, const Lanes& L, uint64_t deadline) {
@@ -139,11 +148,22 @@ __device__ inline bool drain(DeviceLink* q, const Lanes& L, uint64_t deadline) {
             const uint32_t w = load_cqe_word0(n.cq_ring + size_t(ci & (n.cq_entries - 1)) * n.cq_entry_size);
             const uint32_t phase = ((ci / n.cq_entries) & 1) ^ 1;
             if (((w >> 24) & 1) == phase) {
-                if ((w >> 16) & 0xff) {
-                    ok = 0;
-                    q->state.nic_error = (w >> 16) & 0xff;
-                }
+                const uint32_t status = (w >> 16) & 0xff;
                 q->state.nic.cq_ci = ci + 1;
+                if (status && ok && retryable(q, status)) {
+                    // Consuming the CQE freed the slot the retry needs. The req_id is the failed
+                    // WQE's producer index. The backoff runs from that WQE's own post, so a whole
+                    // wave of failures waits once rather than once per WQE.
+                    const PostedWqe p = q->posted[(w & 0xffff) & (kSqEntries - 1)];
+                    for (const uint64_t until = min(p.posted_ns + kRetryBackoffNs, deadline); now_ns() < until;)
+                        ;
+                    post(q, uint8_t(p.op), p.remote, p.rkey, reinterpret_cast<const void*>(p.local), p.lkey,
+                         p.bytes);
+                    ++q->statistics.retries;
+                } else if (status) {
+                    ok = 0;
+                    q->state.nic_error = status;
+                }
                 continue;
             }
             if (now_ns() > deadline) {

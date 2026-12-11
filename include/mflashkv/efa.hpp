@@ -50,7 +50,8 @@ struct IoBuffer {
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 // Writes the initiator's identity to local_peer; hand it to the target's connect step.
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_efa_endpoint* local_peer);
-// Call after the target prints "connected" for this peer (there is no handshake yet).
+// Call after the target reports this peer connected. Ordering is the caller's (as for the RoCE
+// backend); writes that still find no address handle at the target are retried for kRetryWindowNs.
 [[nodiscard]] int activate_link(IoLink*);
 [[nodiscard]] int query_link_state(const IoLink*, LinkLifecycle*);
 [[nodiscard]] int close_link(IoLink*);
