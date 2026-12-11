@@ -42,7 +42,7 @@ cleanup
 # Scale stages against scripted RAM peers (examples/musa/scale.cc): mixed
 # registrations, two queue depths in one launch, Fused and Pipelined, injected
 # faults and refused options.
-for stage in mixed depths nvme qid dupcid ackfail mwackfail stop rejects; do
+for stage in mixed depths nvme qid dupcid ackfail ackfailf mwackfail stop rejects; do
     dir=$(mktemp -d)
     head -c $((32 * 4096)) /dev/urandom > "$dir/oracle"
     depth=2048

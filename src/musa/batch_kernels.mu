@@ -24,9 +24,7 @@ __global__ void issue(const IoBatch* batches, Operation op) {
     if (!posted && d.count) {
         fail(d);
         if (leader()) {
-            for (unsigned i = 0; i < d.count; ++i)
-                if (b.results[i].code == IoCode::Pending || b.results[i].code == IoCode::Success)
-                    b.results[i] = {IoCode::TransportError};
+            fail_pending(b.results, d.count);
             d.count = 0;
         }
     }
@@ -40,18 +38,17 @@ __global__ void finish(const IoBatch* batches, ReadPolicy policy) {
     }
     __syncthreads();
     unsigned first = 0;
+    PendingReads pending{d.local->pending_slots};
     while (sh.word) {
         const unsigned count = d.count; // stable until the leader clears it below
         const bool final = first + count >= *b.requests.count;
         bool nvme_error = false, error = false;
-        if (!finish_wave(d, b.requests.items + first, b.results + first, first, nvme_error, final)) {
+        if (!finish_wave(d, b.requests.items + first, b.results + first, pending, nvme_error, final)) {
             fail(d);
-            if (leader())
-                // An error completion hides which earlier work failed, so every
-                // page read it does not confirm is withdrawn from its requests.
-                for (unsigned i = d.unconfirmed; i < first + count; ++i)
-                    if (b.results[i].code == IoCode::Pending || b.results[i].code == IoCode::Success)
-                        b.results[i] = {IoCode::TransportError};
+            if (leader()) {
+                pending.settle(IoCode::TransportError); // may belong to the preceding wave
+                fail_pending(b.results + first, count);
+            }
             error = true;
         }
         first += count;
@@ -64,17 +61,27 @@ __global__ void finish(const IoBatch* batches, ReadPolicy policy) {
             break; // an NVMe error ends the batch after draining its wave
         const bool posted =
             issue_wave(d, b.requests.items + first, b.results + first, *b.requests.count - first);
-        if (!posted && d.count)
-            fail(d);
-        if (leader()) {
-            if (!posted) {
-                for (unsigned i = 0; i < d.count; ++i)
-                    if (b.results[first + i].code == IoCode::Pending || b.results[first + i].code == IoCode::Success)
-                        b.results[first + i] = {IoCode::TransportError};
+        if (!posted) {
+            if (d.count) {
+                fail(d);
+                if (leader())
+                    fail_pending(b.results + first, d.count);
+            } else {
+                // Validation rejected the next wave before posting anything.
+                // Retire the preceding wave's unsignaled ACK and page reads.
+                const bool ok = enqueue_one(d, false, d.cq, 0, &d.local->scratch, d.key, 4, 0x80) && flush(d);
+                if (!ok)
+                    fail(d);
+                if (leader() && ok)
+                    pending.settle(IoCode::Success);
+            }
+            if (leader()) {
+                pending.settle(IoCode::TransportError);
                 d.count = 0;
             }
-            sh.word = d.count;
         }
+        if (leader())
+            sh.word = d.count;
         __syncthreads();
     }
 }

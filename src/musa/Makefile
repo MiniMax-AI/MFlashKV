@@ -13,7 +13,7 @@ LDLIBS += -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa -libverbs -lmlx5
 OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
 # Private headers: the queue and link layout, the host-side resource structs,
 # the RNIC primitives and the NVMe wave logic.
-PRIVATE := rdma_queue.hpp host_internal.hpp rdma.muh batch.muh
+PRIVATE := rdma_queue.hpp host_internal.hpp rdma.muh batch.muh pending_reads.hpp
 all: $(BUILD)/libmflashkv_musa.a $(BUILD)/probe $(BUILD)/read $(BUILD)/ram_target $(BUILD)/graph $(BUILD)/scale $(BUILD)/perf $(BUILD)/cpu_baseline
 $(BUILD):
 	mkdir -p $@

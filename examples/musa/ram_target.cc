@@ -156,16 +156,19 @@ int script(Ram& ram, const std::string& dir, const mflashkv_endpoint& e, ibv_mr*
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 return 0;
             }
+            const bool ack_fails = kind == "ackfail" || (kind == "mwackfail" && first + wave == count);
+            if (ack_fails) {
+                // Revoke the key before publishing any CQEs the initiator can acknowledge.
+                check(ibv_dereg_mr(ack_mr), "revoke CQ acknowledgement key");
+                ack_mr = nullptr;
+            }
             if (kind == "partial") {
                 publish(0, wave / 2);
                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
                 publish(wave / 2, wave - wave / 2);
             } else if (!pre)
                 publish(0, wave);
-            if (kind == "ackfail" || (kind == "mwackfail" && first + wave == count)) {
-                ibv_dereg_mr(ack_mr); // the acknowledgement fails with a remote protection error
-                ack_mr = nullptr;
-            } else if (kind != "mwackfail" && kind != "qid" && kind != "dupcid") { // a poisoned link never acknowledges
+            if (!ack_fails && kind != "mwackfail" && kind != "qid" && kind != "dupcid") {
                 await_db(ackp, tail, "CQ doorbell");
                 seen[seen_i++ % seen.size()] = {position, tail};
             }

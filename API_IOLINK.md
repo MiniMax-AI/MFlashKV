@@ -93,7 +93,7 @@ The MUSA initiator lives in `mflashkv::musa` and follows the CUDA interface with
 - `MFLASHKV_BUFFER_HBM` is refused with `-ENOTSUP`.
 - The batch array must be in device memory. `submit_batches` and `finish_batches` read it in the kernel and return `-EINVAL` for a host array.
 - `finish_batches` takes a `ReadPolicy` (`Fused`, the default, or `Pipelined`). It is read at launch or capture. With `Fused`, the page of a request that later reports an SSD error may hold fetched data.
-- A transport fault withdraws `Success` from every request whose page read the error completion does not confirm. Those requests report `TransportError` and the link requires recovery.
+- A read reports `Success` only after its page transfer is confirmed by the NIC. A later transport fault preserves those results, marks unconfirmed requests `TransportError`, and leaves the link requiring recovery.
 
 ## Ascend
 

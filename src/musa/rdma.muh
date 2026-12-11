@@ -139,7 +139,6 @@ __device__ bool wait(DeviceLink& d) {
             *q.cq_db = be(++q.consumer & 0xffffff);
             __threadfence_system();
             q.pending = 0; // one completion retires exactly the blocks posted before it
-            d.unconfirmed = d.wave; // and confirms every page read among them
             ok = true;
             break;
         }

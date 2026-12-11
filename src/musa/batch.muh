@@ -1,4 +1,5 @@
 #pragma once
+#include "pending_reads.hpp"
 #include "rdma.muh"
 
 namespace mflashkv::musa {
@@ -74,14 +75,11 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
     }
     return true;
 }
-// All lanes. `final` signals the CQ-head acknowledgement; otherwise it stays
-// with the chain that the next wave's first completion read retires.
-// s.seen[slot] bits: 1 a successful CQE arrived, 2 its page fetch was posted.
-__device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, unsigned first, bool& nvme_error,
-                            bool final) {
-    if (leader())
-        d.wave = first;
-    __syncthreads();
+// All lanes. Signal the CQ-head acknowledgement at the end of the batch;
+// otherwise the next wave's first snapshot retires it.
+// s.seen[slot] bits: 1 a successful CQE arrived, 2 its speculative fetch completed with the snapshot.
+__device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, PendingReads& pending,
+                            bool& nvme_error, bool final) {
     auto& s = *d.local;
     const bool read = d.op == Operation::Read, fused = d.policy == ReadPolicy::Fused && read;
     bool progress = true;
@@ -120,6 +118,10 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
             }
         if (!flush(d))
             return false;
+        // This completion covers fallback reads from the preceding snapshot
+        // (or wave), and any fused reads posted with this snapshot.
+        if (leader())
+            pending.settle(IoCode::Success);
         // Consume only the phase-valid prefix of the snapshot.
         unsigned prefix = 0;
         if (leader()) {
@@ -164,6 +166,18 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
             __syncthreads();
             continue; // nothing published yet; take another snapshot
         }
+        if (leader()) {
+            // Fused reads were covered by the snapshot completion; writes
+            // need only their successful NVMe CQE.
+            for (unsigned g = 0; g < d.count; ++g) {
+                if (s.seen[g] == 3 || (!read && s.seen[g] == 1)) {
+                    out[g] = {IoCode::Success};
+                    s.seen[g] = 0;
+                } else if (s.seen[g] == 2)
+                    s.seen[g] = 0; // speculated, but its CQE has not arrived
+            }
+        }
+        __syncthreads();
         // Fetch seen slots that Fused did not cover; consecutive slots share one WQE.
         for (unsigned g = 0; read && g < d.count;) {
             if ((s.seen[g] & 3) != 1) {
@@ -176,27 +190,22 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
             if (!pages(d, false, req, g, m, 0))
                 return false;
             if (leader()) {
-                for (uint32_t t = 0; t < m; ++t)
-                    s.seen[g + t] |= 2;
+                pending.results = out;
+                for (uint32_t t = 0; t < m; ++t) {
+                    s.seen[g + t] = 0;
+                    pending.slots[pending.count++] = g + t;
+                }
                 d.stats.data_reads += m;
             }
             __syncthreads();
             g += m;
         }
-        if (leader())
-            // Success is published only after the page DMA that fills the slot completed.
-            for (unsigned g = 0; g < d.count; ++g) {
-                if ((s.seen[g] & 3) == 3 || (!read && s.seen[g] == 1)) {
-                    out[g] = {IoCode::Success};
-                    s.seen[g] = 0;
-                } else if (s.seen[g] == 2)
-                    s.seen[g] = 0; // speculated, but its CQE has not arrived
-            }
         done += prefix;
         __syncthreads();
     }
+    final = final || nvme_error;
     if (leader())
-        s.cq_head = d.head, d.unconfirmed = first; // this wave's page reads are posted, not yet confirmed
+        s.cq_head = d.head;
     // Fenced: the acknowledgement that frees the target's slots, and the
     // completion that publishes Success, both wait for every page read before them.
     if (!enqueue_one(d, true, d.cqdb, 0, &s.cq_head, d.key, 4, final ? uint8_t(0x88) : uint8_t(0x80)))
@@ -209,7 +218,7 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
         return true; // the next wave's first completion confirms this wave
     const bool ok = wait(d);
     if (leader() && ok)
-        d.unconfirmed = first + d.count;
+        pending.settle(IoCode::Success);
     return ok;
 }} // namespace
 } // namespace mflashkv::musa

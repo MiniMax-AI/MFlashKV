@@ -29,6 +29,7 @@ struct alignas(4096) Storage {
     nvme::Completion cqe[kQueueDepth];
     uint32_t sq_tail, cq_head, scratch;
     uint8_t seen[kQueueDepth];
+    uint16_t pending_slots[kQueueDepth];
     uint64_t dma[kQueueDepth];
 };
 struct DeviceLink : IoLinkDevice {
@@ -40,9 +41,6 @@ struct DeviceLink : IoLinkDevice {
     uint64_t first, blocks;
     uint32_t max_polls, polls;
     uint32_t tail, head, phase, count, fault;
-    // Requests whose page reads were posted but not yet covered by a completion
-    // run from `unconfirmed`; `wave` is the first request of the current wave.
-    uint32_t wave, unconfirmed;
     uint16_t cid, base;
     Operation op;
     ReadPolicy policy;

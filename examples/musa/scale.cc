@@ -53,8 +53,9 @@ const Expect kMixedExpect[] = {
     {2, 2048, 2, 2, 2048, 2048, 2, 2, 355, 0}, {2, 2048, 2, 2, 2048, 2048, 2, 2, 355, 0},
     {33, 65540, 33, 33, 65540, 65540, 33, 33, -1, 0}};
 static_assert(sizeof(kMixed) / sizeof(kMixed[0]) == sizeof(kMixedExpect) / sizeof(kMixedExpect[0]));
-const Line kFaults[] = {{"nvme", 3000, 5},      {"qid", 37, 9},   {"dupcid", 37, 9},
-                        {"ackfail", 37, 0}, {"mwackfail", 3000, 0}, {"stop", 9, 0}};
+const Line kFaults[] = {{"nvme", 3000, 5},     {"qid", 37, 9},         {"dupcid", 37, 9},
+                        {"ackfail", 37, 0},    {"ackfailf", 37, 0},     {"mwackfail", 3000, 0},
+                        {"stop", 9, 0}};
 struct Oracle {
     std::array<uint8_t, 32 * 4096> bytes{};
     uint8_t at(unsigned page, unsigned j) const {
@@ -381,21 +382,28 @@ void fault(Session& s, const std::string& stage, const std::string& dir, const O
     const auto before = state(l);
     // A two-wave line needs a layout that stays inside the registrations.
     const Layout layout = multi ? Layout::Single : Layout::Mixed;
-    const Input in = launch(s, l, line, 0, line.count, layout, Policy::Pipelined);
+    const Policy policy = policy_of(line);
+    const Input in = launch(s, l, line, 0, line.count, layout, policy);
     const auto after = state(l);
-    // Only page reads covered by a completion count: a failing acknowledgement
-    // withdraws the wave it belongs to and every wave not confirmed since.
-    const uint32_t good = multi ? 2047 : 0;
+    const bool ack_failure = stage == "ackfail" || stage == "ackfailf" || multi;
+    const uint32_t last_wave = multi ? 2047 : 0;
     if (nvme)
         expect_nvme(l, in, 2047, Policy::Pipelined, oracle, 0);
     else {
         for (uint32_t k = 0; k < line.count; ++k) {
-            if (in.results[k].code != (k < good ? IoCode::Success : IoCode::TransportError))
+            // The final wave's CQEs arrive in descending CID order. Fused
+            // confirms the first CQE's page with the snapshot; Pipelined's
+            // last CQE requires a page read covered only by the failed ACK.
+            const bool must_succeed = k < last_wave || (policy == Policy::Fused && k == line.count - 1);
+            const bool must_fail = !ack_failure || (policy == Policy::Pipelined && k == last_wave);
+            const IoCode code = in.results[k].code;
+            if ((!must_fail && code == IoCode::Success) || (!must_succeed && code == IoCode::TransportError)) {
+                if (code == IoCode::Success)
+                    page_matches(l, layout, k, &oracle, k);
+            } else {
                 throw std::runtime_error("request " + std::to_string(k) + " has IoCode=" +
-                                        std::to_string(unsigned(in.results[k].code)) + ", expected " +
-                                        std::to_string(unsigned(k < good ? IoCode::Success : IoCode::TransportError)));
-            if (k < good && !page_matches(l, layout, k, &oracle, k))
-                throw std::runtime_error("wrong payload at request " + std::to_string(k));
+                                         std::to_string(unsigned(code)) + " after fault " + stage);
+            }
         }
     }
     if (nvme) {
@@ -546,7 +554,7 @@ int rejects(const char* hca, int gid) {
 }
 } // namespace
 // Usage: scale STAGE RUN_DIR LOCAL_HCA GID_INDEX ORACLE_32x4096B
-// Stages: mixed, depths, nvme, qid, dupcid, ackfail, mwackfail, stop, rejects.
+// Stages: mixed, depths, nvme, qid, dupcid, ackfail, ackfailf, mwackfail, stop, rejects.
 // Every stage except rejects needs ram_target --script peers; see tests/musa_ram_e2e.sh.
 int main(int argc, char** argv) {
     if (argc != 6) {
