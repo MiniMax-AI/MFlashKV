@@ -19,10 +19,11 @@ pip install torch            # any CUDA build of PyTorch
 TORCH_CUDA_ARCH_LIST="8.0;9.0" pip install --no-build-isolation ./python
 ```
 
-The extension compiles `lru/cuda/lru.cu`. PureLRU only needs cooperative
-launches, so it builds for `sm_70` and newer, not only Hopper. Set
-`MFLASHKV_NO_CUDA=1` to install just the Python code; `create_lru` then
-falls back to `ReferenceLRU`.
+The extension compiles `lru/cuda/lru.cu`. PureLRU uses cooperative launches
+and warp reductions (`__reduce_add_sync`), so it builds for `sm_80` and newer
+(Ampere, Ada, Hopper, Blackwell), not only Hopper. Architectures older than 8.0
+are dropped from `TORCH_CUDA_ARCH_LIST`. Set `MFLASHKV_NO_CUDA=1` to install
+just the Python code; `create_lru` then falls back to `ReferenceLRU`.
 
 ## How the store works
 
