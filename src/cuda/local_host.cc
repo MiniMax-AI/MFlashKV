@@ -10,11 +10,9 @@
 #include <unistd.h>
 
 namespace mflashkv::cuda::detail {
-// Both transports use the same namespace geometry and SSD-visible slot addresses.
-int import_geometry(LinkRemoteDevice& remote, const mflashkv_endpoint& e, uint32_t ssd_id, uint64_t first,
-                    uint64_t count) {
-    if (e.abi != MFLASHKV_ABI || !e.qid || e.qid > MFLASHKV_QPS || !e.nsid || !valid_queue_depth(e.depth) ||
-        e.buffer_slots != e.depth || e.buffer_kind > MFLASHKV_BUFFER_HBM ||
+static int import_range(LinkRemoteDevice& remote, const mflashkv_endpoint& e, uint32_t ssd_id,
+                        uint64_t first, uint64_t count) {
+    if (e.abi != MFLASHKV_ABI || !e.qid || !e.nsid || e.buffer_slots != e.depth ||
         (e.lba_bytes != 512 && e.lba_bytes != 1024 && e.lba_bytes != 2048 && e.lba_bytes != 4096))
         return -EINVAL;
     const uint64_t total = e.ns_blocks / (kBlockBytes / e.lba_bytes);
@@ -24,6 +22,13 @@ int import_geometry(LinkRemoteDevice& remote, const mflashkv_endpoint& e, uint32
                    e.buffer_slots, first, count ? count : total - first};
     remote.memory.buffer_kind = e.buffer_kind;
     return 0;
+}
+
+int import_geometry(LinkRemoteDevice& remote, const mflashkv_endpoint& e, uint32_t ssd_id, uint64_t first,
+                    uint64_t count) {
+    if (e.qid > MFLASHKV_QPS || !valid_queue_depth(e.depth) || e.buffer_kind > MFLASHKV_BUFFER_HBM)
+        return -EINVAL;
+    return import_range(remote, e, ssd_id, first, count);
 }
 
 int import_slots(LinkRemoteDevice& remote, const mflashkv_endpoint& e) {
@@ -97,8 +102,7 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
     const uint32_t sq_bytes = e.depth * sizeof(nvme::Command);
     const uint32_t cq_bytes = e.depth * sizeof(nvme::Completion);
     const uint32_t pool_bytes = e.depth * kBlockBytes;
-    size_t cq_offset = sq_bytes;
-    uint8_t *queues, *pool;
+    uint8_t *sq, *cq, *pool;
     if (e.buffer_kind == MFLASHKV_BUFFER_HBM) {
         CUipcMemHandle handle;
         static_assert(sizeof(handle) == sizeof(claim.ipc.ipc_handle));
@@ -106,16 +110,42 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
         CUdeviceptr ptr;
         if (int rc = cuda_error(cuIpcOpenMemHandle(&ptr, handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)))
             throw rc;
-        queues = reinterpret_cast<uint8_t*>(ptr);
-        cq_offset = MFLASHKV_SQ_BYTES;
-        pool = queues + MFLASHKV_QUEUE_BYTES;
+        sq = reinterpret_cast<uint8_t*>(ptr);
+        cq = sq + MFLASHKV_SQ_BYTES;
+        pool = sq + MFLASHKV_QUEUE_BYTES;
     } else {
-        queues = map_local(r, MFLASHKV_LOCAL_QUEUE_OFFSET, sq_bytes + cq_bytes);
+        if (e.buffer_kind == MFLASHKV_BUFFER_SHARED) {
+            auto ring = [&](off_t offset, uint32_t bytes, uint32_t flag) {
+                const unsigned flags = (claim.shared.flags & flag) ? cudaHostRegisterIoMemory : 0;
+                return map_local(r, offset, (bytes + 4095u) & ~4095u, flags);
+            };
+            sq = ring(MFLASHKV_LOCAL_QUEUE_OFFSET, sq_bytes, MFLASHKV_SHARED_SQ_IO);
+            cq = ring(MFLASHKV_LOCAL_CQ_OFFSET, cq_bytes, MFLASHKV_SHARED_CQ_IO);
+        } else {
+            sq = map_local(r, MFLASHKV_LOCAL_QUEUE_OFFSET, sq_bytes + cq_bytes);
+            cq = sq + sq_bytes;
+        }
         pool = map_local(r, MFLASHKV_LOCAL_DATA_OFFSET, pool_bytes);
     }
-    memory.sq = {reinterpret_cast<uintptr_t>(queues), 0, sq_bytes};
-    memory.cq = {reinterpret_cast<uintptr_t>(queues + cq_offset), 0, cq_bytes};
+    memory.sq = {reinterpret_cast<uintptr_t>(sq), 0, sq_bytes};
+    memory.cq = {reinterpret_cast<uintptr_t>(cq), 0, cq_bytes};
     memory.data = {reinterpret_cast<uintptr_t>(pool), 0, pool_bytes};
+}
+
+static int return_shared_queue(const IoLink& link) {
+    const int fd = link.resources->target_fd;
+    if (!link.device) // Open failed before the queue was published.
+        return ioctl(fd, MFLASHKV_LOCAL_CANCEL, nullptr) ? -errno : 0;
+    LinkStateDevice state;
+    if (int rc = cuda_error(cudaMemcpy(&state, &link.device->state, sizeof(state), cudaMemcpyDeviceToHost)))
+        return rc;
+    if (state.fault)
+        return -EIO;
+    if (state.submit.count)
+        return -EBUSY;
+    const auto& n = state.nvme;
+    mflashkv_shared_queue final{n.sq_tail, n.cq_head, n.cq_phase, 0, 0};
+    return ioctl(fd, MFLASHKV_LOCAL_RETURN, &final) ? -errno : 0;
 }
 } // namespace mflashkv::cuda::detail
 
@@ -137,7 +167,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         auto owner = std::make_unique<detail::LinkResources>();
         auto* r = owner.get();
         // Reserve the doorbell, queue and data mappings before claiming the QID.
-        r->mappings.reserve(3);
+        r->mappings.reserve(4);
         r->gpu = o.gpu;
         r->target_fd = open(o.target_device, O_RDWR | O_CLOEXEC);
         if (r->target_fd < 0)
@@ -153,10 +183,16 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         DeviceLink initial{};
         initial.transport = LinkTransport::Local;
         initial.timeout_ns = o.timeout_ns;
-        if (int rc = detail::import_geometry(initial.remote, claim.target.endpoint, o.index, o.first_block,
-                                              o.block_count))
+        const auto& e = claim.target.endpoint;
+        if (e.buffer_kind == MFLASHKV_BUFFER_SHARED) {
+            if (e.depth < 2 || e.depth > kQueueDepth)
+                throw -EINVAL;
+            if (int rc = detail::import_range(initial.remote, e, o.index, o.first_block, o.block_count))
+                throw rc;
+        } else if (int rc = detail::import_geometry(initial.remote, e, o.index, o.first_block, o.block_count)) {
             throw rc;
-        if (initial.remote.memory.buffer_kind == MFLASHKV_BUFFER_HBM) {
+        }
+        if (e.buffer_kind == MFLASHKV_BUFFER_HBM) {
             if (memcmp(gpu.uuid.bytes, claim.ipc.gpu_uuid, sizeof(gpu.uuid.bytes)))
                 throw -EXDEV;
             if (gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
@@ -165,12 +201,16 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         // A claim consumes the QID. Only the successful claim owns the current slot addresses.
         if (ioctl(r->target_fd, MFLASHKV_LOCAL_CLAIM, &claim))
             throw -errno;
-        if (int rc = detail::import_slots(initial.remote, claim.target.endpoint))
+        link->remote.memory.buffer_kind = e.buffer_kind;
+        if (int rc = detail::import_slots(initial.remote, e))
             throw rc;
-        // Keep the imported addresses on the host even if descriptor setup fails.
+        detail::map_staging(*r, initial.remote.memory, claim);
         link->remote = {{}, initial.remote.nvme, initial.remote.memory};
-        detail::map_staging(*r, link->remote.memory, claim);
-        initial.remote.memory = link->remote.memory;
+        if (e.buffer_kind == MFLASHKV_BUFFER_SHARED) {
+            const auto& s = claim.shared;
+            initial.remote.nvme.first_block += s.partition_start;
+            initial.state.nvme = {s.sq_tail, s.cq_head, s.cq_phase, MFLASHKV_SHARED_CID_BASE};
+        }
         detail::checked(cudaMalloc(&r->device, sizeof(initial)));
         detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         detail::checked(cudaStreamSynchronize(nullptr));
@@ -180,8 +220,11 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
     } catch (const std::bad_alloc&) {
         return -ENOMEM;
     } catch (int rc) {
-        if (rc == kProcessExitRequired)
+        if (rc == kProcessExitRequired) {
+            if (link->remote.memory.buffer_kind == MFLASHKV_BUFFER_SHARED)
+                (void)detail::return_shared_queue(*link);
             return rc;
+        }
         const int cleanup = close_link(link);
         return cleanup ? cleanup : rc;
     }
@@ -208,12 +251,18 @@ int close_link(IoLink* link) {
     if (link->transport == LinkTransport::None)
         return 0;
     auto* r = link->resources;
-    r->lifecycle = LinkLifecycle::Closing;
     if (int rc = detail::cuda_error(cudaSetDevice(r->gpu)))
         return rc;
     if (r->device) {
         if (int rc = detail::cuda_error(cudaDeviceSynchronize()))
             return rc;
+    }
+    if (link->remote.memory.buffer_kind == MFLASHKV_BUFFER_SHARED && r->lifecycle != LinkLifecycle::Closing) {
+        if (int rc = detail::return_shared_queue(*link))
+            return rc;
+    }
+    r->lifecycle = LinkLifecycle::Closing;
+    if (r->device) {
         if (int rc = detail::cuda_error(cudaFree(r->device)))
             return rc;
         r->device = nullptr;

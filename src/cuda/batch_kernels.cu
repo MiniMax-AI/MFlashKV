@@ -16,7 +16,9 @@ __device__ bool submit_wave(DeviceLink* q, const detail::Lanes& lanes, Operation
         return false;
     if (!lanes.rank) {
         const uint16_t cid = state.next_cid;
-        state.next_cid = nvme::advance_cid(cid, n);
+        state.next_cid = q->remote.memory.buffer_kind == MFLASHKV_BUFFER_SHARED
+                             ? uint16_t(cid + 0x1000u)
+                             : nvme::advance_cid(cid, n);
         state.sq_tail = tail;
         q->state.submit = {n, cid, op, detail::now_ns() + q->timeout_ns};
         q->statistics.nvme_submitted += n;
