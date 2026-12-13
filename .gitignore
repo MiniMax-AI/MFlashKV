@@ -10,3 +10,7 @@
 /target/target_hbm
 /runs/
 .DS_Store
+/python/build/
+/python/*.egg-info/
+/python/mflashkv/*.so
+__pycache__/
