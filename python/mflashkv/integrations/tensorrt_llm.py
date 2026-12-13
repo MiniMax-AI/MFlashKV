@@ -41,6 +41,9 @@ except ImportError:  # older releases address every block
 
 logger = logging.getLogger(__name__)
 
+# Releases before the failed-load protocol cannot restart a request whose load came up short.
+_RUNTIME_REPORTS_FAILED_LOADS = hasattr(KvCacheConnectorWorker, "reports_failed_loads")
+
 
 def _store_name(llm_args) -> str:
     return os.environ.get("MFLASHKV_STORE_NAME", f"trtllm:{getattr(llm_args, 'model', '')}")
@@ -81,7 +84,11 @@ class MFlashKVConnectorWorker(KvCacheConnectorWorker):
             return
         targets = [self.kv_cache_tensor[slot] for _, slot, _ in meta.loads]
         ok = self.store.get_into([k for k, _, _ in meta.loads], targets)  # blocking copies
-        self._failed.update(rid for (_, _, rid), hit in zip(meta.loads, ok) if not hit)
+        failed = {rid for (_, _, rid), hit in zip(meta.loads, ok) if not hit}
+        if failed and not _RUNTIME_REPORTS_FAILED_LOADS:
+            raise RuntimeError(f"MFlashKV could not load KV for requests {sorted(failed)}, and this "
+                               "TensorRT-LLM release cannot restart them")
+        self._failed.update(failed)
 
     def take_failed_load_requests(self) -> Set[int]:
         failed, self._failed = self._failed, set()

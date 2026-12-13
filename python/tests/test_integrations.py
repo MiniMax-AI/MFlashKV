@@ -108,6 +108,8 @@ def _install_fake_trtllm(monkeypatch):
     mod = types.ModuleType(base + ".kv_cache_connector")
 
     class _Base:
+        reports_failed_loads = False
+
         def __init__(self, llm_args):
             self._llm_args = llm_args
             self._metadata = None
@@ -193,7 +195,12 @@ def test_tensorrt_llm_connector_chunked_save_load_and_failed_load(trtllm, monkey
     req3 = SimpleNamespace(request_id=3, get_tokens=lambda beam: tokens, cache_salt=None)
     assert sched.get_num_new_matched_tokens(req3, 0) == (12, False)
     worker.store.clear()
-    run(SchedulerOutput(new_requests=[_ReqData(3, tokens, [12, 13, 14, 15], 0, 1)]))
-    assert worker.take_failed_load_requests() == {3}
-    worker.drop_bound_saves([3])
+    failing = SchedulerOutput(new_requests=[_ReqData(3, tokens, [12, 13, 14, 15], 0, 1)])
+    if adapter._RUNTIME_REPORTS_FAILED_LOADS:
+        run(failing)
+        assert worker.take_failed_load_requests() == {3}
+        worker.drop_bound_saves([3])
+    else:  # releases without the protocol must not continue on incomplete KV
+        with pytest.raises(RuntimeError):
+            run(failing)
     release_store("test-trt")

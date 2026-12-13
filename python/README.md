@@ -90,7 +90,8 @@ Configure it with `MFLASHKV_CAPACITY`, `MFLASHKV_TIER`, `MFLASHKV_PATH` and
 `MFLASHKV_LRU_DEVICE`. The worker sets `reports_failed_loads`, so if a page is
 evicted between lookup and load, TensorRT-LLM restarts only that request
 instead of using incomplete KV. Because of that setting, prefix-aware
-scheduling reservations are not implemented.
+scheduling reservations are not implemented. Releases without that protocol
+(1.3 and earlier) get an error on a failed load instead.
 
 ## Limitations
 
