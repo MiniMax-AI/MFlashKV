@@ -51,6 +51,8 @@ struct LinkResources {
 
     // Local links have no IoContext; retain the GPU and the target QID claim.
     int gpu = 0, target_fd = -1;
+    // Host memory links unregister the caller's range only if they registered it.
+    void* host_memory = nullptr;
 };
 struct BufferResources {
     ibv_mr* mr = nullptr;
