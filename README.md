@@ -138,6 +138,16 @@ make -j cuda-local ARCH=sm_86 DEPTH=256
 build/cuda-local/sm_86/d256/host_memory "$GPU" [BLOCKS [BATCH [ITERATIONS]]]
 ```
 
+The separate GPU-selector example exercises requests generated on the GPU
+inside the same captured graph as submit/finish. It replays the graph 1,000
+times with counts of 0, 1, 8, 64 and 512, verifying selected page contents and
+unchanged output beyond the active count. This is a correctness test, not
+a latency or inference benchmark.
+
+```sh
+build/cuda-local/sm_86/d256/host_memory_gpu_selector
+```
+
 ### HIP
 
 The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use the same remote verbs target as CUDA. The SSD host requires an `mlx5` NIC. On the initiator, the [HIP backend](https://github.com/MiniMax-AI/MFlashKV/pull/8) was tested with `mlx5` on hardware and `ionic` in emulation.
