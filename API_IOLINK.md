@@ -100,6 +100,10 @@ For mixed local and RoCE batches, perform both cleanup steps. After successful c
 | Timeout | Each wave's NVMe completion deadline is enforced. rocm-xio waits for NIC completions without a deadline, so a NIC that stops completing blocks the kernel. |
 | Failures | rocm-xio aborts the process when it cannot open the RDMA device or connect the queue pair. `-EOWNERDEAD` is not used. |
 
+### HIP local SSD
+
+`hip::open_local_link(options, &link)` takes the same `LocalLinkOptions` as the CUDA call and returns a ready link with `link.transport == hip::LinkTransport::Local` and `link.context == nullptr`. The library maps the target's doorbell page, queues and DRAM slots into the GPU with `hipHostRegister`; rocm-xio is not involved, and `make hip-local` builds without it. Requests use a device address and a zero key. A full HIP build accepts local and RoCE links in the same batch array. Once a process has opened a local link, `hip::finish_batches` launches 16 groups of 32 lanes per link so that 16 staging slots are copied at once. With HBM staging the link checks the owning GPU and opens the owner's allocation through HIP IPC. Close the link with `hip::close_link(&link)`. `-EOWNERDEAD` is not used.
+
 Graph capture is not exercised by the examples. Stop submissions before calling `hip::close_context`. It isolates the queue pair, synchronizes the GPU and releases the link, the registrations and the rocm-xio backend.
 
 ## MUSA

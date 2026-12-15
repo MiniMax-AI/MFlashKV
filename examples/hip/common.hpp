@@ -44,6 +44,32 @@ struct Session {
     io::IoBuffer buffer;
     hipStream_t stream = nullptr;
 
+    // Both commands accept --local GPU INDEX QID BLOCK_ID to claim a queue of a target on this host.
+    void open_local(char** argv) {
+        uint64_t block_id;
+        const char* end = argv[5] + std::strlen(argv[5]);
+        const auto parsed = std::from_chars(argv[5], end, block_id);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::runtime_error("BLOCK_ID must be an unsigned decimal block number");
+        io::LocalLinkOptions options;
+        options.gpu = std::stoi(argv[2]);
+        options.index = std::stoul(argv[3]);
+        options.qid = std::stoul(argv[4]);
+        check(io::open_local_link(options, &link), "open_local_link");
+        check(hipMalloc(&page, kBlockBytes));
+        check(hipMalloc(&device, sizeof(Input)));
+        input.request = {block_id, page, 0};
+        input.count = 1;
+        input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
+        check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+        check(hipMemcpyAsync(device, &input, sizeof(input), hipMemcpyHostToDevice, stream));
+    }
+
+#ifdef MFLASHKV_HIP_LOCAL_ONLY
+    void open(char**) {
+        throw std::runtime_error("Use --local with the local-only build");
+    }
+#else
     // Both commands start with RUN_DIRECTORY GPU HCA BLOCK_ID.
     void open(char** argv) {
         const std::string dir = argv[1];
@@ -78,6 +104,7 @@ struct Session {
         check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
         check(hipMemcpyAsync(device, &input, sizeof(input), hipMemcpyHostToDevice, stream));
     }
+#endif
 
     void run(Operation op) {
         int rc = io::submit_batches(&device->batch, 1, stream, op);
@@ -93,8 +120,15 @@ struct Session {
 
     int close(int exit_code) {
         // Isolate the QP and release its registrations before freeing caller memory.
-        if (int rc = io::close_context(&context)) {
-            std::fprintf(stderr, "close_context: %s\n", std::strerror(-rc));
+        int rc;
+#ifndef MFLASHKV_HIP_LOCAL_ONLY
+        if (context)
+            rc = io::close_context(&context);
+        else
+#endif
+            rc = io::close_link(&link);
+        if (rc) {
+            std::fprintf(stderr, "close: %s\n", std::strerror(-rc));
             return 1;
         }
         if (stream && hipStreamDestroy(stream) != hipSuccess)

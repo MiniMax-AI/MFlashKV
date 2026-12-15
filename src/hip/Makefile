@@ -1,6 +1,7 @@
 ROOT := ../..
 HIPCC ?= hipcc
-# A built ROCm/rocm-xio tree: its rdma-ep provides the GPU-resident queue pair.
+# A built ROCm/rocm-xio tree: its rdma-ep provides the GPU-resident queue pair
+# of a RoCE link. LOCAL_ONLY=1 builds local links alone and needs no rocm-xio.
 XIO ?= $(HOME)/rocm-xio
 XIO_BUILD ?= $(XIO)/build
 XIO_LIB ?= $(XIO_BUILD)/librocm-xio.a
@@ -18,14 +19,26 @@ ARCH ?= native
 DEPTH ?= 2048
 empty :=
 space := $(empty) $(empty)
-BUILD ?= $(ROOT)/build/hip/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
+ifeq ($(origin BUILD),undefined)
+BUILD := $(ROOT)/build/$(if $(filter 1,$(LOCAL_ONLY)),hip-local,hip)/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
+else ifeq ($(LOCAL_ONLY),1)
+override BUILD := $(BUILD)/hip-local
+endif
 # Keep the public layout and SDK headers in sync with every caller.
-override CPPFLAGS += -I$(ROOT)/include $(XIO_INCLUDES) $(XIO_DEFS) -DMFLASHKV_IO_DEPTH=$(DEPTH)
+override CPPFLAGS += -I$(ROOT)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 # rocm-xio's device code is linked into the kernels at the final link (-fgpu-rdc).
 HIPFLAGS := -x hip -std=c++17 -O2 -Wall -Wextra -fPIC -fgpu-rdc $(addprefix --offload-arch=,$(ARCH)) -MMD -MP
-OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
+OBJECTS := $(addprefix $(BUILD)/,local_host.o batch_kernels.o)
+ifeq ($(LOCAL_ONLY),1)
+override CPPFLAGS += -DMFLASHKV_HIP_LOCAL_ONLY
+HOST_LIBS :=
+else
+override CPPFLAGS += $(XIO_INCLUDES) $(XIO_DEFS)
+HOST_LIBS := $(XIO_LIB) $(XIO_LIBS)
+OBJECTS += $(BUILD)/host.o
+endif
 
-EXAMPLES := $(addprefix $(BUILD)/,read write)
+EXAMPLES := $(addprefix $(BUILD)/,read write local_latency)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_hip.a $(EXAMPLES)
@@ -43,6 +56,6 @@ $(BUILD)/libmflashkv_hip.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 
 $(EXAMPLES): $(BUILD)/%: $(BUILD)/%.o $(BUILD)/libmflashkv_hip.a
-	$(HIPCC) --hip-link -fgpu-rdc $(addprefix --offload-arch=,$(ARCH)) $(LDFLAGS) $^ $(XIO_LIB) $(XIO_LIBS) $(LDLIBS) -o $@
+	$(HIPCC) --hip-link -fgpu-rdc $(addprefix --offload-arch=,$(ARCH)) $(LDFLAGS) $^ $(HOST_LIBS) $(LDLIBS) -o $@
 
 -include $(wildcard $(BUILD)/*.d)

@@ -5,6 +5,7 @@
 #include <ibv-wrapper.hpp>
 #include <queue-pair.hpp>
 #include <rdma-common.h>
+#include "local_host.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -355,6 +356,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
     link->local = {initial->local.storage, r->storage_mr};
     link->remote = {{r->peer, r->self}, initial->remote.nvme, initial->remote.memory};
     link->device = r->device;
+    link->transport = LinkTransport::RoCE;
     *peer = {};
     peer->abi = MFLASHKV_ABI;
     peer->path_mtu = c->active_mtu;
@@ -365,6 +367,8 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
 }
 
 int activate_link(IoLink* link) {
+    if (link && link->transport == LinkTransport::Local)
+        return 0; // open_local_link returns a ready link
     if (!link || !detail::known_link(link->context, link->resources))
         return -EINVAL;
     if (link->context->closing)
@@ -378,6 +382,8 @@ int activate_link(IoLink* link) {
 int query_link_state(const IoLink* link, LinkLifecycle* out) {
     if (!link || !out)
         return -EINVAL;
+    if (link->transport == LinkTransport::Local)
+        return detail::query_local_link(link, out);
     if (!link->context && !link->resources) {
         *out = LinkLifecycle::Empty;
         return 0;
@@ -391,6 +397,8 @@ int query_link_state(const IoLink* link, LinkLifecycle* out) {
 int close_link(IoLink* link) {
     if (!link)
         return -EINVAL;
+    if (link->transport == LinkTransport::Local)
+        return detail::close_local_link(link);
     if (!link->resources && !link->context)
         return 0;
     auto* c = link->context;
@@ -414,6 +422,7 @@ int close_link(IoLink* link) {
     link->local = {};
     link->remote = {};
     link->link_id = 0;
+    link->transport = LinkTransport::None;
     return 0;
 }
 

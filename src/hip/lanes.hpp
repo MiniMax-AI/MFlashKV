@@ -48,6 +48,7 @@ __device__ inline uint64_t bcast(const Lanes& L, uint64_t value) {
 __device__ inline uint32_t umin(uint32_t a, uint32_t b) {
     return a < b ? a : b;
 }
+enum class WaveResult { Success, NvmeError, TransportError };
 // Split so the multiply cannot overflow 64 bits at any counter value.
 __device__ inline uint64_t now_ns(uint64_t wall_clock_hz) {
     const uint64_t ticks = wall_clock64();

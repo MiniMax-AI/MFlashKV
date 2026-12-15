@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <type_traits>
 
-// AMD GPU initiator. The transport is the same RoCEv2 path to a verbs target as
+// AMD GPU initiator. A RoCE link takes the same RoCEv2 path to a verbs target as
 // mflashkv::cuda, driven through the GPU-resident queue pair of ROCm/rocm-xio's
-// rdma-ep, so any NIC provider rocm-xio supports can carry it.
+// rdma-ep, so any NIC provider rocm-xio supports can carry it. A local link
+// drives a queue of a target on the same host: the GPU writes the NVMe SQ and
+// rings the SSD doorbell through memory the target maps into this process.
 namespace mflashkv::hip {
 // Kept for source parity with mflashkv::cuda. Both policies fetch a page after
 // its successful NVMe CQE: rocm-xio completions are awaited on the GPU, so
@@ -26,6 +28,13 @@ struct ContextOptions {
     uint32_t rd_atomic = 16; // target must use the same limit
     uint32_t traffic_class = 0;
     uint32_t nic_queue_depth = 256; // RNIC SQ and CQ entries
+};
+struct LocalLinkOptions {
+    int gpu = 0;
+    const char* target_device = "/dev/mflashkv_target";
+    uint32_t index = 0, qid = 1;
+    uint64_t first_block = 0, block_count = 0;
+    uint64_t timeout_ns = 5000000000ULL;
 };
 struct LinkOptions {
     uint32_t ssd_id = 0;
@@ -61,6 +70,12 @@ struct IoBuffer {
 [[nodiscard]] int register_buffer(IoContext*, void* gpu_address, size_t bytes, IoBuffer*);
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_endpoint* local_peer);
+// Claim a local target queue. Local requests use an application GPU address
+// and lkey = 0; no context or registration is needed. The target chooses the
+// staging memory. With hbm=1 the queue and its slots are GPU memory that an
+// owner process (target/target_hbm_hip) allocated on this GPU; the link opens
+// it through HIP IPC.
+[[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
 // Call only after the target has acknowledged peer connection.
 [[nodiscard]] int activate_link(IoLink*);
 [[nodiscard]] int query_link_state(const IoLink*, LinkLifecycle*);

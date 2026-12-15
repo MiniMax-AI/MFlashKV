@@ -456,7 +456,8 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
     if(!dma)return -ENOMEM;
     t->hbm_buffer=dma_buf_get(r->dma_buf_fd);
     if(IS_ERR(t->hbm_buffer)){ret=PTR_ERR(t->hbm_buffer);t->hbm_buffer=NULL;goto free;}
-    if(t->hbm_buffer->size!=MFLASHKV_HBM_BYTES){ret=-EINVAL;goto fail;}
+    /* An exporter may round the allocation up; the layout occupies its first bytes. */
+    if(t->hbm_buffer->size<MFLASHKV_HBM_BYTES){ret=-EINVAL;goto fail;}
     ret=hbm_map(t->hbm_buffer,&t->ssd->dev,&t->hbm_ssd);if(ret)goto fail;
     for_each_sg(t->hbm_ssd.sgt->sgl,sg,t->hbm_ssd.sgt->nents,i) {
         size_t take=min_t(size_t,remaining,sg_dma_len(sg));

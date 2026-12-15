@@ -70,7 +70,6 @@ __device__ inline bool ready(const uint32_t* seen, const IoStatus* results, uint
     return (seen[i / 32] & (1u << (i % 32))) && results[i].code == IoCode::Pending;
 }
 
-enum class WaveResult { Success, NvmeError, TransportError };
 
 // CQ-first completion. CIDs, including wrapped ones, identify request slots
 // independently of completion order.
