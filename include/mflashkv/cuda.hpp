@@ -35,7 +35,7 @@ struct LocalLinkOptions {
 // The range stays allocated until close_link and is not resized or remapped while the link is open.
 struct HostMemoryLinkOptions {
     int gpu = 0;
-    void* address = nullptr; // 4 KiB aligned
+    void* address = nullptr; // 16-byte aligned
     uint64_t block_count = 0;
 };
 struct LinkOptions {
@@ -73,8 +73,9 @@ struct IoBuffer {
 // Claim a local target queue. Local requests use an application GPU address and lkey = 0.
 [[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
 // Serve reads and writes from host DRAM over PCIe, without an SSD, target module or RDMA NIC.
-// Requests use an application GPU address and lkey = 0. Memory already registered with CUDA
-// (for example from cudaHostAlloc) is used as is and stays registered after close_link.
+// Requests use an application GPU address and lkey = 0. Memory already pinned with CUDA, including
+// any range inside a cudaHostAlloc or cudaHostRegister allocation such as a view of a pinned
+// PyTorch tensor, is used as is and stays pinned after close_link.
 [[nodiscard]] int open_host_memory_link(const HostMemoryLinkOptions&, IoLink*);
 // Call only after the target has acknowledged peer connection.
 [[nodiscard]] int activate_link(IoLink*);

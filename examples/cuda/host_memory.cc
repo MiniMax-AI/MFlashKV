@@ -199,6 +199,44 @@ int main(int argc, char** argv) {
         check(cudaStreamSynchronize(stream));
         expect(batch, IoCode::NotCompleted, "out-of-range read");
 
+        // Memory the caller already pinned, here a view 16 bytes into a cudaHostAlloc buffer like a
+        // K-cache slice of a pinned tensor, is used in place and stays pinned after close_link.
+        {
+            const uint64_t n = std::min<uint64_t>(blocks, 64);
+            uint8_t* pinned = nullptr;
+            check(cudaHostAlloc(&pinned, n * kBlockBytes + 16, cudaHostAllocDefault));
+            uint8_t* view = pinned + 16;
+            for (uint64_t b = 0; b < n; ++b)
+                fill(view + b * kBlockBytes, b, 0x77);
+            io::IoLink pinned_link;
+            io::HostMemoryLinkOptions pinned_options;
+            pinned_options.gpu = gpu;
+            pinned_options.address = view;
+            pinned_options.block_count = n;
+            check(io::open_host_memory_link(pinned_options, &pinned_link), "open_host_memory_link (pinned view)");
+            check(cudaGetLastError());
+            IoBatch pinned_descriptor{pinned_link.device, {d.requests, d.count, batch}, d.results};
+            check(cudaMemcpy(d.batch, &pinned_descriptor, sizeof(pinned_descriptor), cudaMemcpyHostToDevice));
+            const uint32_t m = uint32_t(std::min<uint64_t>(n, batch));
+            for (uint32_t i = 0; i < m; ++i)
+                requests[i] = {uint64_t(m - 1 - i), d.pages + size_t(i) * kBlockBytes, 0};
+            check(cudaMemcpy(d.requests, requests.data(), m * sizeof(IoRequest), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(d.count, &m, sizeof(m), cudaMemcpyHostToDevice));
+            check(io::submit_batches(d.batch, 1, stream, Operation::Read), "submit pinned view");
+            check(io::finish_batches(d.batch, 1, stream), "finish pinned view");
+            check(cudaStreamSynchronize(stream));
+            expect(m, IoCode::Success, "pinned view read");
+            read_back(m, 0);
+            for (uint32_t i = 0; i < m; ++i)
+                if (!holds(pages.data() + size_t(i) * kBlockBytes, m - 1 - i, 0x77))
+                    throw std::runtime_error("pinned view read: wrong data");
+            check(io::close_link(&pinned_link), "close_link (pinned view)");
+            unsigned int flags = 0;
+            check(cudaHostGetFlags(&flags, pinned));
+            check(cudaFreeHost(pinned));
+            check(cudaMemcpy(d.batch, &descriptor, sizeof(descriptor), cudaMemcpyHostToDevice));
+        }
+
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, gpu));
         const double mib = double(batch) * kBlockBytes / (1 << 20);
@@ -209,7 +247,7 @@ int main(int argc, char** argv) {
                     percentile(gpu_us, .5), percentile(gpu_us, .99), mib / 1024 / (percentile(gpu_us, .5) / 1e6));
         std::printf("CPU gather + H2D   p50 %8.1f us  p99 %8.1f us  %6.2f GiB/s at p50\n",
                     percentile(cpu_us, .5), percentile(cpu_us, .99), mib / 1024 / (percentile(cpu_us, .5) / 1e6));
-        std::printf("PASS: reads, unaligned reads, writes and out-of-range rejection\n");
+        std::printf("PASS: reads, unaligned reads, writes, out-of-range rejection and pinned views\n");
 
         check(cudaGraphExecDestroy(read_graph));
         check(cudaGraphExecDestroy(write_graph));

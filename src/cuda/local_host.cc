@@ -89,6 +89,22 @@ static uint8_t* map_local(LinkResources& r, off_t offset, uint32_t bytes, unsign
     return static_cast<uint8_t*>(device);
 }
 
+// Memory the caller pinned (cudaHostAlloc, cudaHostRegister, framework pinned allocators and views
+// into them) is used in place. cudaHostRegister rejects such ranges with an error that depends on
+// how they were pinned, so look up the pinned allocation holding the range instead.
+static bool pinned_by_caller(const void* address, size_t bytes) {
+    CUmemorytype type{};
+    CUdeviceptr start = 0;
+    size_t size = 0;
+    CUpointer_attribute attributes[] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+                                        CU_POINTER_ATTRIBUTE_RANGE_SIZE};
+    void* values[] = {&type, &start, &size};
+    const auto p = reinterpret_cast<CUdeviceptr>(address);
+    if (cuPointerGetAttributes(3, attributes, values, p) != CUDA_SUCCESS || type != CU_MEMORYTYPE_HOST)
+        return false;
+    return p >= start && p - start <= size && bytes <= size - (p - start);
+}
+
 static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_local_claim& claim) {
     const auto& e = claim.target.endpoint;
     auto* db = map_local(r, MFLASHKV_LOCAL_DB_OFFSET, e.sqdb.bytes, cudaHostRegisterIoMemory);
@@ -189,7 +205,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
 
 int open_host_memory_link(const HostMemoryLinkOptions& o, IoLink* link) {
     if (!link || link->transport != LinkTransport::None || !o.address ||
-        (reinterpret_cast<uintptr_t>(o.address) & (kBlockBytes - 1)) || !o.block_count ||
+        (reinterpret_cast<uintptr_t>(o.address) & (alignof(uint4) - 1)) || !o.block_count ||
         o.block_count > SIZE_MAX / kBlockBytes)
         return -EINVAL;
     if (int rc = detail::cuda_error(cudaSetDevice(o.gpu)))
@@ -214,12 +230,15 @@ int open_host_memory_link(const HostMemoryLinkOptions& o, IoLink* link) {
         link->resources = owner.release();
         r->lifecycle = LinkLifecycle::Prepared;
         const size_t bytes = o.block_count * kBlockBytes;
-        const auto registered = cudaHostRegister(o.address, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
-        if (registered == cudaErrorHostMemoryAlreadyRegistered) {
-            (void)cudaGetLastError();
-        } else {
-            detail::checked(registered);
-            r->host_memory = o.address;
+        if (!detail::pinned_by_caller(o.address, bytes)) {
+            const auto registered =
+                cudaHostRegister(o.address, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            if (registered != cudaSuccess)
+                (void)cudaGetLastError();
+            if (registered != cudaErrorHostMemoryAlreadyRegistered) {
+                detail::checked(registered);
+                r->host_memory = o.address;
+            }
         }
         void* blocks = nullptr;
         detail::checked(cudaHostGetDevicePointer(&blocks, o.address, 0));
