@@ -50,7 +50,11 @@ __device__ inline bool submit_wave(DeviceLink* q, const Lanes& l, Operation op, 
         state.next_cid = nvme::advance_cid(cid, n);
         state.sq_tail = tail;
         q->state.nic.polls = q->max_polls;
-        q->state.submit = {n, cid, op, now + q->timeout_ns};
+        // The wave budget starts at SQ publication, not at the first clock read.
+        uint64_t published = 0;
+        if (!try_now_ns(q->ticks_per_us, q->offsets.ticks, published))
+            published = now;
+        q->state.submit = {n, cid, op, published + q->timeout_ns};
         q->statistics.nvme_submitted += n;
         ++q->statistics.sq_doorbells;
         ++q->statistics.batches;
@@ -80,9 +84,6 @@ __device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy 
         return;
     const uint32_t total = *b.requests.count;
     uint32_t first = 0;
-#ifndef MFLASHKV_MUSA_LOCAL_ONLY
-    PendingReads pending{q->local.storage ? q->local.storage->pending_slots : nullptr};
-#endif
     for (;;) {
         auto* results = b.results + first;
         auto* items = b.requests.items + first;
@@ -90,7 +91,7 @@ __device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy 
         WaveResult status;
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
         if (q->transport == LinkTransport::RoCE)
-            status = finish_roce(q, l, wave, items, results, policy, pending, first == total);
+            status = finish_roce(q, l, wave, items, results, policy);
         else
 #endif
             status = finish_local(q, l, wave, items, results);
@@ -99,22 +100,12 @@ __device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy 
         if (status != WaveResult::Success || first == total)
             break;
         const auto n = nvme::wave_size(total - first, q->remote.nvme.depth);
-        if (!submit_wave(q, l, wave.op, b.requests.items + first, n, b.results + first)) {
-#ifndef MFLASHKV_MUSA_LOCAL_ONLY
-            // A rejected wave never posts a snapshot to retire the previous ACK.
-            if (q->transport == LinkTransport::RoCE && !q->state.fault && !retire_roce(q, l))
-                fail(q, l, results, wave.count);
-#endif
+        if (!submit_wave(q, l, wave.op, b.requests.items + first, n, b.results + first))
             break;
-        }
         wave = q->state.submit;
     }
     sync();
-    if (!l.rank) {
-#ifndef MFLASHKV_MUSA_LOCAL_ONLY
-        pending.settle(q->state.fault ? IoCode::TransportError : IoCode::Success);
-#endif
+    if (!l.rank)
         q->state.submit.count = 0;
-    }
 }
 } // namespace mflashkv::musa::detail

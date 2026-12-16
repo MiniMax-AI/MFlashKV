@@ -17,12 +17,17 @@ int launch_status(musaError_t e) {
         return -ECANCELED;
     return -EIO;
 }
+// The kernels read the batch array themselves, so it must live in device memory.
+bool on_device(const void* p) {
+    musaPointerAttributes a{};
+    return musaPointerGetAttributes(&a, p) == musaSuccess && a.type == musaMemoryTypeDevice;
+}
 } // namespace
 
 int submit_batches(const IoBatch* batches, uint32_t n, musaStream_t stream, Operation op) {
     if (!n)
         return 0;
-    if (!batches || (op != Operation::Read && op != Operation::Write))
+    if (!on_device(batches) || (op != Operation::Read && op != Operation::Write))
         return -EINVAL;
     issue<<<n, detail::kLanes, 0, stream>>>(batches, op);
     return launch_status(musaGetLastError());
@@ -30,7 +35,7 @@ int submit_batches(const IoBatch* batches, uint32_t n, musaStream_t stream, Oper
 int finish_batches(const IoBatch* batches, uint32_t n, musaStream_t stream, ReadPolicy policy) {
     if (!n)
         return 0;
-    if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
+    if (!on_device(batches) || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
     finish<<<n, detail::kLanes, 0, stream>>>(batches, policy);
     return launch_status(musaGetLastError());

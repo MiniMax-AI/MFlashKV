@@ -14,6 +14,7 @@
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/mm.h>
 #ifdef MFLASHKV_TARGET_URMA
 #include <linux/inet.h>
 #include <linux/random.h>
@@ -35,6 +36,18 @@ static char *bdfs[MFLASHKV_MAX_TARGETS],*serials[MFLASHKV_MAX_TARGETS];
 static unsigned int nbdfs,nserials;
 module_param_array(bdfs,charp,&nbdfs,0400);
 module_param_array(serials,charp,&nserials,0400);
+#define KT_MAX_VENDORS 16
+static unsigned int vendor_ids[KT_MAX_VENDORS];
+static unsigned int nvendor_ids;
+module_param_array(vendor_ids,uint,&nvendor_ids,0400);
+MODULE_PARM_DESC(vendor_ids,"Optional NVMe PCI vendor filter (up to 16 IDs, all vendors allowed by default)");
+static bool vendor_allowed(unsigned short vendor)
+{
+    unsigned int i;
+    if(!nvendor_ids)return true;
+    for(i=0;i<nvendor_ids;i++)if(vendor_ids[i]==vendor)return true;
+    return false;
+}
 static char *hca;
 module_param(hca,charp,0400);
 static char *ssd_hcas[MFLASHKV_MAX_TARGETS];
@@ -128,7 +141,6 @@ struct kt_target {
     void *admin,*queues;
     dma_addr_t admin_dma,queues_dma,sq_dma,cq_dma;
     size_t queue_bytes,pool_bytes;
-    /* DRAM payload pool: chunks mapped for the SSD (coherent) and the NIC. */
     void *data[KT_DATA_CHUNKS];
     dma_addr_t data_dma[KT_DATA_CHUNKS],data_nic[KT_DATA_CHUNKS];
     unsigned int data_chunks,data_nic_mapped;
@@ -173,6 +185,34 @@ static unsigned int qid_depth(unsigned int j)
 static size_t chunk_bytes(const struct kt_target *t,unsigned int i)
 {
     return min_t(size_t,MFLASHKV_DATA_CHUNK_BYTES,t->pool_bytes-(size_t)i*MFLASHKV_DATA_CHUNK_BYTES);
+}
+/* One contiguous, pinnable allocation and one SSD DMA mapping per queue area or slot chunk. */
+static int alloc_dram(struct device *dev,size_t bytes,int fill,void **cpu,dma_addr_t *dma)
+{
+    unsigned int order=get_order(bytes);
+    struct page *page=alloc_pages_node(dev_to_node(dev),GFP_KERNEL|__GFP_COMP,order);
+    int ret;
+    if(!page)return -ENOMEM;
+    memset(page_address(page),fill,bytes);
+    *dma=dma_map_page(dev,page,0,bytes,DMA_BIDIRECTIONAL);
+    ret=dma_mapping_error(dev,*dma);
+    if(ret)goto free;
+    /* Accelerators and the SSD share these pages without host cache or bounce-buffer sync. */
+    if(dma_need_sync(dev,*dma)) {
+        dma_unmap_page(dev,*dma,bytes,DMA_BIDIRECTIONAL);
+        ret=-EOPNOTSUPP;
+        goto free;
+    }
+    *cpu=page_address(page);
+    return 0;
+free:
+    __free_pages(page,order);
+    return ret;
+}
+static void free_dram(struct device *dev,size_t bytes,void *cpu,dma_addr_t dma)
+{
+    dma_unmap_page(dev,dma,bytes,DMA_BIDIRECTIONAL);
+    __free_pages(virt_to_page(cpu),get_order(bytes));
 }
 static int wait_ready(struct kt_target *t,bool on)
 {
@@ -232,7 +272,8 @@ static int create_io_queues(struct kt_target *controller,struct kt_target *q)
 }
 static int nvme_start(struct kt_target *t,unsigned int index)
 {
-    unsigned int domain,bus,slot,fn,fmt,j;
+    struct pci_dev *pdev=NULL;
+    unsigned int fmt,j;
     struct nvme_command cmd={};
     struct nvme_id_ctrl *ctrl;
     struct nvme_id_ns *ns;
@@ -242,14 +283,12 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     int ret;
     lockdep_assert_held(&target_lock);
     for(j=0;j<queue_count;j++)max_depth=max(max_depth,qid_depth(j));
-    if(strlen(bdfs[index])!=12 ||
-       sscanf(bdfs[index],"%x:%x:%x.%x",&domain,&bus,&slot,&fn)!=4 ||
-       domain>65535 || bus>255 || slot>31 || fn>7)return -EINVAL;
-    t->ssd=pci_get_domain_bus_and_slot(domain,bus,PCI_DEVFN(slot,fn));
+    for_each_pci_dev(pdev)
+        if(!strcasecmp(pci_name(pdev),bdfs[index]))break;
+    t->ssd=pdev;
     if(!t->ssd)return -ENODEV;
-    /* 0x1cc4 is Union Memory. */
-    if(t->ssd->driver || (t->ssd->vendor!=0x1e3b && t->ssd->vendor!=0x144d && t->ssd->vendor!=PCI_VENDOR_ID_HUAWEI &&
-       t->ssd->vendor!=0x1cc4) || t->ssd->class!=PCI_CLASS_STORAGE_EXPRESS)return -EBUSY;
+    if(t->ssd->driver || !vendor_allowed(t->ssd->vendor) ||
+       t->ssd->class!=PCI_CLASS_STORAGE_EXPRESS)return -EBUSY;
     ret=pci_enable_device_mem(t->ssd);if(ret)return ret;t->enabled=true;
     ret=pci_request_region(t->ssd,0,"mflashkv_target");if(ret)return ret;t->claimed=true;
     ret=dma_set_mask_and_coherent(&t->ssd->dev,DMA_BIT_MASK(64));if(ret)return ret;
@@ -335,17 +374,15 @@ static int nvme_start(struct kt_target *t,unsigned int index)
             const size_t sq_bytes=(size_t)q->ep.depth*64;
             unsigned int slots=0,c;
             q->queue_bytes=sq_bytes+(size_t)q->ep.depth*16;
-            q->queues=dma_alloc_coherent(&t->ssd->dev,q->queue_bytes,&q->queues_dma,GFP_KERNEL);
-            if(!q->queues)return -ENOMEM;
-            memset(q->queues,0,q->queue_bytes);
+            ret=alloc_dram(&t->ssd->dev,q->queue_bytes,0,&q->queues,&q->queues_dma);
+            if(ret)return ret;
             q->sq_dma=q->queues_dma;q->cq_dma=q->queues_dma+sq_bytes;
             q->pool_bytes=(size_t)q->ep.buffer_slots*4096;
             for(c=0;(size_t)c*MFLASHKV_DATA_CHUNK_BYTES<q->pool_bytes;c++) {
                 const size_t bytes=chunk_bytes(q,c);
-                q->data[c]=dma_alloc_coherent(&t->ssd->dev,bytes,&q->data_dma[c],GFP_KERNEL);
-                if(!q->data[c])return -ENOMEM;
+                ret=alloc_dram(&t->ssd->dev,bytes,0xa5,&q->data[c],&q->data_dma[c]);
+                if(ret)return ret;
                 q->data_chunks++;
-                memset(q->data[c],0xa5,bytes);
                 ret=mflashkv_append_dma_slots(q->ep.data_dma,&slots,MFLASHKV_DEPTH,q->data_dma[c],bytes);
                 if(ret)return ret;
             }
@@ -507,9 +544,9 @@ static int target_stop(unsigned int index)
             dma_buf_put(q->hbm_buffer);q->hbm_buffer=NULL;
         }
         for(c=0;c<q->data_chunks;c++)
-            dma_free_coherent(&t->ssd->dev,chunk_bytes(q,c),q->data[c],q->data_dma[c]);
+            free_dram(&t->ssd->dev,chunk_bytes(q,c),q->data[c],q->data_dma[c]);
         q->data_chunks=0;
-        if(q->queues){dma_free_coherent(&t->ssd->dev,q->queue_bytes,q->queues,q->queues_dma);q->queues=NULL;}
+        if(q->queues){free_dram(&t->ssd->dev,q->queue_bytes,q->queues,q->queues_dma);q->queues=NULL;}
     }
     if(t->admin)dma_free_coherent(&t->ssd->dev,3*PAGE_SIZE,t->admin,t->admin_dma);
     if(t->bar)pci_iounmap(t->ssd,t->bar);
@@ -602,9 +639,10 @@ static int target_open(struct inode *inode,struct file *file)
     /* misc_open holds misc_mtx. Device operations take target_lock in ioctl. */
     enum target_lifecycle state=READ_ONCE(lifecycle);
     if(state==INITIALIZING)return -EAGAIN;
-    return state==DEAD?-ENODEV:0;
+    if(state==DEAD)return -ENODEV;
+    return nonseekable_open(inode,file);
 }
-static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl,.llseek=no_llseek};
+static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl};
 static struct miscdevice target_misc={.minor=MISC_DYNAMIC_MINOR,.name="mflashkv_target",.fops=&target_fops,.mode=0600};
 static int __init target_init(void)
 {
@@ -627,6 +665,7 @@ static int __init target_init(void)
     if(!nbdfs || nbdfs!=nserials ||
        (!nssd_hcas && (!hca || !*hca)) || !port || port>255 || traffic_class>255 ||
        (path_mtu && !mflashkv_valid_path_mtu(path_mtu)))return -EINVAL;
+    for(i=0;i<nvendor_ids;i++)if(!vendor_ids[i] || vendor_ids[i]>0xfffe)return -EINVAL;
     if(!strcmp(arbitration,"wrr"))use_wrr=true;
     else if(strcmp(arbitration,"rr"))return -EINVAL;
     ret=mflashkv_qos_config(use_wrr,queue_priorities,nqueue_priorities,queue_count,
@@ -644,7 +683,7 @@ static int __init target_init(void)
         if(queue_depths[i] && !valid_depth(queue_depths[i]))return -EINVAL;
     for(i=0;i<nbdfs;i++) {
         if(!serials[i] || !*serials[i] || strlen(serials[i])>20)return -EINVAL;
-        for(j=0;j<i;j++)if(!strcmp(bdfs[i],bdfs[j]))return -EINVAL;
+        for(j=0;j<i;j++)if(!strcasecmp(bdfs[i],bdfs[j]))return -EINVAL;
     }
     mutex_lock(&target_lock);
     ret=misc_register(&target_misc);if(ret)goto unlock;

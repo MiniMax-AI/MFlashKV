@@ -50,15 +50,11 @@ __device__ inline bool post_roce(DeviceLink* q, const Lanes& l, Operation op, co
     return true;
 }
 
-__device__ inline bool retire_roce(DeviceLink* q, const Lanes& l) {
-    return enqueue_one(q, l, false, q->remote.memory.cq, 0, &q->local.storage->ordering_scratch, 4, 0x80) &&
-           flush(q, l);
-}
-
 // Leader only. Consume the phase-valid prefix; CIDs can arrive out of order.
 // Each slot records a successful CQE (bit 0) and a speculative fetch (bit 1).
+// A malformed entry stops the scan without discarding the entries before it.
 __device__ inline uint32_t consume_cq(DeviceLink* q, const SubmitState& wave, IoStatus* out, uint32_t rem,
-                                      bool& errors) {
+                                      bool& errors, bool& malformed) {
     auto& s = *q->local.storage;
     auto& state = q->state.nvme;
     const auto& nv = q->remote.nvme;
@@ -70,8 +66,10 @@ __device__ inline uint32_t consume_cq(DeviceLink* q, const SubmitState& wave, Io
         if ((status & 1u) != (state.cq_phase ^ (state.cq_head + prefix >= nv.depth)))
             break;
         const unsigned i = nvme::cid_slot(c.cid, wave.base_cid);
-        if (!valid_completion(nv, wave, i, c.sq_id, c.sq_head, out) || (s.seen[i] & 1))
-            return UINT32_MAX;
+        if (!valid_completion(nv, wave, i, c.sq_id, c.sq_head, out) || (s.seen[i] & 1)) {
+            malformed = true;
+            break;
+        }
         if (status >> 1) {
             out[i] = nvme_error(status);
             errors = true;
@@ -84,13 +82,17 @@ __device__ inline uint32_t consume_cq(DeviceLink* q, const SubmitState& wave, Io
 }
 
 __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& l, const SubmitState& wave,
-                                         const IoRequest* req, IoStatus* out, ReadPolicy policy,
-                                         PendingReads& pending, bool final) {
+                                         const IoRequest* req, IoStatus* out, ReadPolicy policy) {
     auto& s = *q->local.storage;
+    PendingReads pending{s.pending_slots};
     const auto& mem = q->remote.memory;
     const bool read = wave.op == Operation::Read, fused = policy == ReadPolicy::Fused && read;
-    bool progress = true, errors = false;
+    bool progress = true, errors = false, malformed = false;
     for (unsigned done = 0; done < wave.count;) {
+        // The NIC keeps completing RDMA reads while the SSD is silent; only the
+        // leader reads the clock so every lane takes the same exit.
+        if (bcast(l, l.rank ? 0 : expired(q, wave)))
+            return WaveResult::TransportError;
         const unsigned rem = wave.count - done, head = q->state.nvme.cq_head;
         const unsigned room = q->remote.nvme.depth - head, a = room < rem ? room : rem, b = rem - a;
         const unsigned spec = fused && (progress || !done) ? (rem < kFusedWindow ? rem : kFusedWindow) : 0;
@@ -113,16 +115,15 @@ __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& l, const Su
         if (!flush(q, l))
             return WaveResult::TransportError;
         if (!l.rank) {
-            // The snapshot also confirms the preceding chain, possibly from the previous wave.
+            // The snapshot also confirms the preceding payload chain.
             pending.settle(IoCode::Success);
-            l.shared->slot = consume_cq(q, wave, out, rem, errors);
-            l.shared->status = errors;
+            l.shared->slot = consume_cq(q, wave, out, rem, errors, malformed);
+            l.shared->status = unsigned(errors) | unsigned(malformed) << 1;
         }
         sync();
         const auto prefix = l.shared->slot;
-        errors = l.shared->status;
-        if (prefix == UINT32_MAX)
-            return WaveResult::TransportError;
+        errors = l.shared->status & 1u;
+        malformed = l.shared->status >> 1;
         progress = prefix != 0;
         if (!l.rank) {
             for (unsigned g = 0; g < wave.count; ++g) {
@@ -135,8 +136,10 @@ __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& l, const Su
             }
         }
         sync();
-        if (!prefix)
+        if (!prefix && !malformed)
             continue;
+        if (bcast(l, l.rank ? 0 : expired(q, wave)))
+            return WaveResult::TransportError;
         for (unsigned g = 0; read && g < wave.count;) {
             if (s.seen[g] != 1) {
                 ++g;
@@ -158,23 +161,27 @@ __device__ inline WaveResult finish_roce(DeviceLink* q, const Lanes& l, const Su
             sync();
             g += m;
         }
+        if (malformed) {
+            // The snapshot proved the entries before the malformed one: retire
+            // them and nothing else. The CQ head stays on the malformed entry.
+            if (bcast(l, l.rank ? 0 : pending.count != 0) && flush(q, l) && !l.rank)
+                pending.settle(IoCode::Success);
+            return WaveResult::TransportError;
+        }
         done += prefix;
         sync();
     }
-    final = final || errors;
     if (!l.rank) {
         s.cq_doorbell_value = q->state.nvme.cq_head;
         __threadfence_system();
-    }
-    sync();
-    if (!enqueue_one(q, l, true, mem.cqdb, 0, &s.cq_doorbell_value, 4, final ? 0x88 : 0x80))
-        return WaveResult::TransportError;
-    if (!l.rank) {
-        ring(q, l, final);
         ++q->statistics.cq_doorbells;
     }
-    if (final && !wait(q, l))
+    sync();
+    // Retire both payload and ACK before submit_wave replaces the deadline.
+    if (!enqueue_one(q, l, true, mem.cqdb, 0, &s.cq_doorbell_value, 4, 0x88) || !flush(q, l))
         return WaveResult::TransportError;
+    if (!l.rank)
+        pending.settle(IoCode::Success);
     sync();
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }

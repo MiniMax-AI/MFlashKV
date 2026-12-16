@@ -22,6 +22,7 @@ struct Verify {
     unsigned admin_status[2], warm_status, tail, head, phase, lost;
 };
 static_assert(sizeof(Prepare) == 96 && sizeof(Map) == 624 && sizeof(Verify) == 36);
+inline constexpr auto kQuiescentRelease = _IO('M', 0x79);
 inline constexpr auto kPrepare = _IOWR('N', 0x51, Prepare);
 inline constexpr auto kMap = _IOWR('N', 0x52, Map);
 inline constexpr auto kRelease = _IO('N', 0x54);
