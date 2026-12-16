@@ -1,0 +1,49 @@
+#pragma once
+#include <musa_runtime.h>
+#include <cstdint>
+
+namespace mflashkv::musa::detail {
+inline constexpr unsigned kLanes = 32;
+struct Scratch {
+    uint32_t flag, slot, status, start, last;
+    uint64_t wide;
+};
+struct Lanes {
+    uint32_t rank, size;
+    Scratch* shared;
+};
+__device__ inline Lanes group(Scratch* shared) {
+    return {threadIdx.x, blockDim.x, shared};
+}
+__device__ inline void sync() {
+    __syncthreads();
+}
+__device__ inline bool any(const Lanes& l, bool value) {
+    if (!l.rank)
+        l.shared->flag = 0;
+    sync();
+    if (value)
+        atomicOr(&l.shared->flag, 1u);
+    sync();
+    const bool result = l.shared->flag != 0;
+    sync();
+    return result;
+}
+__device__ inline uint64_t bcast(const Lanes& l, uint64_t value) {
+    if (!l.rank)
+        l.shared->wide = value;
+    sync();
+    const uint64_t result = l.shared->wide;
+    sync();
+    return result;
+}
+extern "C" __device__ unsigned clock_domain() asm("llvm.musa.get.gpu.number");
+__device__ inline bool try_now_ns(uint32_t ticks_per_us, const uint64_t* offsets, uint64_t& now) {
+    const unsigned domain = clock_domain();
+    if (domain >= 8 || !ticks_per_us)
+        return false;
+    const uint64_t ticks = clock64() - offsets[domain];
+    now = ticks / ticks_per_us * 1000 + ticks % ticks_per_us * 1000 / ticks_per_us;
+    return true;
+}
+} // namespace mflashkv::musa::detail
