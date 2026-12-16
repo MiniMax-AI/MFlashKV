@@ -19,7 +19,7 @@ Every backend uses the same batch descriptors in `mflashkv`. Each provides its o
 |---|---|---|
 | NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
 | AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv::hip](include/mflashkv/hip.hpp) |
-| Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::musa](include/mflashkv/musa.hpp) |
+| Moore Threads MUSA | Local NVMe via `musa-p2pio` or mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::musa](include/mflashkv/musa.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).

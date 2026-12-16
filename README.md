@@ -17,7 +17,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
-| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
+| [Moore Threads MUSA](#musa) | GPU kernels drive local NVMe queues or an mlx5 RoCEv2 RC queue pair. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
 The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
@@ -173,6 +173,18 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
    ```
 
 4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
+
+#### MUSA Direct NVMe
+
+Use only a dedicated offline SSD. The external SmartIO `musa-p2pio` module takes exclusive control of the controller, even for reads. The SSD must be detached from the Linux NVMe driver and must not be owned by either MFlashKV target. Use a module with an explicit `sbdf` allowlist and the [takeover ABI](src/musa/p2pio.hpp).
+
+Build as above, or run `make -j musa-local DEPTH=256` without verbs or mlx5 and use `build/musa-local/mp_31/d256/` instead. Supply the allowlisted PCI address as a **decimal** integer (`segment << 16 | bus << 8 | device << 3 | function`). Set `TICKS_PER_US=0` for automatic calibration or supply the measured `clock64()` ticks per microsecond. These examples use QID 1 at depth 256 and do not require a peer exchange.
+
+```sh
+build/musa/mp_31/d256/read --local "$GPU" "$SBDF" "$TICKS_PER_US" "$BLOCK" output.bin
+```
+
+`write --local "$GPU" "$SBDF" "$TICKS_PER_US" "$BLOCK" "$INPUT_FILE"` overwrites one 4096-byte block. See [MUSA ownership](API_IOLINK.md#musa) for queue groups and cleanup.
 
 ### Ascend
 

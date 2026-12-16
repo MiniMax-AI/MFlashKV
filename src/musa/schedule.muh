@@ -1,0 +1,111 @@
+#pragma once
+#include "local.muh"
+#include "pending_reads.hpp"
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+#include "batch.muh"
+#endif
+
+namespace mflashkv::musa::detail {
+__device__ inline void fail(DeviceLink* q, const Lanes& l, IoStatus* results, uint32_t n) {
+    if (!l.rank) {
+        q->state.fault = 1;
+        ++q->statistics.failures;
+        fail_pending(results, n);
+    }
+    sync();
+}
+
+__device__ inline bool submit_wave(DeviceLink* q, const Lanes& l, Operation op, const IoRequest* items,
+                                   uint32_t n, IoStatus* results) {
+    const auto& nv = q->remote.nvme;
+    const bool local = q->transport == LinkTransport::Local;
+    bool bad = q->read_only && op == Operation::Write;
+    for (uint32_t i = l.rank; i < n; i += l.size)
+        bad |= items[i].block_id >= nv.block_count || (local && (!items[i].address || items[i].lkey));
+    if (any(l, bad))
+        return false;
+    // Reject the whole wave before ringing either transport's doorbell.
+    uint64_t now = 0;
+    const bool clock_failed = !l.rank && !try_now_ns(q->ticks_per_us, q->offsets.ticks, now);
+    if (bcast(l, clock_failed)) {
+        fail(q, l, results, n);
+        return false;
+    }
+    auto& state = q->state.nvme;
+    const auto tail = nvme::ring_advance(state.sq_tail, n, nv.depth);
+    if (local) {
+        post_local(q, l, op, items, n, results, tail);
+    } else {
+#ifdef MFLASHKV_MUSA_LOCAL_ONLY
+        return false;
+#else
+        if (!post_roce(q, l, op, items, n, results, tail)) {
+            fail(q, l, results, n);
+            return false;
+        }
+#endif
+    }
+    if (!l.rank) {
+        const auto cid = state.next_cid;
+        state.next_cid = nvme::advance_cid(cid, n);
+        state.sq_tail = tail;
+        q->state.nic.polls = q->max_polls;
+        // The wave budget starts at SQ publication, not at the first clock read.
+        uint64_t published = 0;
+        if (!try_now_ns(q->ticks_per_us, q->offsets.ticks, published))
+            published = now;
+        q->state.submit = {n, cid, op, published + q->timeout_ns};
+        q->statistics.nvme_submitted += n;
+        ++q->statistics.sq_doorbells;
+        ++q->statistics.batches;
+    }
+    sync();
+    return true;
+}
+
+__device__ inline void issue_link(const IoBatch& b, const Lanes& l, Operation op) {
+    auto* q = static_cast<DeviceLink*>(b.link);
+    const uint32_t total = *b.requests.count;
+    const uint32_t limit = total < b.requests.capacity ? total : b.requests.capacity;
+    if (!l.rank)
+        q->state.submit.count = 0;
+    const auto code = q->state.fault ? IoCode::TransportError : IoCode::NotCompleted;
+    for (size_t i = l.rank; i < limit; i += l.size)
+        b.results[i] = {code};
+    sync();
+    if (total && total <= limit && !q->state.fault)
+        submit_wave(q, l, op, b.requests.items, nvme::wave_size(total, q->remote.nvme.depth), b.results);
+}
+
+__device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy policy) {
+    auto* q = static_cast<DeviceLink*>(b.link);
+    SubmitState wave = q->state.submit;
+    if (!wave.count)
+        return;
+    const uint32_t total = *b.requests.count;
+    uint32_t first = 0;
+    for (;;) {
+        auto* results = b.results + first;
+        auto* items = b.requests.items + first;
+        first += wave.count;
+        WaveResult status;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+        if (q->transport == LinkTransport::RoCE)
+            status = finish_roce(q, l, wave, items, results, policy);
+        else
+#endif
+            status = finish_local(q, l, wave, items, results);
+        if (status == WaveResult::TransportError)
+            fail(q, l, results, wave.count);
+        if (status != WaveResult::Success || first == total)
+            break;
+        const auto n = nvme::wave_size(total - first, q->remote.nvme.depth);
+        if (!submit_wave(q, l, wave.op, b.requests.items + first, n, b.results + first))
+            break;
+        wave = q->state.submit;
+    }
+    sync();
+    if (!l.rank)
+        q->state.submit.count = 0;
+}
+} // namespace mflashkv::musa::detail
