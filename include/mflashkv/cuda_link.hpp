@@ -63,6 +63,7 @@ struct RemoteNvme {
 };
 struct RemoteMemory {
     // Queue, data and doorbell regions use CUDA addresses on local links and RNIC addresses on RoCE links.
+    // Host memory links use only data.addr: the CUDA address of block 0 of the mapped host range.
     mflashkv_region sq{}, cq{}, data{}, sqdb{}, cqdb{};
     uint64_t data_dma[kQueueDepth]{}; // SSD DMA addresses of the target staging slots
     uint32_t buffer_kind = 0;
@@ -102,7 +103,7 @@ struct LinkStateDevice {
     SubmitState submit{};
     uint32_t fault = 0;
 };
-enum class LinkTransport : uint32_t { None, RoCE, Local };
+enum class LinkTransport : uint32_t { None, RoCE, Local, HostMemory };
 struct DeviceLink : IoLinkDevice {
     uint64_t link_id = 0, timeout_ns = 0;
     LinkLocalDevice local{};
@@ -129,6 +130,7 @@ struct LinkRemote {
 };
 // Host descriptor, not a GPU object. Fields are inspectable but library-managed.
 // Close explicitly. The RoCE context owns its links. A local link owns its target mappings.
+// A host memory link owns only its CUDA registration of the caller's range.
 struct IoLink {
     IoContext* context = nullptr;
     uint64_t link_id = 0;

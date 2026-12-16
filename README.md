@@ -46,6 +46,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 |---|---|---|
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
+| CUDA host DRAM | Linux x86-64, GPU that can map host memory, C++17, CUDA Toolkit 12.2 or later | `make -j cuda-local ARCH=sm_86 DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
@@ -125,6 +126,27 @@ sudo "build/cuda-local/$ARCH/d256/read" --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
 For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On Ampere and Ada, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close the local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
+
+#### Host DRAM
+
+`cuda::open_host_memory_link` serves an `IoLink` from a 16-byte-aligned host buffer of `block_count` blocks instead of an SSD. It needs no target module or SSD, so it also runs on GPUs older than Ampere. Set `ARCH` to the GPU, for example `sm_75` for T4 or `sm_86` for A10 and RTX 30 series. Pinned or pageable memory works. Memory already pinned by the application, such as a view into a pinned PyTorch tensor, is used in place and stays pinned. Pageable memory is registered with `cudaHostRegister` and unregistered by `close_link`. The same `IoBatch` graphs work unchanged. `finish` copies each request's page between DRAM and the request address over PCIe, one warp per page, and rejects a batch with an out-of-range block with `IoCode::NotCompleted`. Use it for development and CI without an SSD, or as a DRAM tier in front of the SSD.
+
+The [host_memory](examples/cuda/host_memory.cc) example checks reads, unaligned destinations, writes and out-of-range rejection, then compares batched read latency against copying the block IDs to the CPU, gathering on the CPU and sending one H2D copy.
+
+```sh
+make -j cuda-local ARCH=sm_86 DEPTH=256
+build/cuda-local/sm_86/d256/host_memory "$GPU" [BLOCKS [BATCH [ITERATIONS]]]
+```
+
+The separate GPU-selector example exercises requests generated on the GPU
+inside the same captured graph as submit/finish. It replays the graph 1,000
+times with counts of 0, 1, 8, 64 and 512, verifying selected page contents and
+unchanged output beyond the active count. This is a correctness test, not
+a latency or inference benchmark.
+
+```sh
+build/cuda-local/sm_86/d256/host_memory_gpu_selector
+```
 
 ### HIP
 

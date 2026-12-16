@@ -89,6 +89,22 @@ static uint8_t* map_local(LinkResources& r, off_t offset, uint32_t bytes, unsign
     return static_cast<uint8_t*>(device);
 }
 
+// Memory the caller pinned (cudaHostAlloc, cudaHostRegister, framework pinned allocators and views
+// into them) is used in place. cudaHostRegister rejects such ranges with an error that depends on
+// how they were pinned, so look up the pinned allocation holding the range instead.
+static bool pinned_by_caller(const void* address, size_t bytes) {
+    CUmemorytype type{};
+    CUdeviceptr start = 0;
+    size_t size = 0;
+    CUpointer_attribute attributes[] = {CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+                                        CU_POINTER_ATTRIBUTE_RANGE_SIZE};
+    void* values[] = {&type, &start, &size};
+    const auto p = reinterpret_cast<CUdeviceptr>(address);
+    if (cuPointerGetAttributes(3, attributes, values, p) != CUDA_SUCCESS || type != CU_MEMORYTYPE_HOST)
+        return false;
+    return p >= start && p - start <= size && bytes <= size - (p - start);
+}
+
 static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_local_claim& claim) {
     const auto& e = claim.target.endpoint;
     auto* db = map_local(r, MFLASHKV_LOCAL_DB_OFFSET, e.sqdb.bytes, cudaHostRegisterIoMemory);
@@ -187,6 +203,66 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
     }
 }
 
+int open_host_memory_link(const HostMemoryLinkOptions& o, IoLink* link) {
+    if (!link || link->transport != LinkTransport::None || !o.address ||
+        (reinterpret_cast<uintptr_t>(o.address) & (alignof(uint4) - 1)) || !o.block_count ||
+        o.block_count > SIZE_MAX / kBlockBytes)
+        return -EINVAL;
+    if (int rc = detail::cuda_error(cudaSetDevice(o.gpu)))
+        return rc;
+    int can_map = 0;
+    if (int rc = detail::cuda_error(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, o.gpu)))
+        return rc;
+    if (!can_map)
+        return -ENOTSUP;
+    int major = 0;
+    if (int rc = detail::cuda_error(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, o.gpu)))
+        return rc;
+    // Ampere and newer launch finish with the local read scratch, as for local and RoCE links.
+    if (major >= 8)
+        if (int rc = detail::cuda_error(detail::configure_finish_kernels()))
+            return rc;
+    try {
+        auto owner = std::make_unique<detail::LinkResources>();
+        auto* r = owner.get();
+        r->gpu = o.gpu;
+        link->transport = LinkTransport::HostMemory;
+        link->resources = owner.release();
+        r->lifecycle = LinkLifecycle::Prepared;
+        const size_t bytes = o.block_count * kBlockBytes;
+        if (!detail::pinned_by_caller(o.address, bytes)) {
+            const auto registered =
+                cudaHostRegister(o.address, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            if (registered != cudaSuccess)
+                (void)cudaGetLastError();
+            if (registered != cudaErrorHostMemoryAlreadyRegistered) {
+                detail::checked(registered);
+                r->host_memory = o.address;
+            }
+        }
+        void* blocks = nullptr;
+        detail::checked(cudaHostGetDevicePointer(&blocks, o.address, 0));
+        DeviceLink initial{};
+        initial.transport = LinkTransport::HostMemory;
+        initial.remote.nvme.block_count = o.block_count;
+        initial.remote.memory.data = {reinterpret_cast<uintptr_t>(blocks), 0, 0};
+        link->remote = {{}, initial.remote.nvme, initial.remote.memory};
+        detail::checked(cudaMalloc(&r->device, sizeof(initial)));
+        detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
+        detail::checked(cudaStreamSynchronize(nullptr));
+        link->device = r->device;
+        r->lifecycle = LinkLifecycle::Ready;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return -ENOMEM;
+    } catch (int rc) {
+        if (rc == kProcessExitRequired)
+            return rc;
+        const int cleanup = close_link(link);
+        return cleanup ? cleanup : rc;
+    }
+}
+
 int query_link_state(const IoLink* link, LinkLifecycle* out) {
     if (!link || !out)
         return -EINVAL;
@@ -194,7 +270,7 @@ int query_link_state(const IoLink* link, LinkLifecycle* out) {
     if (link->transport == LinkTransport::RoCE)
         return detail::query_roce_link(link, out);
 #endif
-    *out = link->transport == LinkTransport::Local ? link->resources->lifecycle : LinkLifecycle::Empty;
+    *out = link->transport == LinkTransport::None ? LinkLifecycle::Empty : link->resources->lifecycle;
     return 0;
 }
 
@@ -230,12 +306,17 @@ int close_link(IoLink* link) {
             return -errno;
         r->mappings.pop_back();
     }
+    if (r->host_memory) {
+        if (int rc = detail::cuda_error(cudaHostUnregister(r->host_memory)))
+            return rc;
+        r->host_memory = nullptr;
+    }
     const auto& memory = link->remote.memory;
     if (memory.buffer_kind == MFLASHKV_BUFFER_HBM && memory.sq.addr) {
         if (int rc = detail::cuda_error(cuIpcCloseMemHandle(memory.sq.addr)))
             return rc;
     }
-    const int rc = close(r->target_fd) ? -errno : 0;
+    const int rc = r->target_fd >= 0 && close(r->target_fd) ? -errno : 0;
     delete r;
     link->resources = nullptr;
     link->remote = {};
