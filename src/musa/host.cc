@@ -73,7 +73,7 @@ int import(const LinkOptions& o, DeviceLink& d) {
         return -ENOTSUP;
     const uint32_t depth = e.depth;
     if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
-        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.max_polls || e.lba_bytes < 512 ||
+        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || e.lba_bytes < 512 ||
         e.lba_bytes > 4096 || (e.lba_bytes & (e.lba_bytes - 1)) || !region(e.sq, depth * 64) ||
         !region(e.cq, depth * 16) || !region(e.data, depth * kBlockBytes) || !region(e.sqdb, 4) ||
         !region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
@@ -83,27 +83,19 @@ int import(const LinkOptions& o, DeviceLink& d) {
         gid |= b;
     if (!gid)
         return -EINVAL;
-    d.lbas = kBlockBytes / e.lba_bytes;
-    uint64_t blocks = e.ns_blocks / d.lbas;
+    const uint64_t blocks = e.ns_blocks / (kBlockBytes / e.lba_bytes);
     if (o.first_block >= blocks || o.block_count > blocks - o.first_block)
         return -EINVAL;
     for (unsigned i = 0; i < depth; ++i) {
         if (!e.data_dma[i] || (e.data_dma[i] & 4095))
             return -EINVAL;
     }
-    d.depth = depth;
-    d.ssd_id = o.ssd_id;
-    d.first = o.first_block;
-    d.blocks = o.block_count ? o.block_count : blocks - o.first_block;
-    d.sq = e.sq;
-    d.cq = e.cq;
-    d.data = e.data;
-    d.sqdb = e.sqdb;
-    d.cqdb = e.cqdb;
-    d.qid = e.qid;
-    d.nsid = e.nsid;
+    d.remote.nvme = {o.ssd_id, e.nsid, e.qid, e.lba_bytes, e.ns_blocks, depth, e.buffer_slots,
+                     o.first_block, o.block_count ? o.block_count : blocks - o.first_block};
+    d.remote.memory = {e.sq, e.cq, e.data, e.sqdb, e.cqdb};
+    d.remote.memory.buffer_kind = e.buffer_kind;
+    std::copy_n(e.data_dma, depth, d.remote.memory.data_dma);
     d.max_polls = o.max_polls;
-    d.phase = 1;
     return 0;
 }
 int isolate(LinkResources* l) {
@@ -137,7 +129,7 @@ int synchronize(IoContext* c) {
 } // namespace
 int create_context(const ContextOptions& o, IoContext** out) {
     if (!out || *out || !o.hca || !*o.hca || o.gpu < 0 || o.gid_index < 0 || o.gid_index > 255 ||
-        !o.port || o.port > 255 ||
+        !o.port || o.port > 255 || !o.timeout_ns || o.timeout_ns > INT64_MAX ||
         !o.rd_atomic || o.rd_atomic > 16 || (o.path_mtu && !mflashkv_valid_path_mtu(o.path_mtu)) ||
         o.traffic_class > 255)
         return -EINVAL;
@@ -154,6 +146,8 @@ int create_context(const ContextOptions& o, IoContext** out) {
     c->options = o;
     c->options.hca = nullptr;
     *out = c; // owns partial setup too
+    if (int rc = calibrate_clock(c->options.ticks_per_us, c->offsets, o.timeout_ns))
+        return rc;
     auto** list = ibv_get_device_list(nullptr);
     if (!list)
         return -ENODEV;
@@ -255,6 +249,9 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
     memcpy(l->peer_gid.raw, o.endpoint.gid, 16);
     try {
         const auto& opt = c->options;
+        d.timeout_ns = opt.timeout_ns;
+        d.ticks_per_us = opt.ticks_per_us;
+        d.offsets = c->offsets;
         ibv_port_attr port{};
         ibv_gid gid{};
         require(!ibv_query_port(c->nic, opt.port, &port) && port.state == IBV_PORT_ACTIVE &&
@@ -262,7 +259,8 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
                 !ibv_query_gid(c->nic, opt.port, opt.gid_index, &gid));
         // One chain holds a full write wave (two blocks per six pages), the SQ
         // pieces, the doorbells and the completion snapshot.
-        const unsigned entries = d.depth <= 256 ? 512u : d.depth <= 512 ? 1024u : d.depth <= 1024 ? 2048u : 4096u;
+        const unsigned depth = d.remote.nvme.depth;
+        const unsigned entries = 2 * depth;
         l->cq = ibv_create_cq(c->nic, entries, nullptr, nullptr, 0);
         require(l->cq);
         ibv_qp_init_attr init{};
@@ -288,27 +286,26 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         obj.cq.out = &cq;
         require(!mlx5dv_init_obj(&obj, MLX5DV_OBJ_QP | MLX5DV_OBJ_CQ), ENOTSUP);
         require(sq.sq.stride == 64 && cq.cqe_size == 64 && sq.sq.wqe_cnt > 5 && sq.sq.wqe_cnt <= 65535 &&
-                    !(sq.sq.wqe_cnt & (sq.sq.wqe_cnt - 1)) && cq.cqe_cnt >= d.depth + 5 &&
-                    !(cq.cqe_cnt & (cq.cqe_cnt - 1)) && sq.sq.wqe_cnt >= 4 * ((d.depth + 5) / 6) + 8,
+                    !(sq.sq.wqe_cnt & (sq.sq.wqe_cnt - 1)) && cq.cqe_cnt >= depth + 5 &&
+                    !(cq.cqe_cnt & (cq.cqe_cnt - 1)) && sq.sq.wqe_cnt >= 4 * ((depth + 5) / 6) + 8,
                 ENOTSUP);
-        d.nic.sq = static_cast<uint32_t*>(map(l, sq.sq.buf, 64 * sq.sq.wqe_cnt));
-        d.nic.cq = static_cast<uint8_t*>(map(l, cq.buf, 64 * cq.cqe_cnt));
-        d.nic.send_db = static_cast<uint32_t*>(map(l, sq.dbrec + 1, 4));
-        d.nic.cq_db = static_cast<uint32_t*>(map(l, cq.dbrec, 4));
-        d.nic.uar = static_cast<uint64_t*>(map(l, sq.bf.reg, sq.bf.size ? sq.bf.size * 2 : 8, true));
-        d.nic.bf_stride = sq.bf.size / 8;
-        d.nic.sq_size = sq.sq.wqe_cnt;
-        d.nic.cq_size = cq.cqe_cnt;
-        d.nic.qpn = l->qp->qp_num;
+        RdmaQueue nic{};
+        nic.sq = static_cast<uint32_t*>(map(l, sq.sq.buf, 64 * sq.sq.wqe_cnt));
+        nic.cq = static_cast<uint8_t*>(map(l, cq.buf, 64 * cq.cqe_cnt));
+        nic.send_db = static_cast<uint32_t*>(map(l, sq.dbrec + 1, 4));
+        nic.cq_db = static_cast<uint32_t*>(map(l, cq.dbrec, 4));
+        nic.uar = static_cast<uint64_t*>(map(l, sq.bf.reg, sq.bf.size ? sq.bf.size * 2 : 8, true));
+        nic.bf_stride = sq.bf.size / 8;
+        nic.sq_size = sq.sq.wqe_cnt;
+        nic.cq_size = cq.cqe_cnt;
+        nic.qpn = l->qp->qp_num;
         require(musaMalloc(reinterpret_cast<void**>(&l->local), sizeof(LocalStorage)) == musaSuccess, ENOMEM);
         require(musaMemset(l->local, 0, sizeof(LocalStorage)) == musaSuccess);
         l->mr = reg(c, l->local, sizeof(LocalStorage));
         require(l->mr, ENOTSUP);
-        d.local = l->local;
-        d.dma = l->local->dma;
-        require(musaMemcpy(l->local->dma, o.endpoint.data_dma, d.depth * sizeof(uint64_t), musaMemcpyHostToDevice) ==
-                    musaSuccess);
-        d.key = l->mr->lkey;
+        d.local = {l->local, l->mr->lkey};
+        d.remote.connection = &l->local->connection;
+        require(musaMemcpy(d.remote.connection, &nic, sizeof(nic), musaMemcpyHostToDevice) == musaSuccess);
         require(musaMalloc(reinterpret_cast<void**>(&l->device), sizeof(d)) == musaSuccess, ENOMEM);
         require(musaMemcpy(l->device, &d, sizeof(d), musaMemcpyHostToDevice) == musaSuccess);
         // The first batch may run on a nonblocking stream.
@@ -350,6 +347,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
                                    IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC));
         l->lifecycle = LinkLifecycle::Prepared;
         link->context = c;
+        link->transport = LinkTransport::RoCE;
         link->resources = l;
         link->link_id = d.link_id;
         link->local = {l->local, l->mr};
@@ -357,20 +355,17 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         const auto& e = o.endpoint;
         auto& remote = link->remote;
         remote.connection.peer.qpn = e.qpn;
-        remote.connection.self.qpn = d.nic.qpn;
+        remote.connection.self.qpn = nic.qpn;
         memcpy(remote.connection.peer.gid, e.gid, 16);
         memcpy(remote.connection.self.gid, gid.raw, 16);
         remote.connection.path_mtu = mtu;
-        remote.nvme = {o.ssd_id, e.nsid, e.qid, e.lba_bytes, e.ns_blocks, e.depth,
-                       e.buffer_slots, d.first, d.blocks};
-        remote.memory = {e.sq, e.cq, e.data, e.sqdb, e.cqdb};
-        remote.memory.buffer_kind = e.buffer_kind;
-        std::copy_n(e.data_dma, d.depth, remote.memory.data_dma);
+        remote.nvme = d.remote.nvme;
+        remote.memory = d.remote.memory;
         *peer = {};
         peer->abi = MFLASHKV_ABI;
         peer->path_mtu = mtu;
-        peer->qid = d.qid;
-        peer->qpn = d.nic.qpn;
+        peer->qid = e.qid;
+        peer->qpn = nic.qpn;
         memcpy(peer->gid, gid.raw, 16);
         return 0;
     } catch (int e) {
@@ -391,13 +386,7 @@ int activate_link(IoLink* link) {
     link->resources->lifecycle = LinkLifecycle::Ready;
     return 0;
 }
-int query_link_state(const IoLink* link, LinkLifecycle* out) {
-    if (!link || !out)
-        return -EINVAL;
-    if (!link->context && !link->resources) {
-        *out = LinkLifecycle::Empty;
-        return 0;
-    }
+int detail::query_roce_link(const IoLink* link, LinkLifecycle* out) {
     if (!link->context || !known(link->context->links, link->resources))
         return -EINVAL;
     *out = link->context->closing ? LinkLifecycle::RecoveryRequired : link->resources->lifecycle;
@@ -439,11 +428,7 @@ static int release_link(LinkResources* l) {
     delete l;
     return 0;
 }
-int close_link(IoLink* link) {
-    if (!link)
-        return -EINVAL;
-    if (!link->context && !link->resources)
-        return 0;
+int detail::close_roce_link(IoLink* link) {
     if (!link->context || !known(link->context->links, link->resources))
         return -EINVAL;
     if (link->context->process_exit_required)
@@ -460,6 +445,7 @@ int close_link(IoLink* link) {
     link->local = {};
     link->remote = {};
     link->link_id = 0;
+    link->transport = LinkTransport::None;
     return 0;
 }
 int close_context(IoContext** holder) {

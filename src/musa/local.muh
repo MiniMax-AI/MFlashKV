@@ -1,0 +1,94 @@
+#pragma once
+#include "queue.muh"
+
+namespace mflashkv::musa::detail {
+__device__ inline void copy_page(const Lanes& l, uint8_t* dst, const uint8_t* src) {
+    if ((uintptr_t(dst) | uintptr_t(src)) % alignof(uint4) == 0) {
+        for (unsigned j = l.rank; j < kBlockBytes / sizeof(uint4); j += l.size)
+            reinterpret_cast<uint4*>(dst)[j] = reinterpret_cast<const uint4*>(src)[j];
+    } else {
+        for (unsigned j = l.rank; j < kBlockBytes; j += l.size)
+            dst[j] = src[j];
+    }
+}
+__device__ inline void local_doorbell(const mflashkv_region& db, uint32_t value) {
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(db.addr) = value;
+}
+__device__ inline bool post_local(DeviceLink* q, const Lanes& l, Operation op, const IoRequest* req,
+                                  uint32_t n, IoStatus* results, uint32_t tail) {
+    const auto& mem = q->remote.memory;
+    if (op == Operation::Write)
+        for (unsigned i = 0; i < n; ++i)
+            copy_page(l, reinterpret_cast<uint8_t*>(mem.data.addr) + i * kBlockBytes, req[i].address);
+    auto* sq = reinterpret_cast<nvme::Command*>(mem.sq.addr);
+    for (unsigned i = l.rank; i < n; i += l.size) {
+        const auto pos = nvme::ring_advance(q->state.nvme.sq_tail, i, q->remote.nvme.depth);
+        sq[pos] = block_command(q, op, i, req[i].block_id);
+        results[i] = {IoCode::Pending};
+    }
+    __threadfence_system();
+    sync();
+    if (!l.rank)
+        local_doorbell(mem.sqdb, tail);
+    return true;
+}
+
+// Both policies copy only confirmed pages. The phase bit publishes the CQE;
+// the CID, not the CQ position, selects the payload and result.
+__device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& l, const SubmitState& wave,
+                                          const IoRequest* req, IoStatus* out) {
+    const auto& mem = q->remote.memory;
+    auto& state = q->state.nvme;
+    auto& sh = *l.shared;
+    const auto* cq = reinterpret_cast<const volatile uint32_t*>(mem.cq.addr);
+    bool errors = false;
+    for (unsigned done = 0; done < wave.count; ++done) {
+        if (!l.rank) {
+            const auto* entry = cq + state.cq_head * 4;
+            sh.slot = wave.count;
+            while (!expired(q, wave)) {
+                const uint32_t last = entry[3];
+                ++q->statistics.cq_reads;
+                if (((last >> 16) & 1u) != state.cq_phase)
+                    continue;
+                __threadfence_system();
+                const uint32_t sq = entry[2];
+                const unsigned i = nvme::cid_slot(uint16_t(last), wave.base_cid);
+                if (!valid_completion(q->remote.nvme, wave, i, sq >> 16, uint16_t(sq), out))
+                    break;
+                sh.slot = i;
+                sh.status = last >> 16;
+                advance_cq(state, q->remote.nvme.depth, 1);
+                break;
+            }
+        }
+        sync();
+        const unsigned i = sh.slot;
+        if (i == wave.count)
+            return WaveResult::TransportError;
+        if (sh.status >> 1) {
+            errors = true;
+            if (!l.rank)
+                out[i] = nvme_error(sh.status);
+        } else {
+            if (wave.op == Operation::Read) {
+                copy_page(l, req[i].address,
+                          reinterpret_cast<const uint8_t*>(mem.data.addr) + i * kBlockBytes);
+                sync();
+                if (!l.rank)
+                    ++q->statistics.data_reads;
+            }
+            if (!l.rank)
+                out[i] = {IoCode::Success};
+        }
+        sync();
+    }
+    if (!l.rank) {
+        local_doorbell(mem.cqdb, state.cq_head);
+        ++q->statistics.cq_doorbells;
+    }
+    sync();
+    return errors ? WaveResult::NvmeError : WaveResult::Success;
+}
+} // namespace mflashkv::musa::detail

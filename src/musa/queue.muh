@@ -1,0 +1,34 @@
+#pragma once
+#include "lanes.muh"
+#include "mflashkv/musa.hpp"
+
+namespace mflashkv::musa::detail {
+enum class WaveResult { Success, NvmeError, TransportError };
+
+__device__ inline bool expired(const DeviceLink* q, const SubmitState& wave) {
+    uint64_t now;
+    if (!try_now_ns(q->ticks_per_us, q->offsets.ticks, now))
+        return true;
+    return int64_t(now - wave.deadline_ns) >= 0;
+}
+__device__ inline nvme::Command block_command(const DeviceLink* q, Operation op, uint32_t slot,
+                                              uint64_t block) {
+    const auto& nv = q->remote.nvme;
+    nvme::Command cmd{};
+    nvme::fill_rw(cmd, op == Operation::Write ? nvme::kWrite : nvme::kRead,
+                  nvme::advance_cid(q->state.nvme.next_cid, slot), nv.nsid, q->remote.memory.data_dma[slot],
+                  nv.first_block + block, kBlockBytes / nv.lba_bytes);
+    return cmd;
+}
+__device__ inline void advance_cq(NvmeState& state, uint32_t depth, uint32_t count) {
+    state.cq_phase ^= state.cq_head + count >= depth;
+    state.cq_head = nvme::ring_advance(state.cq_head, count, depth);
+}
+__device__ inline bool valid_completion(const RemoteNvme& nv, const SubmitState& wave, uint32_t slot,
+                                        uint16_t id, uint16_t head, const IoStatus* results) {
+    return id == nv.qid && head < nv.depth && slot < wave.count && results[slot].code == IoCode::Pending;
+}
+__device__ inline IoStatus nvme_error(uint16_t status) {
+    return {IoCode::NvmeError, uint8_t((status >> 9) & 7), uint8_t(status >> 1)};
+}
+} // namespace mflashkv::musa::detail
