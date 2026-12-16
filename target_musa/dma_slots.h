@@ -23,7 +23,7 @@ static inline int mflashkv_append_dma_slots(unsigned long long *slots,
 }
 
 /* NVMe queues use PC=1. Validate continuity in the SSD's mapped address space,
- * independently of CUDA virtual addresses and of the NIC's DMA mapping. */
+ * independently of GPU virtual addresses and of the NIC's DMA mapping. */
 static inline int mflashkv_contiguous_dma_slots(const unsigned long long *slots,
     unsigned int count, unsigned int first, unsigned int pages)
 {

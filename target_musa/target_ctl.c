@@ -4,9 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "mflashkv/target_uapi.h"
 #include <fcntl.h>
 #include <sys/ioctl.h>
-#include "mflashkv/urma_uapi.h"
 static void fail(const char *what){perror(what);exit(1);}
 static unsigned int parse_id(const char *text,unsigned int first,unsigned int last)
 {
@@ -47,7 +47,7 @@ static void target_ioctl(unsigned cmd, void *request, const char *path,
     if (ioctl(fd, cmd, request) < 0) {
         error = errno;
     } else if (output >= 0) {
-        action = cmd == MFLASHKV_URMA_PREPARE ? "write endpoint (stop target before retry)" : "write endpoint";
+        action = "write endpoint";
         error = write_endpoint(output, endpoint, size);
     }
     if (output >= 0 && close(output) < 0 && !error)
@@ -60,27 +60,15 @@ static void target_ioctl(unsigned cmd, void *request, const char *path,
     }
 }
 
-static int prepare_urma(unsigned int index, unsigned int qid, const char *path)
-{
-    struct mflashkv_urma_request request = {.index = index, .qid = qid};
-    target_ioctl(MFLASHKV_URMA_PREPARE, &request, path, &request.endpoint, sizeof(request.endpoint));
-    printf("index=%u qid=%u depth=%u registered_segments=%u\n",
-           index, qid, request.endpoint.nvme.depth, request.registered_segments);
-    return 0;
-}
 int main(int argc,char **argv)
 {
     struct mflashkv_request r={};unsigned cmd;
-    if(argc<3){fprintf(stderr,"target_ctl stop INDEX | query|prepare|connect INDEX QID [metadata.bin] | prepare-urma INDEX QID ENDPOINT\n");return 2;}
+    if(argc<3){fprintf(stderr,"target_ctl stop INDEX | query|prepare|connect INDEX QID [metadata.bin]\n");return 2;}
     r.index=parse_id(argv[2],0,MFLASHKV_MAX_TARGETS-1);
     if(!strcmp(argv[1],"stop"))cmd=MFLASHKV_STOP;
     else {
         if(argc<4)return 2;
         r.qid=parse_id(argv[3],1,MFLASHKV_QPS);
-        if(!strcmp(argv[1],"prepare-urma")) {
-            if(argc!=5)return 2;
-            return prepare_urma(r.index,r.qid,argv[4]);
-        }
         if(!strcmp(argv[1],"query"))cmd=MFLASHKV_QUERY;
         else if(!strcmp(argv[1],"prepare"))cmd=MFLASHKV_PREPARE;
         else if(!strcmp(argv[1],"connect"))cmd=MFLASHKV_CONNECT;

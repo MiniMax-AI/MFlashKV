@@ -15,17 +15,9 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/mm.h>
-#ifdef MFLASHKV_TARGET_URMA
-#include <linux/inet.h>
-#include <linux/random.h>
-#include <ub/urma/ubcore_api.h>
-#include <ub/urma/ubcore_uapi.h>
-#include "mflashkv/urma_uapi.h"
-#else
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_cache.h>
 #include <rdma/ib_addr.h>
-#endif
 #include "local_uapi.h"
 #include "dma_slots.h"
 #include "nvme_qos.h"
@@ -121,7 +113,6 @@ static_assert((MFLASHKV_QOS_HIGH<<1)==NVME_SQ_PRIO_HIGH);
 static_assert((MFLASHKV_QOS_LOW<<1)==NVME_SQ_PRIO_LOW);
 
 
-#ifndef MFLASHKV_TARGET_URMA
 struct kt_mr {
     struct ib_mr *mr;
     dma_addr_t dma;
@@ -129,7 +120,6 @@ struct kt_mr {
     int access;
     bool mapped,mmio;
 };
-#endif
 struct kt_hbm_map {
     struct dma_buf_attachment *attachment;
     struct sg_table *sgt;
@@ -150,17 +140,11 @@ struct kt_target {
     bool enabled,claimed,running,held;
     u32 state,registered,setup_wrs,admin_result;
     atomic_t faulted; /* Callback may run without target_lock; sticky until teardown. */
-#ifdef MFLASHKV_TARGET_URMA
-    struct ubcore_device *ubdev;
-    struct ubcore_target_seg *segments[MFLASHKV_URMA_REGIONS];
-    struct mflashkv_urma_endpoint urma_ep;
-#else
     struct ib_device *ibdev;
     struct ib_pd *pd;
     struct ib_cq *cq;
     struct ib_qp *qp;
     struct kt_mr regions[5];
-#endif
     struct dma_buf *hbm_buffer;
     struct kt_hbm_map hbm_ssd,hbm_nic;
     struct file *hbm_owner,*local_owner;
@@ -476,7 +460,7 @@ static int set_hbm(struct file *owner,unsigned int cmd,const struct mflashkv_hbm
         }
     }
     if(t->hbm_buffer->size!=MFLASHKV_HBM_BYTES &&
-       !(t->local && t->hbm_buffer->size==MFLASHKV_LOCAL_PADDED_BYTES)) {
+       t->hbm_buffer->size!=MFLASHKV_LOCAL_PADDED_BYTES) {
         ret=-EINVAL;goto fail;
     }
     ret=hbm_map(t->hbm_buffer,&t->ssd->dev,&t->hbm_ssd);if(ret)goto fail;
@@ -513,11 +497,7 @@ fail:
 free:
     kfree(dma);return ret;
 }
-#ifdef MFLASHKV_TARGET_URMA
-#include "transport_urma.h"
-#else
 #include "transport_verbs.h"
-#endif
 static int target_stop(unsigned int index)
 {
     struct kt_target *t=&targets[index][0];
@@ -564,10 +544,6 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
     struct kt_target *t;
     int ret=0;
     if(!capable(CAP_SYS_RAWIO))return -EPERM;
-#ifdef MFLASHKV_TARGET_URMA
-    if(cmd==MFLASHKV_URMA_PREPARE)return urma_prepare_ioctl(arg);
-    if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT)return -EOPNOTSUPP;
-#endif
     if(cmd==MFLASHKV_SET_HBM || cmd==MFLASHKV_LOCAL_PREPARE || cmd==MFLASHKV_LOCAL_RELEASE) {
         struct mflashkv_hbm_request request;
         if(copy_from_user(&request,(void __user*)arg,sizeof(request)))return -EFAULT;
@@ -652,15 +628,7 @@ static int __init target_init(void)
     /* RDMA HBM owner close requires controller-wide STOP, incompatible with
      * independently owned local QIDs. Mixed mode uses DRAM RDMA queues. */
     if(nlocal_qids && hbm)return -EOPNOTSUPP;
-#ifdef MFLASHKV_TARGET_URMA
-    if(hbm || nssd_hcas || nlocal_qids)return -EOPNOTSUPP;
-    {
-        union ubcore_eid eid;
-        if(!urma_eid || !in6_pton(urma_eid,-1,eid.raw,-1,NULL))return -EINVAL;
-    }
-#else
     if(gid_index<0 || gid_index>255)return -EINVAL;
-#endif
     if(!queue_count || queue_count>MFLASHKV_QPS || nqueue_depths>queue_count)return -EINVAL;
     if(!nbdfs || nbdfs!=nserials ||
        (!nssd_hcas && (!hca || !*hca)) || !port || port>255 || traffic_class>255 ||

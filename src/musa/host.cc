@@ -68,8 +68,8 @@ bool region(mflashkv_region r, size_t bytes) {
 }
 int import(const LinkOptions& o, DeviceLink& d) {
     const auto& e = o.endpoint;
-    // Supported targets are DRAM at depth 256, 512, 1024 or 2048.
-    if (e.buffer_kind != MFLASHKV_BUFFER_DRAM || !valid_queue_depth(e.depth))
+    if ((e.buffer_kind != MFLASHKV_BUFFER_DRAM && e.buffer_kind != MFLASHKV_BUFFER_HBM) ||
+        !valid_queue_depth(e.depth))
         return -ENOTSUP;
     const uint32_t depth = e.depth;
     if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
