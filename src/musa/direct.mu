@@ -30,11 +30,11 @@ static __global__ void sample_domains(ClockSample* out) {
 
 // The host window bounds sampling skew even when blocks run at different times.
 static int collect_offsets(const ClockSample (&samples)[kClockSamples],
-                           std::chrono::steady_clock::duration window, ClockOffsets& result,
-                           uint64_t timeout_ns) {
-    // Limit skew to 0.5% of the timeout, capped at 100 microseconds.
-    if (window > std::chrono::microseconds(100) ||
-        window > std::chrono::nanoseconds(timeout_ns / 200))
+                           std::chrono::steady_clock::duration window, ClockOffsets& result) {
+    // Limit skew to 100 microseconds. The bound is not scaled down for short
+    // timeouts: a kernel launch cannot be timed to a few microseconds, and
+    // refusing every timeout below a few milliseconds made such links unusable.
+    if (window > std::chrono::microseconds(100))
         return -EAGAIN;
     ClockOffsets candidate{};
     unsigned seen = 0;
@@ -77,7 +77,7 @@ static int measure_offsets(ClockOffsets& offsets, uint64_t timeout_ns) {
             rc = -EIO;
             break;
         }
-        rc = collect_offsets(samples, window, offsets, timeout_ns);
+        rc = collect_offsets(samples, window, offsets);
     }
     return musaFree(device) == musaSuccess ? rc : -EIO;
 }
@@ -135,6 +135,9 @@ static int prepare(LocalController& c, const LocalLinkOptions& o, unsigned count
     c.fd = open(o.target_device, O_RDWR | O_CLOEXEC);
     if (c.fd < 0)
         return -errno;
+    // Legacy RELEASE can return success before DMA stops. Reject it before takeover.
+    if (ioctl(c.fd, kQuiescentRelease, 0) != 0)
+        return -EOPNOTSUPP;
     auto& p = c.prep;
     p.sbdf = o.index;
     p.depth = o.depth;
