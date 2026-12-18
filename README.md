@@ -6,21 +6,23 @@
 [![CUDA: SM80+](https://img.shields.io/badge/CUDA-SM80%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#build)
 [![AMD HIP](https://img.shields.io/badge/AMD-HIP-ED1C24.svg?logo=amd&logoColor=white)](#hip)
 [![MUSA: mp_31](https://img.shields.io/badge/MUSA-mp__31-6741A5.svg)](#musa)
+[![Kunlunxin: XPU3](https://img.shields.io/badge/Kunlunxin-XPU3-0F8A5F.svg)](#kunlunxin)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
 [Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
 
-MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target owns the controller and exports its queues, data slots and doorbells.
+MFlashKV lets accelerator kernels read and write blocks on an NVMe SSD (4 KiB by default, optionally 8 KiB on Kunlunxin). Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target owns the controller and exports its queues, data slots and doorbells.
 
 | Initiator | Data path | Public headers |
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
 | [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
+| [Kunlunxin](#kunlunxin) | XPU3 kernels drive an mlx5 RoCEv2 or native InfiniBand RC queue pair directly via `libbkcl` IBGDA. | [Batch descriptors](include/mflashkv/batch.hpp), [Kunlunxin API](include/mflashkv/kunlunxin.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
-The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa`, `mflashkv::kunlunxin` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## 🔥 News
 
@@ -49,6 +51,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
+| Kunlunxin initiator | Linux x86-64, Kunlunxin P800 (`xpu3`), XTDK (`clang` and `libxpuhost.a`), `torch_xmlir` (`xre/include`, `libcudart`, `libxpurt`, `libbkcl`), C++17, mlx5 RoCEv2 or native InfiniBand, libibverbs and libmlx5 development files, and Kunlun PeerMem (`kunlun_peermem`) | `make -j kunlunxin XTDK=$XTDK DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
@@ -112,7 +115,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `cuda::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RDMA links from CUDA, HIP, MUSA or Kunlunxin on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `cuda::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -170,6 +173,34 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
 
    ```sh
    build/musa/mp_31/d256/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
+
+### Kunlunxin
+
+For a KV block with 4096 values, an FP16 cache on P800 occupies 8 KiB. The Kunlunxin library can transfer this block in one NVMe command using PRP2 for the second page.
+
+The build detects `torch_xmlir` automatically. For a standalone runtime, set `XRE_INC` to the header directory, `XRE_SO` to the runtime library directory and `BKCL_LIB_DIR` to the directory containing `libbkcl.so`. The Triton library directory is optional.
+
+The [read](examples/kunlunxin/read.cc) and [write](examples/kunlunxin/write.cc) examples run on Kunlunxin P800 (`xpu3`) using XPU3 device-side IBGDA kernels and a DRAM-backed verbs target over RoCEv2 or native InfiniBand.
+
+1. Build the library and examples. Set `XTDK` to the XTDK root (defaults to `/usr/local/xtdk`) and `XMLIR` if `torch_xmlir` is not discoverable from `python3`. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048).
+
+   ```sh
+   make -j kunlunxin XTDK=/path/to/xtdk DEPTH=256
+   ```
+
+2. Prepare the verbs target and copy `target.bin` as in step 2 of the [CUDA](#cuda) example. On a native InfiniBand HCA, omit `gid_index` when loading `mflashkv_target.ko`. Pass `block_bytes=8192` for 8 KiB (`PRP2`) slots when using the Kunlunxin library API (the single-block `read`/`write` examples use 4 KiB blocks).
+
+3. Set `CUDA_ENABLE_P2P_NO_UVA=1` so Kunlun PeerMem exposes RDMA-visible addresses for Kunlunxin allocations, and pass `-1` for `GID_INDEX` on native InfiniBand. Choose one command per connection. A read saves `$RUN_DIRECTORY/block.bin`. A write overwrites the selected block with exactly 4096 bytes from `$INPUT_FILE`.
+
+   ```sh
+   CUDA_ENABLE_P2P_NO_UVA=1 build/kunlunxin/xpu3/d256/read "$RUN_DIRECTORY" "$KUNLUNXIN_DEVICE" "$HCA" "$GID_INDEX" "$BLOCK"
+   ```
+
+   ```sh
+   CUDA_ENABLE_P2P_NO_UVA=1 build/kunlunxin/xpu3/d256/write "$RUN_DIRECTORY" "$KUNLUNXIN_DEVICE" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
    ```
 
 4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.

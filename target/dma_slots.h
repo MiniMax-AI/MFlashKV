@@ -6,20 +6,31 @@
 #endif
 
 /* Expand each device-mapped SG segment independently. Never infer contiguity
- * between segments, or accept a 4KiB slot crossing a segment boundary. */
+ * between segments, or accept a slot crossing a segment boundary. */
+static inline int mflashkv_append_dma_slots_stride(unsigned long long *slots,
+    unsigned int *count, unsigned int capacity,
+    unsigned long long address, unsigned long long bytes,
+    unsigned int stride)
+{
+    unsigned long long n;
+    unsigned int i;
+    if ((stride != 4096U && stride != 8192U) || !address || (address & 4095) ||
+        !bytes || (bytes % stride) != 0 ||
+        address > ~0ULL - (bytes - 1) || *count > capacity)
+        return -EINVAL;
+    n = bytes / stride;
+    if (n > capacity - *count)
+        return -EINVAL;
+    for (i = 0; i < n; ++i)
+        slots[(*count)++] = address + (unsigned long long)i * stride;
+    return 0;
+}
+
 static inline int mflashkv_append_dma_slots(unsigned long long *slots,
     unsigned int *count, unsigned int capacity,
     unsigned long long address, unsigned long long bytes)
 {
-    unsigned long long n = bytes / 4096;
-    unsigned int i;
-    if (!address || (address & 4095) || !bytes || (bytes & 4095) ||
-        address > ~0ULL - (bytes - 1) || *count > capacity ||
-        n > capacity - *count)
-        return -EINVAL;
-    for (i = 0; i < n; ++i)
-        slots[(*count)++] = address + (unsigned long long)i * 4096;
-    return 0;
+    return mflashkv_append_dma_slots_stride(slots, count, capacity, address, bytes, 4096U);
 }
 
 /* NVMe queues use PC=1. Validate continuity in the SSD's mapped address space,

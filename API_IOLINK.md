@@ -1,12 +1,12 @@
 # IoLink and IoBatch API
 
-Use `mflashkv` for shared descriptors and `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` or `mflashkv::ascend` for the host API. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
+Use `mflashkv` for shared descriptors and `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa`, `mflashkv::kunlunxin` or `mflashkv::ascend` for the host API. Each request transfers one block (4 KiB by default, optionally 8 KiB on Kunlunxin). Host calls that return `int` report zero on success or a negative errno on failure.
 
-| | CUDA | HIP | MUSA | Ascend |
-|---|---|---|---|---|
-| Public header | [cuda.hpp](include/mflashkv/cuda.hpp) | [hip.hpp](include/mflashkv/hip.hpp) | [musa.hpp](include/mflashkv/musa.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
-| Link and stream | `mflashkv::cuda::IoLink` and `cudaStream_t` | `mflashkv::hip::IoLink` and `hipStream_t` | `mflashkv::musa::IoLink` and `musaStream_t` | `mflashkv::ascend::IoLink` and `aclrtStream` |
-| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
+| | CUDA | HIP | MUSA | Kunlunxin | Ascend |
+|---|---|---|---|---|---|
+| Public header | [cuda.hpp](include/mflashkv/cuda.hpp) | [hip.hpp](include/mflashkv/hip.hpp) | [musa.hpp](include/mflashkv/musa.hpp) | [kunlunxin.hpp](include/mflashkv/kunlunxin.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
+| Link and stream | `mflashkv::cuda::IoLink` and `cudaStream_t` | `mflashkv::hip::IoLink` and `hipStream_t` | `mflashkv::musa::IoLink` and `musaStream_t` | `mflashkv::kunlunxin::IoLink` and `cudaStream_t` | `mflashkv::ascend::IoLink` and `aclrtStream` |
+| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/kunlunxin/read.cc), [write](examples/kunlunxin/write.cc), [setup](examples/kunlunxin/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
 
 ## Requests, counts and graph replay
 
@@ -16,7 +16,7 @@ The [shared types](include/mflashkv/batch.hpp) require no accelerator SDK. Each 
 mflashkv::IoBatch batch{link.device, {d_items, d_count, capacity}, d_results};
 ```
 
-- `d_items` holds `capacity` entries of type `mflashkv::IoRequest`. Each gives a zero-based block number relative to the link's `first_block`, the absolute address of a 4 KiB device page, and a registration key (`lkey`). For RoCE, use the key from the registration covering the page. Use zero for local NVMe and Ascend. One batch can span multiple registered allocations. A read fills the page and a write consumes it.
+- `d_items` holds `capacity` entries of type `mflashkv::IoRequest`. Each gives a zero-based block number relative to the link's `first_block`, the address of a full device buffer for one block, and a registration key (`lkey`). For RoCE and InfiniBand, use the key from the registration covering the entire block. Use zero for local NVMe and Ascend. One batch can span multiple registered allocations. A read fills the block and a write consumes it.
 - `d_count` points to one device-side `uint32_t` per link. Allocate `capacity` results starting at `d_results`. Align the array to `alignof(mflashkv::IoStatus)` and reserve `capacity * sizeof(mflashkv::IoStatus)` bytes. The size and alignment are both 64 bytes, which keeps adjacent results on separate AIV cache lines. Rebuild callers migrating from the old 8-byte layout.
 - Copy the descriptors to a contiguous device array. A link can appear once per execution. The caller supplies distinct destination blocks for writes and orders reads with overlapping destination buffers.
 - Enqueue submit, any independent work, then finish on the same native stream. Submit samples each device count and issues up to `depth - 1` requests per link. Finish completes the first wave and issues the rest. A zero device count leaves its link idle. A descriptor count of zero enqueues no kernel.
@@ -107,6 +107,18 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 `mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
 
 `LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
+
+## Kunlunxin
+
+`mflashkv::kunlunxin` follows the CUDA verbs setup, graph capture/replay and cleanup sequence on `cudaStream_t` (Kunlunxin runtime). It drives mlx5 DevX queue pairs directly from XPU3 clusters via `libbkcl` IBGDA, supports both RoCEv2 (`gid_index >= 0`) and native InfiniBand (`gid_index = -1`, LID addressing), and supports 4 KiB and 8 KiB (`block_bytes=8192`, NVMe `PRP2`) verbs DRAM target slots.
+
+Set the same `rd_atomic` limit (1 to 16) at both ends. DevX rounds the limit down to a power of two. The BKCL fallback supports only the default limit of 16. The Kunlunxin backend accepts DRAM targets only. For 8 KiB I/O, set `block_bytes=8192` on the target. The initiator validates the advertised slot size against the data MR and returns the size in its peer endpoint. Use `link.remote.nvme.block_bytes` for buffer spacing and as the unit of `first_block`, `block_count` and `block_id`. The single-block examples require 4 KiB.
+
+Set `CUDA_ENABLE_P2P_NO_UVA=1` before initializing the Kunlunxin runtime so Kunlun PeerMem exposes RDMA-visible addresses for Kunlunxin allocations. `register_buffer` validates linear PeerMem mappings and returns the PeerMem address in `buffer.view.address` for `IoRequest::address`. Callers keep using their original Kunlunxin device pointers for kernels and `cudaMemcpy`.
+
+After stream synchronization, inspect each request's status. The cumulative link statistics record failing NVMe completions in `nvme_errors` and transport failures in `failures`. A nonzero `state.fault` means the link cannot be reused.
+
+On RoCEv2, when `ContextOptions::traffic_class` is zero and `auto_traffic_class` is enabled, `create_context` reads `/sys/class/infiniband/<hca>/tc/<port>/traffic_class` if available. `query_link_state` reports the host lifecycle; check `link.device->state.fault` after stream synchronization. Retire graphs and stop submissions before `close_context`, and free caller-owned buffers only after cleanup succeeds.
 
 ## Ascend
 

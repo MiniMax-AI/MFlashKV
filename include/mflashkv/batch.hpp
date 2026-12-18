@@ -2,9 +2,11 @@
 #include <cstdint>
 #include <type_traits>
 
-// Bisheng encodes global-memory address space in the pointee type.
+// Bisheng and XTDK encode global-memory address space in the pointee type.
 #if defined(__CCE_AICORE__)
 #define MFLASHKV_GM __gm__
+#elif defined(__xpu__)
+#define MFLASHKV_GM __global_ptr__
 #else
 #define MFLASHKV_GM
 #endif
@@ -23,8 +25,8 @@ struct alignas(64) IoStatus {
     uint16_t reserved = 0;
 };
 struct IoRequest {
-    uint64_t block_id = 0;                  // relative 4 KiB block within this link's range
-    MFLASHKV_GM uint8_t* address = nullptr; // absolute local device address of one 4 KiB page
+    uint64_t block_id = 0;                  // relative to first_block in units of the link's block size
+    MFLASHKV_GM uint8_t* address = nullptr; // one full block (4 KiB by default, optionally 8 KiB on Kunlunxin)
     uint32_t lkey = 0;                      // RoCE registration key, zero for local NVMe and Ascend
 };
 struct RequestView {

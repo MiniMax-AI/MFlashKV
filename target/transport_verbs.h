@@ -59,7 +59,7 @@ static int prepare_mr(struct kt_target *t,unsigned int i,void *cpu,dma_addr_t ph
     return 0;
 }
 /* The DRAM payload pool as one FastReg MR over its chunks: the peer addresses
- * slot i at data.addr + i * 4096 across chunk boundaries. */
+ * slot i at data.addr + i * block_bytes across chunk boundaries. */
 static int prepare_data_mr(struct kt_target *t,struct mflashkv_region *ep)
 {
     struct kt_mr *r=&t->regions[2];
@@ -117,17 +117,32 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     struct ib_qp_init_attr init={};
     struct ib_qp_attr attr={};
     struct ib_port_attr port_attr;
-    union ib_gid gid;
+    union ib_gid gid={};
+    enum rdma_link_layer ll;
     int ret;
     if(hbm && !t->hbm_buffer)return -ENODATA;
     t->ibdev=ib_device_get_by_name(target_hca,RDMA_DRIVER_MLX5);
     if(!t->ibdev)return -ENODEV;
     if(!dev_is_pci(t->ibdev->dma_device))return -EXDEV;
+    ll=rdma_port_get_link_layer(t->ibdev,port);
     ret=ib_query_port(t->ibdev,port,&port_attr);if(ret)return ret;
+    if(port_attr.state!=IB_PORT_ACTIVE)return -ENETDOWN;
     t->ep.path_mtu=ib_mtu_enum_to_int(port_attr.active_mtu);
     if(path_mtu)t->ep.path_mtu=min(t->ep.path_mtu,path_mtu);
-    ret=rdma_query_gid(t->ibdev,port,gid_index,&gid);if(ret)return ret;
-    memcpy(t->ep.gid,gid.raw,16);
+    t->ep.link_layer=(__u16)ll;
+    if(ll==IB_LINK_LAYER_INFINIBAND) {
+        if(!port_attr.lid)return -ENETDOWN;
+        t->ep.lid=(__u16)port_attr.lid;
+        if(gid_index>=0 && !rdma_query_gid(t->ibdev,port,gid_index,&gid))
+            memcpy(t->ep.gid,gid.raw,16);
+        else
+            memset(t->ep.gid,0,sizeof(t->ep.gid));
+    } else {
+        if(gid_index<0 || gid_index>255)return -EINVAL;
+        t->ep.lid=0;
+        ret=rdma_query_gid(t->ibdev,port,gid_index,&gid);if(ret)return ret;
+        memcpy(t->ep.gid,gid.raw,16);
+    }
     t->pd=ib_alloc_pd(t->ibdev,0);
     if(IS_ERR(t->pd)){ret=PTR_ERR(t->pd);t->pd=NULL;return ret;}
     t->cq=ib_alloc_cq(t->ibdev,t,32,0,IB_POLL_DIRECT);
@@ -206,16 +221,28 @@ static int transport_connect(struct kt_target *t,const struct mflashkv_endpoint 
     union ib_gid gid;
     struct ib_wc wc;
     const struct ib_send_wr *bad;
+    enum rdma_link_layer ll;
     int ret,n,i;
     if(target_state(t)!=MFLASHKV_PREPARED)return -EIO;
     if(peer->abi!=MFLASHKV_ABI || peer->qid!=t->ep.qid || !peer->qpn || peer->qpn>0xffffff)return -EINVAL;
+    if((peer->block_bytes?peer->block_bytes:4096U)!=t->ep.block_bytes)return -EINVAL;
     if(!mflashkv_valid_path_mtu(peer->path_mtu) || peer->path_mtu>t->ep.path_mtu)return -EINVAL;
-    memcpy(gid.raw,peer->gid,16);
+    ll=rdma_port_get_link_layer(t->ibdev,port);
     a.qp_state=IB_QPS_RTR;a.path_mtu=ib_mtu_int_to_enum(peer->path_mtu);a.dest_qp_num=peer->qpn;
     a.max_dest_rd_atomic=rd_atomic<1?1:rd_atomic>16?16:rd_atomic;a.min_rnr_timer=12;
-    a.ah_attr.type=RDMA_AH_ATTR_TYPE_ROCE;a.ah_attr.port_num=port;
-    rdma_ah_set_grh(&a.ah_attr,&gid,0,gid_index,64,traffic_class);
-    ret=resolve_peer(t,&gid,&a.ah_attr);if(ret)goto fail;
+    if(ll==IB_LINK_LAYER_INFINIBAND) {
+        if(!peer->lid || (peer->link_layer && peer->link_layer!=IB_LINK_LAYER_INFINIBAND))return -EINVAL;
+        a.ah_attr.type=rdma_ah_find_type(t->ibdev,port);
+        rdma_ah_set_dlid(&a.ah_attr,peer->lid);
+        rdma_ah_set_sl(&a.ah_attr,0);
+        rdma_ah_set_port_num(&a.ah_attr,port);
+    } else {
+        if(peer->link_layer && peer->link_layer!=IB_LINK_LAYER_ETHERNET)return -EINVAL;
+        memcpy(gid.raw,peer->gid,16);
+        a.ah_attr.type=RDMA_AH_ATTR_TYPE_ROCE;a.ah_attr.port_num=port;
+        rdma_ah_set_grh(&a.ah_attr,&gid,0,gid_index,64,traffic_class);
+        ret=resolve_peer(t,&gid,&a.ah_attr);if(ret)goto fail;
+    }
     ret=ib_modify_qp(t->qp,&a,IB_QP_STATE|IB_QP_AV|IB_QP_PATH_MTU|IB_QP_DEST_QPN|
         IB_QP_RQ_PSN|IB_QP_MAX_DEST_RD_ATOMIC|IB_QP_MIN_RNR_TIMER);
     if(ret)goto fail;

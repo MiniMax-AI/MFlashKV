@@ -1,0 +1,2374 @@
+#include "xpu/kernel/xtdk.h"
+#include "xpu/kernel/xtdk_io.h"
+#include "xpu/kernel/xtdk_memory.h"
+#include "xpu/kernel/xtdk_sys.h"
+#include "xpu/runtime.h"
+
+#include "mflashkv/kunlunxin.hpp"
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+
+namespace mflashkv::kunlunxin {
+namespace detail {
+
+#if defined(__XPU_ARCH__)
+
+constexpr uint32_t kMaxClusters = 12;
+constexpr uint32_t kClusterCores = 64;
+constexpr uint32_t kSmTile = 256; // Tile for command and status staging.
+constexpr uint32_t kIssueTile = (kQueueDepth < 1024u) ? kQueueDepth : 1024u;
+constexpr uint32_t kFinishReqCap = (kQueueDepth < 1024u) ? kQueueDepth : 1024u;
+// Finish batches with multiple concurrent link workers per cluster.
+constexpr uint32_t kFinishWorkersPerCluster = 4;
+constexpr uint32_t kIssueWqeCap = 384;   // WQE staging capacity for scattered writes.
+constexpr uint32_t kFinishWqeCap = 192;  // WQE staging capacity per worker.
+constexpr uint32_t kMaxSge = 16;  // Matches CUDA kReadSge=16: 1 ctrl + 1 raddr + 16 dseg = 18 segs = 5 WQEBBs
+constexpr uint32_t kMlx5OpcodeRdmaWrite = 0x08u;
+constexpr uint32_t kMlx5OpcodeRdmaRead = 0x10u;
+constexpr uint8_t kMlx5WqeCtrlCqUpdate = 0x08u;
+constexpr uint8_t kMlx5WqeCtrlFence = 0x80u; // MLX5_WQE_CTRL_FENCE = 4 << 5
+constexpr uint8_t kMlx5CqeInvalid = 0x0Fu;
+constexpr uint8_t kMlx5CqeReq = 0x00u;
+constexpr uint32_t kSqWqebbShift = 6; // 64 bytes per WQEBB
+
+struct Mlx5WqeCtrlSeg {
+    uint32_t opmod_idx_opcode;
+    uint32_t qpn_ds;
+    uint8_t signature;
+    uint8_t rsvd[2];
+    uint8_t fm_ce_se;
+    uint32_t general_id;
+};
+
+struct Mlx5WqeRaddrSeg {
+    uint64_t raddr;
+    uint32_t rkey;
+    uint32_t reserved;
+};
+
+struct Mlx5WqeDataSeg {
+    uint32_t byte_count;
+    uint32_t lkey;
+    uint64_t addr;
+};
+
+struct Mlx5WqeSeg16 {
+    uint32_t w[4];
+};
+static_assert(sizeof(Mlx5WqeCtrlSeg) == 16 && sizeof(Mlx5WqeRaddrSeg) == 16 &&
+              sizeof(Mlx5WqeDataSeg) == 16 && sizeof(Mlx5WqeSeg16) == 16);
+
+struct Mlx5RdmaWqe {
+    Mlx5WqeCtrlSeg ctrl;
+    Mlx5WqeRaddrSeg rseg;
+    Mlx5WqeDataSeg dseg;
+    uint32_t pad[4];
+};
+static_assert(sizeof(Mlx5RdmaWqe) == 64);
+
+struct Mlx5Cqe64 {
+    uint8_t rsvd0[60];
+    uint16_t wqe_counter;
+    uint8_t signature;
+    uint8_t op_own;
+};
+static_assert(sizeof(Mlx5Cqe64) == 64);
+
+static __device__ inline uint32_t to_be32(uint32_t x) {
+    return ((x & 0x000000FFu) << 24) | ((x & 0x0000FF00u) << 8) | ((x & 0x00FF0000u) >> 8) |
+           ((x & 0xFF000000u) >> 24);
+}
+
+static __device__ inline uint64_t to_be64(uint64_t x) {
+    return (static_cast<uint64_t>(to_be32(static_cast<uint32_t>(x))) << 32) |
+           static_cast<uint64_t>(to_be32(static_cast<uint32_t>(x >> 32)));
+}
+
+static __device__ inline uint16_t from_be16(uint16_t x) {
+    return static_cast<uint16_t>(((x & 0x00FFu) << 8) | ((x & 0xFF00u) >> 8));
+}
+
+static __device__ inline uint32_t min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+// Zero-division equivalents of nvme::advance_cid / nvme::cid_slot (eliminates % 65535u on XPU3).
+static __device__ inline uint16_t advance_cid_fast(uint16_t cid, uint32_t count) {
+    uint32_t s = static_cast<uint32_t>(cid) + count;
+    if (s >= 65535u)
+        s -= 65535u;
+    return static_cast<uint16_t>(s);
+}
+
+static __device__ inline uint32_t cid_slot_fast(uint16_t cid, uint16_t base) {
+    if (cid == 65535u)
+        return 65535u;
+    return (cid >= base) ? static_cast<uint32_t>(cid - base)
+                         : (static_cast<uint32_t>(cid) + 65535u - static_cast<uint32_t>(base));
+}
+
+static __device__ inline uint32_t scatter_wqebbs(uint32_t n) {
+    const uint32_t full = n / kMaxSge;
+    const uint32_t tail = n % kMaxSge;
+    return full * ((2u + kMaxSge + 3u) / 4u) + (tail ? (2u + tail + 3u) / 4u : 0u);
+}
+
+static __device__ inline bool timed_out(uint64_t start_cycles, uint64_t timeout_cycles) {
+    return (static_cast<uint64_t>(get_clock64()) - start_cycles) > timeout_cycles;
+}
+
+static __device__ inline uint64_t ns_to_cycles(uint64_t ns) {
+    // Convert the timeout to the device cycle domain with a conservative bound.
+    const uint64_t cyc = (ns / 1000ull) * 1600ull;
+    return cyc < 1600000ull ? 1600000ull : cyc;
+}
+
+struct LinkRegions {
+    mflashkv_region sq, cq, data, sqdb, cqdb;
+};
+static_assert(sizeof(LinkRegions) == 5 * sizeof(mflashkv_region));
+static_assert(offsetof(RemoteMemory, cqdb) - offsetof(RemoteMemory, sq) == 4 * sizeof(mflashkv_region));
+
+// Exclude the DMA address table from the LM copy of DeviceLink.
+struct LinkContext {
+    __global_ptr__ DeviceLink* gm_link;
+    uint64_t timeout_ns;
+    LinkLocalDevice local;
+    RemoteNvme nvme;
+    LinkRegions reg;
+    RdmaQueue qp;
+    LinkStateDevice state;
+    LinkStatistics stats;
+    uint32_t last_signaled_wqe;
+};
+
+struct IssueDesc {
+    uint32_t can_submit;
+    uint32_t wave;
+    uint32_t write;
+    uint32_t nsid;
+    uint32_t lbas;
+    uint32_t block_bytes;
+    uint32_t blk_bytes_be;
+    uint32_t lkey0;
+    uint32_t qpn;
+    uint32_t sq_pi;
+    uint32_t rkey_be;
+    uint16_t base_cid;
+    uint16_t pad;
+    uint64_t addr0;
+    uint64_t data_raddr;
+    uint64_t first_block;
+    uint64_t block_count;
+};
+
+struct ParSglDesc {
+    uint32_t wave;
+    uint32_t base_bb;
+    uint32_t base_sq_pi;
+    uint32_t qpn;
+    uint32_t blk_bytes;
+    uint32_t blk_bytes_be;
+    uint32_t rkey_be;
+    uint32_t flags; // bit0=write, bit1=signal_last, bit2=fence_first
+    uint64_t data_raddr;
+};
+
+struct FinishInitDesc {
+    uint32_t wave;
+    uint32_t init_status;
+    uint32_t check_contig;
+    uint32_t blk_bytes;
+    uint32_t lkey0;
+    uint32_t pad;
+    uint64_t addr0;
+};
+
+struct ParCqDesc {
+    uint32_t span;
+    uint32_t wrap_at;
+    uint32_t depth;
+    uint32_t phase;
+    uint16_t base_cid;
+    uint16_t expected_qid;
+    uint32_t write_status; // 1 = also write sm_status[i] = Success in same pass
+};
+
+// Function-local shared variables are laid out sequentially. Reuse one shared
+// arena for the mutually exclusive kernel layouts.
+struct SmIssueLayout {
+    IoRequest reqs[kIssueTile];
+    uint64_t dma[kIssueTile];
+    nvme::Command cmds[kIssueTile];
+    IoStatus status[kSmTile];
+    Mlx5WqeSeg16 wqes[kIssueWqeCap * 4];
+    IssueDesc desc;
+    uint32_t bad;
+    uint32_t contig;
+};
+
+struct SmFinish1wLayout {
+    IoRequest reqs[kFinishReqCap];
+    uint64_t dma[kSmTile];
+    nvme::Completion cqe[kFinishReqCap];
+    IoStatus status[kSmTile];
+    Mlx5WqeSeg16 wqes[kIssueWqeCap * 4];
+    uint32_t cmd;
+    uint32_t contig;
+    FinishInitDesc init;
+    ParSglDesc par;
+    ParCqDesc cq;
+};
+
+struct SmFinish2wLayout {
+    IoRequest reqs[2][kFinishReqCap];
+    uint64_t dma[2][kSmTile];
+    nvme::Completion cqe[2][kFinishReqCap];
+    IoStatus status[2][kSmTile];
+    Mlx5WqeSeg16 wqes[2][kIssueWqeCap * 4];
+    uint32_t cmd[2];
+    uint32_t contig[2];
+    FinishInitDesc init[2];
+    ParSglDesc par[2];
+    ParCqDesc cq[2];
+};
+
+struct SmFinish4wLayout {
+    IoRequest reqs[kFinishWorkersPerCluster][kFinishReqCap];
+    uint64_t dma[kFinishWorkersPerCluster][kSmTile];
+    nvme::Completion cqe[kFinishWorkersPerCluster][kSmTile];
+    IoStatus status[kFinishWorkersPerCluster][kSmTile];
+    Mlx5WqeSeg16 wqes[kFinishWorkersPerCluster][kFinishWqeCap * 4];
+};
+
+static __shared__ uint64_t g_sm_raw[236u * 1024u / 8u];
+static_assert(sizeof(IoStatus) == sizeof(nvme::Command),
+              "sm_tile64 (IoStatus[kSmTile]) must hold kSmTile nvme::Command entries");
+static_assert(sizeof(SmIssueLayout) <= sizeof(g_sm_raw), "SmIssueLayout exceeds g_sm_raw");
+static_assert(sizeof(SmFinish1wLayout) <= sizeof(g_sm_raw), "SmFinish1wLayout exceeds g_sm_raw");
+static_assert(sizeof(SmFinish2wLayout) <= sizeof(g_sm_raw), "SmFinish2wLayout exceeds g_sm_raw");
+static_assert(sizeof(SmFinish4wLayout) <= sizeof(g_sm_raw), "SmFinish4wLayout exceeds g_sm_raw");
+
+static __device__ inline void load_link_ctx_and_count(__global_ptr__ DeviceLink* gm_link,
+                                                      __global_ptr__ const uint32_t* gm_count,
+                                                      LinkContext& ctx, uint32_t& count) {
+    ctx.gm_link = gm_link;
+    ctx.last_signaled_wqe = 0;
+    GM2LM_ASYNC(&gm_link->timeout_ns, &ctx.timeout_ns, sizeof(ctx.timeout_ns));
+    GM2LM_ASYNC(&gm_link->local, &ctx.local, sizeof(ctx.local));
+    GM2LM_ASYNC(&gm_link->remote.nvme, &ctx.nvme, sizeof(ctx.nvme));
+    GM2LM_ASYNC(&gm_link->remote.memory.sq, &ctx.reg, sizeof(ctx.reg));
+    GM2LM_ASYNC(&gm_link->qp_inline, &ctx.qp, sizeof(ctx.qp));
+    GM2LM_ASYNC(&gm_link->state, &ctx.state, sizeof(ctx.state));
+    GM2LM_ASYNC(&gm_link->statistics, &ctx.stats, sizeof(ctx.stats));
+    GM2LM_ASYNC(gm_count, &count, sizeof(count));
+    mfence();
+}
+
+static __device__ inline void store_link_ctx(LinkContext& ctx) {
+    mfence_lm();
+    LM2GM_ASYNC(&ctx.state, &ctx.gm_link->state, sizeof(ctx.state));
+    LM2GM_ASYNC(&ctx.stats, &ctx.gm_link->statistics, sizeof(ctx.stats));
+    mfence();
+}
+
+static __device__ inline void write_status_single(__global_ptr__ IoStatus* dst, IoCode code,
+                                                  uint8_t sct = 0, uint8_t sc = 0) {
+    IoStatus st{};
+    st.code = code;
+    st.nvme_sct = sct;
+    st.nvme_sc = sc;
+    st.reserved = 0;
+    mfence_lm();
+    LM2GM_ASYNC(&st, dst, sizeof(st));
+    mfence_lm();
+}
+
+static __device__ inline void store_seg16(__shared_ptr__ Mlx5WqeSeg16* dst,
+                                          uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    dst->w[0] = w0;
+    dst->w[1] = w1;
+    dst->w[2] = w2;
+    dst->w[3] = w3;
+}
+static __device__ inline void write_sm_status(__shared_ptr__ IoStatus& dst, IoCode code,
+                                              uint8_t sct = 0, uint8_t sc = 0) {
+    dst.code = code;
+    dst.nvme_sct = sct;
+    dst.nvme_sc = sc;
+    dst.reserved = 0;
+}
+
+// Team-parallel builder for scattered fixed-16-SGE RDMA WQEs.
+// The data segments and the control, address and padding segments occupy disjoint indices.
+template <uint32_t TeamSize>
+static __device__ inline void sync_team(uint32_t gmask) {
+    if (TeamSize == 64u)
+        sync_cluster();
+    else if (TeamSize == 32u)
+        sync_group(gmask);
+}
+
+template <uint32_t TeamSize>
+static __device__ inline void parallel_fill_sgl_wqes(uint32_t lane,
+                                                     __shared_ptr__ const IoRequest* sm_reqs,
+                                                     __shared_ptr__ Mlx5WqeSeg16* sm_wqes,
+                                                     const ParSglDesc& d) {
+    const uint32_t wave = d.wave;
+    const uint32_t num_wqes = (wave + kMaxSge - 1u) >> 4;
+    const uint32_t opcode = (d.flags & 1u) ? kMlx5OpcodeRdmaWrite : kMlx5OpcodeRdmaRead;
+    const bool signal_last = (d.flags & 2u) != 0u;
+    const bool fence_first = (d.flags & 4u) != 0u;
+    __shared_ptr__ Mlx5WqeSeg16* base_segs = sm_wqes + (d.base_bb << 2);
+
+    uint32_t cached_lkey = 0;
+    uint32_t cached_lkey_be = 0;
+    bool have_lkey = false;
+    for (uint32_t i = lane; i < wave; i += TeamSize) {
+        const IoRequest r = sm_reqs[i];
+        if (!have_lkey || r.lkey != cached_lkey) {
+            cached_lkey = r.lkey;
+            cached_lkey_be = to_be32(r.lkey);
+            have_lkey = true;
+        }
+        const uint32_t w = i >> 4;
+        const uint32_t s = i & 15u;
+        const uint64_t laddr_be = to_be64(reinterpret_cast<uint64_t>(r.address));
+        store_seg16(&base_segs[w * 20u + 2u + s],
+                    d.blk_bytes_be,
+                    cached_lkey_be,
+                    static_cast<uint32_t>(laddr_be),
+                    static_cast<uint32_t>(laddr_be >> 32));
+    }
+
+    for (uint32_t w = lane; w < num_wqes; w += TeamSize) {
+        const uint32_t first_slot = w << 4;
+        const uint32_t cnt = min_u32(kMaxSge, wave - first_slot);
+        const uint32_t ds = 2u + cnt;
+        const uint32_t wqebbs = (ds + 3u) >> 2;
+        const uint32_t total_segs = wqebbs << 2;
+        const uint32_t wqe_idx = d.base_sq_pi + w * 5u;
+        const bool sig = signal_last && (w + 1u == num_wqes);
+        const bool fnc = fence_first && (w == 0u);
+        const uint8_t fm_ce_se = static_cast<uint8_t>((sig ? kMlx5WqeCtrlCqUpdate : 0u) |
+                                                      (fnc ? kMlx5WqeCtrlFence : 0u));
+        const uint64_t raddr_be =
+            to_be64(d.data_raddr + static_cast<uint64_t>(first_slot) * d.blk_bytes);
+        __shared_ptr__ Mlx5WqeSeg16* segs = base_segs + w * 20u;
+        store_seg16(&segs[0],
+                    to_be32(((wqe_idx & 0xFFFFu) << 8) | opcode),
+                    to_be32((d.qpn << 8) | ds),
+                    static_cast<uint32_t>(fm_ce_se) << 24,
+                    0u);
+        store_seg16(&segs[1],
+                    static_cast<uint32_t>(raddr_be),
+                    static_cast<uint32_t>(raddr_be >> 32),
+                    d.rkey_be,
+                    0u);
+        for (uint32_t s = ds; s < total_segs; ++s)
+            store_seg16(&segs[s], 0u, 0u, 0u, 0u);
+    }
+}
+
+
+// Stages consecutive mlx5 SQ WQEBBs in shared staging memory and flushes them
+// to the circular HBM SQ ring.
+// in a single SM2GM_ASYNC burst (2 bursts on ring wrap), eliminating per-WQE LM2GM+mfence_lm stalls.
+struct WqeBatcher {
+    __shared_ptr__ Mlx5WqeSeg16* buf;
+    uint32_t cap_wqebbs;
+    uint32_t start_pi;
+    uint32_t used_wqebbs;
+
+    __device__ inline void init(__shared_ptr__ Mlx5WqeSeg16* sm_buf, uint32_t cap, uint32_t sq_pi) {
+        buf = sm_buf;
+        cap_wqebbs = cap;
+        start_pi = sq_pi;
+        used_wqebbs = 0;
+    }
+
+    __device__ inline void flush(const LinkContext& ctx, bool wait_sm) {
+        if (used_wqebbs == 0u)
+            return;
+        const uint32_t mask = ctx.qp.sq_depth - 1u;
+        const uint32_t slot = start_pi & mask;
+        mfence_sm();
+        if (slot + used_wqebbs <= ctx.qp.sq_depth) {
+            __global_ptr__ void* dst =
+                (__global_ptr__ void*)(ctx.qp.sq_base + (static_cast<uint64_t>(slot) << kSqWqebbShift));
+            SM2GM_ASYNC(buf, dst, static_cast<int>(used_wqebbs << kSqWqebbShift));
+        } else {
+            const uint32_t head_bb = ctx.qp.sq_depth - slot;
+            const uint32_t tail_bb = used_wqebbs - head_bb;
+            __global_ptr__ void* dst0 =
+                (__global_ptr__ void*)(ctx.qp.sq_base + (static_cast<uint64_t>(slot) << kSqWqebbShift));
+            __global_ptr__ void* dst1 = (__global_ptr__ void*)(ctx.qp.sq_base);
+            SM2GM_ASYNC(buf, dst0, static_cast<int>(head_bb << kSqWqebbShift));
+            SM2GM_ASYNC(buf + (head_bb << 2), dst1, static_cast<int>(tail_bb << kSqWqebbShift));
+        }
+        if (wait_sm)
+            mfence_sm();
+        start_pi += used_wqebbs;
+        used_wqebbs = 0;
+    }
+
+    __device__ inline void ensure(const LinkContext& ctx, uint32_t need_wqebbs) {
+        if (used_wqebbs + need_wqebbs > cap_wqebbs)
+            flush(ctx, /*wait_sm=*/true);
+    }
+};
+static __device__ inline void commit_parallel_sgl(LinkContext& ctx, WqeBatcher& wqeb, uint32_t wave,
+                                                  bool write, bool signal_last) {
+    const uint32_t num_wqes = (wave + kMaxSge - 1u) >> 4;
+    const uint32_t total_wqebbs = scatter_wqebbs(wave);
+    if (signal_last)
+        ctx.last_signaled_wqe = ctx.state.nic.sq_pi + (num_wqes - 1u) * 5u;
+    wqeb.used_wqebbs += total_wqebbs;
+    ctx.state.nic.sq_pi += total_wqebbs;
+    ctx.state.nic.sq_pending_blocks += total_wqebbs;
+    ctx.stats.rdma_ops += num_wqes;
+    if (!write)
+        ctx.stats.data_reads += wave;
+}
+
+
+static __device__ inline void post_rdma_wqe(LinkContext& ctx, WqeBatcher& wqeb, bool write,
+                                            const mflashkv_region& remote, uint64_t remote_off,
+                                            uint64_t local_rdma_addr, uint32_t lkey, uint32_t bytes,
+                                            bool signal, bool fence = false) {
+    wqeb.ensure(ctx, 1u);
+    const uint32_t wqe_idx = ctx.state.nic.sq_pi;
+    const uint32_t opcode = write ? kMlx5OpcodeRdmaWrite : kMlx5OpcodeRdmaRead;
+    const uint8_t fm_ce_se = static_cast<uint8_t>((signal ? kMlx5WqeCtrlCqUpdate : 0u) |
+                                                  (fence ? kMlx5WqeCtrlFence : 0u));
+    const uint64_t raddr_be = to_be64(remote.addr + remote_off);
+    const uint64_t laddr_be = to_be64(local_rdma_addr);
+
+    __shared_ptr__ Mlx5WqeSeg16* segs = wqeb.buf + (wqeb.used_wqebbs << 2);
+    store_seg16(&segs[0],
+                to_be32(((wqe_idx & 0xFFFFu) << 8) | opcode),
+                to_be32((ctx.qp.qpn << 8) | 3u),
+                static_cast<uint32_t>(fm_ce_se) << 24,
+                0u);
+    store_seg16(&segs[1],
+                static_cast<uint32_t>(raddr_be),
+                static_cast<uint32_t>(raddr_be >> 32),
+                to_be32(remote.rkey),
+                0u);
+    store_seg16(&segs[2],
+                to_be32(bytes),
+                to_be32(lkey),
+                static_cast<uint32_t>(laddr_be),
+                static_cast<uint32_t>(laddr_be >> 32));
+    store_seg16(&segs[3], 0u, 0u, 0u, 0u);
+
+    wqeb.used_wqebbs += 1u;
+    if (signal)
+        ctx.last_signaled_wqe = wqe_idx;
+    ctx.state.nic.sq_pi = wqe_idx + 1u;
+    ctx.state.nic.sq_pending_blocks += 1u;
+    ctx.stats.rdma_ops += 1u;
+}
+
+// Pipelined contiguous RDMA Read: split large reads into bounded WQEs on a
+// single doorbell so the RNIC can pipeline multiple DMA streams.
+static __device__ inline void post_contig_read_pipelined(LinkContext& ctx, WqeBatcher& wqeb,
+                                                         uint64_t laddr_base, uint32_t lkey,
+                                                         uint32_t count, bool signal_last,
+                                                         bool fence_first) {
+    constexpr uint32_t kChunkBlocks = 64u;
+    const uint32_t blk_bytes = ctx.nvme.block_bytes;
+    uint32_t off = 0;
+    while (off < count) {
+        const uint32_t chunk = min_u32(kChunkBlocks, count - off);
+        const bool is_first = (off == 0u);
+        const bool is_last = (off + chunk >= count);
+        const uint64_t byte_off = static_cast<uint64_t>(off) * blk_bytes;
+        post_rdma_wqe(ctx, wqeb, false, ctx.reg.data, byte_off, laddr_base + byte_off, lkey,
+                      chunk * blk_bytes, signal_last && is_last, fence_first && is_first);
+        off += chunk;
+    }
+    ctx.stats.data_reads += count;
+}
+
+static __device__ inline bool cqe_is_error(const Mlx5Cqe64& cqe) {
+    const uint8_t opcode = cqe.op_own >> 4;
+    return opcode != kMlx5CqeInvalid && opcode != kMlx5CqeReq;
+}
+
+static __device__ inline bool check_prior_cqe_error(const LinkContext& ctx) {
+    Mlx5Cqe64 cqe;
+    mfence_lm();
+    GM2LM_ASYNC((__global_ptr__ const void*)ctx.qp.cq_base, &cqe, sizeof(cqe));
+    mfence_lm();
+    return cqe_is_error(cqe);
+}
+
+static __device__ inline void invalidate_cqe_slot(const LinkContext& ctx) {
+    uint32_t inv[16];
+    for (int i = 0; i < 16; ++i)
+        inv[i] = 0xFFFFFFFFu;
+    mfence_lm();
+    LM2GM(inv, (__global_ptr__ void*)ctx.qp.cq_base, sizeof(inv));
+}
+
+static __device__ inline void maybe_invalidate_cqe_slot(LinkContext& ctx, uint32_t target_wqe) {
+    if ((target_wqe & 0xFFFFu) == ctx.state.nic.last_cqe_wqe) {
+        invalidate_cqe_slot(ctx);
+        ctx.state.nic.last_cqe_wqe = 0xFFFFFFFFu;
+    }
+}
+
+static __device__ inline void ring_sq_doorbell(const LinkContext& ctx, WqeBatcher& wqeb) {
+    wqeb.flush(ctx, /*wait_sm=*/false);
+    const uint32_t pi = ctx.state.nic.sq_pi;
+    uint32_t dbr_pi = to_be32(pi & 0xFFFFu);
+    uint32_t ctrl_seg[2];
+    ctrl_seg[0] = to_be32(pi << 8);
+    ctrl_seg[1] = to_be32(ctx.qp.qpn << 8);
+    // Ensure all prior SM2GM_ASYNC / LM2GM_ASYNC (WQEs, SQ staging, db_val, dbr_pi)
+    // are globally visible before writing sq_dbrec.
+    mfence();
+    LM2GM_ASYNC(&dbr_pi, (__global_ptr__ void*)ctx.qp.sq_dbrec, sizeof(dbr_pi));
+    mfence();
+    LM2GM(ctrl_seg, (__global_ptr__ void*)ctx.qp.sq_dbreg, sizeof(ctrl_seg));
+}
+
+// Ring SQ doorbell and overlap UAR MMIO write with final LinkContext state/statistics writeback.
+static __device__ inline void ring_sq_doorbell_and_store_ctx(LinkContext& ctx, WqeBatcher& wqeb) {
+    wqeb.flush(ctx, /*wait_sm=*/false);
+    const uint32_t pi = ctx.state.nic.sq_pi;
+    uint32_t dbr_pi = to_be32(pi & 0xFFFFu);
+    uint32_t ctrl_seg[2];
+    ctrl_seg[0] = to_be32(pi << 8);
+    ctrl_seg[1] = to_be32(ctx.qp.qpn << 8);
+    // Flushes WQEs, SQ staging, db_val, sm_status, AND scalar updates to ctx.state/ctx.stats/dbr_pi/ctrl_seg.
+    mfence();
+    LM2GM_ASYNC(&dbr_pi, (__global_ptr__ void*)ctx.qp.sq_dbrec, sizeof(dbr_pi));
+    mfence();
+    LM2GM_ASYNC(ctrl_seg, (__global_ptr__ void*)ctx.qp.sq_dbreg, sizeof(ctrl_seg));
+    LM2GM_ASYNC(&ctx.state, &ctx.gm_link->state, sizeof(ctx.state));
+    LM2GM_ASYNC(&ctx.stats, &ctx.gm_link->statistics, sizeof(ctx.stats));
+    mfence();
+}
+
+static __device__ inline bool await_nic_cqe(LinkContext& ctx, uint32_t target_wqe,
+                                            uint64_t start_cycles, uint64_t timeout_cycles) {
+    Mlx5Cqe64 cqe;
+    const uint16_t expected = static_cast<uint16_t>(target_wqe);
+    for (;;) {
+        // Guard against XPU3 LM scalar-read -> GM2LM DMA overwrite hazard across poll iterations.
+        mfence_lm();
+        GM2LM_ASYNC((__global_ptr__ const void*)ctx.qp.cq_base, &cqe, sizeof(cqe));
+        mfence_lm();
+        const uint8_t opcode = cqe.op_own >> 4;
+        if (opcode != kMlx5CqeInvalid) {
+            if (opcode != kMlx5CqeReq)
+                return false;
+            if (from_be16(cqe.wqe_counter) == expected) {
+                ctx.state.nic.sq_pending_blocks = 0;
+                ctx.state.nic.last_cqe_wqe = static_cast<uint32_t>(expected);
+                return true;
+            }
+        }
+        if (timed_out(start_cycles, timeout_cycles))
+            return false;
+    }
+}
+
+// Stage multi-SGE RDMA WQEs for remote slots [remote_base + begin, remote_base + end) in SM.
+static __device__ inline void post_sgl_pages_sm(LinkContext& ctx, WqeBatcher& wqeb,
+                                                __shared_ptr__ const IoRequest* sm_reqs,
+                                                uint32_t remote_base, uint32_t begin, uint32_t end,
+                                                bool write, bool signal_last, bool fence_first) {
+    if (begin >= end)
+        return;
+    bool first_wqe = true;
+    uint32_t cur = begin;
+    const uint32_t blk_bytes = ctx.nvme.block_bytes;
+    const uint32_t blk_bytes_be = to_be32(blk_bytes);
+    const uint32_t opcode = write ? kMlx5OpcodeRdmaWrite : kMlx5OpcodeRdmaRead;
+    const uint32_t rkey_be = to_be32(ctx.reg.data.rkey);
+    uint32_t cached_lkey = 0;
+    uint32_t cached_lkey_be = 0;
+    bool have_lkey = false;
+    // Keep the first request of the next contiguous run in a register.
+    IoRequest cur_req = sm_reqs[cur];
+    while (cur < end) {
+        wqeb.ensure(ctx, 5u); // max 5 WQEBBs for kMaxSge=16
+        const uint32_t wqe_remote_slot = remote_base + cur;
+        __shared_ptr__ Mlx5WqeSeg16* segs = wqeb.buf + (wqeb.used_wqebbs << 2);
+        uint32_t sge_cnt = 0;
+        while (sge_cnt < kMaxSge && cur < end) {
+            const uint64_t base_addr = reinterpret_cast<uint64_t>(cur_req.address);
+            const uint32_t lkey = cur_req.lkey;
+            if (!have_lkey || lkey != cached_lkey) {
+                cached_lkey = lkey;
+                cached_lkey_be = to_be32(lkey);
+                have_lkey = true;
+            }
+            uint32_t run = 1;
+            while (cur + run < end) {
+                const IoRequest next_req = sm_reqs[cur + run];
+                if (next_req.lkey != lkey ||
+                    reinterpret_cast<uint64_t>(next_req.address) !=
+                        base_addr + static_cast<uint64_t>(run) * blk_bytes) {
+                    cur_req = next_req;
+                    break;
+                }
+                ++run;
+            }
+            const uint64_t laddr_be = to_be64(base_addr);
+            store_seg16(&segs[2u + sge_cnt],
+                        (run == 1u) ? blk_bytes_be : to_be32(run * blk_bytes),
+                        cached_lkey_be,
+                        static_cast<uint32_t>(laddr_be),
+                        static_cast<uint32_t>(laddr_be >> 32));
+            ++sge_cnt;
+            cur += run;
+        }
+        const bool is_last = (cur == end);
+        const bool sig = signal_last && is_last;
+        const bool fnc = fence_first && first_wqe;
+        const uint32_t wqe_idx = ctx.state.nic.sq_pi;
+        const uint32_t ds = 2u + sge_cnt;
+        const uint32_t wqebbs = (ds + 3u) >> 2;
+        const uint32_t total_segs = wqebbs << 2;
+        const uint8_t fm_ce_se = static_cast<uint8_t>((sig ? kMlx5WqeCtrlCqUpdate : 0u) |
+                                                      (fnc ? kMlx5WqeCtrlFence : 0u));
+        const uint64_t raddr_be =
+            to_be64(ctx.reg.data.addr + static_cast<uint64_t>(wqe_remote_slot) * blk_bytes);
+
+        store_seg16(&segs[0],
+                    to_be32(((wqe_idx & 0xFFFFu) << 8) | opcode),
+                    to_be32((ctx.qp.qpn << 8) | ds),
+                    static_cast<uint32_t>(fm_ce_se) << 24,
+                    0u);
+        store_seg16(&segs[1],
+                    static_cast<uint32_t>(raddr_be),
+                    static_cast<uint32_t>(raddr_be >> 32),
+                    rkey_be,
+                    0u);
+        for (uint32_t s = ds; s < total_segs; ++s)
+            store_seg16(&segs[s], 0u, 0u, 0u, 0u);
+
+        wqeb.used_wqebbs += wqebbs;
+        if (sig)
+            ctx.last_signaled_wqe = wqe_idx;
+        ctx.state.nic.sq_pi = wqe_idx + wqebbs;
+        ctx.state.nic.sq_pending_blocks += wqebbs;
+        ctx.stats.rdma_ops += 1u;
+        first_wqe = false;
+    }
+    if (!write)
+        ctx.stats.data_reads += (end - begin);
+}
+
+// Helper for multi-wave (> kSmTile) fallback or direct GM range posting via SM tiles.
+static __device__ inline void post_sgl_pages_range(LinkContext& ctx, WqeBatcher& wqeb,
+                                                   __global_ptr__ const IoRequest* reqs,
+                                                   __shared_ptr__ IoRequest* sm_reqs,
+                                                   bool sm_cached, uint32_t begin, uint32_t end,
+                                                   bool write, bool signal_last, bool fence_first) {
+    if (sm_cached) {
+        post_sgl_pages_sm(ctx, wqeb, sm_reqs, 0, begin, end, write, signal_last, fence_first);
+        return;
+    }
+    bool first_tile = true;
+    for (uint32_t off = begin; off < end; off += kSmTile) {
+        if (off > begin)
+            mfence_sm();
+        const uint32_t chunk = min_u32(kSmTile, end - off);
+        GM2SM(reqs + off, sm_reqs, static_cast<int>(chunk * sizeof(IoRequest)));
+        const bool last_tile = (off + chunk == end);
+        post_sgl_pages_sm(ctx, wqeb, sm_reqs, off, 0, chunk, write, signal_last && last_tile,
+                          fence_first && first_tile);
+        first_tile = false;
+    }
+}
+
+// Single-core submit_wave used for subsequent waves inside mflashkv_kunlunxin_finish (when N > depth-1).
+// `sm_tile64` is aligned shared scratch reused between nvme::Command and IoStatus.
+static __device__ inline bool submit_wave_core0(LinkContext& ctx, WqeBatcher& wqeb, Operation op,
+                                                __global_ptr__ const IoRequest* reqs, uint32_t n,
+                                                __global_ptr__ IoStatus* results,
+                                                __shared_ptr__ IoRequest* sm_reqs,
+                                                __shared_ptr__ uint64_t* sm_dma,
+                                                __shared_ptr__ void* sm_tile64) {
+    __shared_ptr__ nvme::Command* sm_cmds = static_cast<__shared_ptr__ nvme::Command*>(sm_tile64);
+    __shared_ptr__ IoStatus* sm_status = static_cast<__shared_ptr__ IoStatus*>(sm_tile64);
+    if (ctx.state.fault)
+        return false;
+    if (check_prior_cqe_error(ctx)) {
+        ctx.state.fault = 1;
+        return false;
+    }
+    const bool write = (op == Operation::Write);
+
+    // Check available SQ ring room (worst-case multi-SGE WQEBBs for both Write and Fused Read + SQ/DB/CQ).
+    const uint32_t first_sq = min_u32(n, ctx.nvme.depth - ctx.state.nvme.sq_tail);
+    const uint32_t sq_writes = 1u + (first_sq < n ? 1u : 0u);
+    const uint32_t cq_reads = 1u + (n > ctx.nvme.depth - ctx.state.nvme.cq_head ? 1u : 0u);
+    const uint32_t worst_required = scatter_wqebbs(n) + sq_writes + 2u + cq_reads;
+    if (worst_required + ctx.state.nic.sq_pending_blocks > ctx.qp.sq_depth)
+        return false;
+
+    // Validate all block IDs in tiled SM chunks before publishing anything.
+    for (uint32_t off = 0; off < n; off += kSmTile) {
+        if (off > 0u)
+            mfence_sm();
+        const uint32_t chunk = min_u32(kSmTile, n - off);
+        GM2SM(reqs + off, sm_reqs, static_cast<int>(chunk * sizeof(IoRequest)));
+        for (uint32_t i = 0; i < chunk; ++i) {
+            if (sm_reqs[i].block_id >= ctx.nvme.block_count)
+                return false;
+        }
+    }
+
+    // Do not invalidate the fixed CQE slot during unsignaled submit: preserve any async
+    // error CQE from a prior unsignaled CQDB write so finish_wave's check_prior_cqe_error sees it.
+    const uint32_t blk_bytes = ctx.nvme.block_bytes;
+    const uint32_t lbas = blk_bytes / ctx.nvme.lba_bytes;
+    const uint16_t base_cid = ctx.state.nvme.next_cid;
+    for (uint32_t off = 0; off < n; off += kSmTile) {
+        const uint32_t chunk = min_u32(kSmTile, n - off);
+        if (n > kSmTile) {
+            mfence_sm();
+            GM2SM_ASYNC(reqs + off, sm_reqs, static_cast<int>(chunk * sizeof(IoRequest)));
+        }
+        GM2SM_ASYNC(&ctx.gm_link->remote.memory.data_dma[off], sm_dma,
+                    static_cast<int>(chunk * sizeof(uint64_t)));
+        mfence();
+        if (write)
+            post_sgl_pages_sm(ctx, wqeb, sm_reqs, off, 0, chunk, true, false, false);
+        for (uint32_t i = 0; i < chunk; ++i) {
+            nvme::Command cmd{};
+            const uint64_t dma = sm_dma[i];
+            const uint64_t prp2 = (blk_bytes > 4096u) ? (dma + 4096ull) : 0ull;
+            nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, nvme::advance_cid(base_cid, off + i),
+                          ctx.nvme.nsid, dma, ctx.nvme.first_block + sm_reqs[i].block_id, lbas, prp2);
+            sm_cmds[i] = cmd;
+        }
+        mfence_sm();
+        SM2GM(sm_cmds, &ctx.local.storage->nvme_sq_staging[off],
+              static_cast<int>(chunk * sizeof(nvme::Command)));
+        for (uint32_t i = 0; i < chunk; ++i)
+            sm_status[i] = {IoCode::Pending, 0, 0, 0};
+        mfence_sm();
+        SM2GM(sm_status, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+    }
+
+    const uint32_t tail = nvme::ring_advance(ctx.state.nvme.sq_tail, n, ctx.nvme.depth);
+    uint32_t db_val = tail;
+    mfence_lm();
+    LM2GM_ASYNC(&db_val, &ctx.local.storage->sq_doorbell_value, sizeof(db_val));
+
+    // Chained SQ publication: SQ Write(s) -> 8B SQ ordering Read -> Fenced SQ-tail Doorbell Write.
+    const uint64_t sq_rdma_base =
+        ctx.local.storage_rdma_addr + offsetof(LocalStorage, nvme_sq_staging);
+    post_rdma_wqe(ctx, wqeb, true, ctx.reg.sq, static_cast<uint64_t>(ctx.state.nvme.sq_tail) * 64ull,
+                  sq_rdma_base, ctx.local.lkey, first_sq * 64u, false, false);
+    if (n > first_sq) {
+        post_rdma_wqe(ctx, wqeb, true, ctx.reg.sq, 0ull,
+                      sq_rdma_base + static_cast<uint64_t>(first_sq) * 64ull, ctx.local.lkey,
+                      (n - first_sq) * 64u, false, false);
+    }
+    const uint32_t last_off = ((ctx.state.nvme.sq_tail + n - 1u) % ctx.nvme.depth) * 64u;
+    post_rdma_wqe(ctx, wqeb, false, ctx.reg.sq, last_off, ctx.qp.ordering_scratch_rdma_addr,
+                  ctx.qp.ordering_scratch_lkey, sizeof(uint64_t), false, false);
+    const uint64_t sqdb_rdma =
+        ctx.local.storage_rdma_addr + offsetof(LocalStorage, sq_doorbell_value);
+    post_rdma_wqe(ctx, wqeb, true, ctx.reg.sqdb, 0ull, sqdb_rdma, ctx.local.lkey, 4u, false, true);
+
+    ring_sq_doorbell(ctx, wqeb);
+    ctx.state.nvme.next_cid = nvme::advance_cid(base_cid, n);
+    ctx.state.nvme.sq_tail = tail;
+    ctx.state.submit.count = n;
+    ctx.state.submit.base_cid = base_cid;
+    ctx.state.submit.op = op;
+    ctx.state.submit.start_cycles = static_cast<uint64_t>(get_clock64());
+    ctx.state.submit.timeout_cycles = ns_to_cycles(ctx.timeout_ns);
+    ctx.stats.nvme_submitted += n;
+    ctx.stats.sq_doorbells += 1u;
+    ctx.stats.batches += 1u;
+    return true;
+}
+
+static __device__ inline bool consume_cq(LinkContext& ctx, const SubmitState& wave, uint32_t cq_span,
+                                         uint32_t* seen, uint32_t* pending, uint32_t* nvme_err,
+                                         __global_ptr__ IoStatus* results,
+                                         __shared_ptr__ nvme::Completion* sm_cqe,
+                                         __shared_ptr__ IoStatus* sm_status, bool sm_status_cached,
+                                         bool pipelined, uint32_t& completed, uint32_t& errors,
+                                         uint32_t& out_advance) {
+    const uint32_t depth = ctx.nvme.depth;
+    const uint32_t head = ctx.state.nvme.cq_head;
+    const uint32_t phase = ctx.state.nvme.cq_phase;
+    const uint32_t span = min_u32(cq_span, wave.count - completed);
+    uint32_t advance = 0;
+    bool wrote_gm_err = false;
+
+    const uint32_t wrap_at = depth - head;
+    const uint16_t expected_qid = static_cast<uint16_t>(ctx.nvme.qid);
+    const uint16_t base_cid = wave.base_cid;
+    // finish_wave() probes the prefetched snapshot with SM scalar loads before
+    // falling back here on a partially completed cooperative wave. Order those
+    // reads before the first GM2SM overwrite, including the off == 0 tile.
+    mfence_sm();
+    for (uint32_t off = 0; off < span; off += kSmTile) {
+        if (off > 0u)
+            mfence_sm();
+        const uint32_t chunk = min_u32(kSmTile, span - off);
+        GM2SM(&ctx.local.storage->nvme_cq_snapshot[off], sm_cqe,
+              static_cast<int>(chunk * sizeof(nvme::Completion)));
+        bool stopped = false;
+        for (uint32_t k = 0; k < chunk; ++k) {
+            const uint32_t pos = off + k;
+            const nvme::Completion cqe = sm_cqe[k];
+            const uint32_t expected_phase = phase ^ ((pos >= wrap_at) ? 1u : 0u);
+            if ((cqe.status & 1u) != expected_phase) {
+                stopped = true;
+                break;
+            }
+            const uint32_t slot = cid_slot_fast(cqe.cid, base_cid);
+            if (cqe.sq_id != expected_qid || cqe.sq_head >= depth || slot >= wave.count)
+                return false;
+            const uint32_t bit = 1u << (slot & 31u);
+            if (seen[slot >> 5] & bit)
+                return false;
+            seen[slot >> 5] |= bit;
+
+            if (cqe.status >> 1) {
+                ++ctx.stats.nvme_errors;
+                pending[slot >> 5] &= ~bit;
+                nvme_err[slot >> 5] |= bit;
+                const uint8_t sct = static_cast<uint8_t>((cqe.status >> 9) & 7u);
+                const uint8_t sc = static_cast<uint8_t>(cqe.status >> 1);
+                if (sm_status_cached) {
+                    write_sm_status(sm_status[slot], IoCode::NvmeError, sct, sc);
+                } else {
+                    write_status_single(results + slot, IoCode::NvmeError, sct, sc);
+                    wrote_gm_err = true;
+                }
+                ++errors;
+            } else if (!pipelined) {
+                pending[slot >> 5] &= ~bit;
+                if (sm_status_cached)
+                    write_sm_status(sm_status[slot], IoCode::Success);
+            }
+            ++advance;
+        }
+        if (stopped)
+            break;
+    }
+
+    out_advance = advance;
+    completed += advance;
+    ctx.state.nvme.cq_head = nvme::ring_advance(head, advance, depth);
+    ctx.state.nvme.cq_phase = phase ^ ((head + advance >= depth) ? 1u : 0u);
+    if (wrote_gm_err)
+        mfence();
+    return true;
+}
+
+static __device__ inline bool is_ready_pending(const uint32_t* seen, const uint32_t* pending,
+                                               uint32_t i) {
+    return ((seen[i >> 5] & pending[i >> 5]) & (1u << (i & 31u))) != 0u;
+}
+
+// Append the next CQ snapshot to the last payload read, or fence the CQ head
+// doorbell behind that read when all completions have arrived.
+static __device__ inline bool fetch_ready_pipelined(LinkContext& ctx, WqeBatcher& wqeb,
+                                                    const SubmitState& wave,
+                                                    __global_ptr__ const IoRequest* reqs,
+                                                    __shared_ptr__ IoRequest* sm_reqs, bool sm_reqs_cached,
+                                                    __shared_ptr__ IoStatus* sm_status, bool sm_status_cached,
+                                                    const uint32_t* seen, uint32_t* pending,
+                                                    uint32_t next_cq_span, bool piggyback_cqdb,
+                                                    bool& out_prefetched_cq, bool& out_cqdb_posted) {
+    out_prefetched_cq = false;
+    out_cqdb_posted = false;
+    uint32_t cached_tile_base = sm_reqs_cached ? 0u : UINT32_MAX;
+    auto get_req = [&](uint32_t idx) -> IoRequest {
+        if (sm_reqs_cached)
+            return sm_reqs[idx];
+        const uint32_t tile_base = idx & ~(kSmTile - 1u);
+        if (tile_base != cached_tile_base) {
+            mfence_sm();
+            const uint32_t chunk = min_u32(kSmTile, wave.count - tile_base);
+            GM2SM(reqs + tile_base, sm_reqs, static_cast<int>(chunk * sizeof(IoRequest)));
+            cached_tile_base = tile_base;
+        }
+        return sm_reqs[idx - tile_base];
+    };
+
+    const uint32_t blk_bytes = ctx.nvme.block_bytes;
+    const uint32_t blk_bytes_be = to_be32(blk_bytes);
+    const uint32_t rkey_be = to_be32(ctx.reg.data.rkey);
+    uint32_t cached_lkey = 0;
+    uint32_t cached_lkey_be = 0;
+    bool have_lkey = false;
+    const uint32_t extra_reserve = (next_cq_span > 0u) ? 2u : (piggyback_cqdb ? 1u : 0u);
+    uint32_t i = 0;
+    while (i < wave.count) {
+        while (i < wave.count && !is_ready_pending(seen, pending, i))
+            ++i;
+        if (i >= wave.count)
+            break;
+
+        const uint32_t room =
+            ctx.qp.sq_depth > ctx.state.nic.sq_pending_blocks
+                ? (ctx.qp.sq_depth - ctx.state.nic.sq_pending_blocks)
+                : 0u;
+        if (room < 10u + extra_reserve)
+            return false;
+        const uint32_t max_wqebbs = room - 5u - extra_reserve;
+        const uint32_t batch_begin = i;
+        uint32_t used_wqebbs = 0;
+        bool is_final_chunk = false;
+
+        while (i < wave.count && used_wqebbs + 5u <= max_wqebbs) {
+            if (!is_ready_pending(seen, pending, i)) {
+                ++i;
+                continue;
+            }
+            wqeb.ensure(ctx, 5u);
+            const uint32_t wqe_remote_slot = i;
+            __shared_ptr__ Mlx5WqeSeg16* segs = wqeb.buf + (wqeb.used_wqebbs << 2);
+            uint32_t sge_cnt = 0;
+            uint32_t pages = 0;
+            while (sge_cnt < kMaxSge && i < wave.count && is_ready_pending(seen, pending, i)) {
+                const IoRequest first_req = get_req(i);
+                const uint64_t base_addr = reinterpret_cast<uint64_t>(first_req.address);
+                const uint32_t lkey = first_req.lkey;
+                if (!have_lkey || lkey != cached_lkey) {
+                    cached_lkey = lkey;
+                    cached_lkey_be = to_be32(lkey);
+                    have_lkey = true;
+                }
+                uint32_t run = 1;
+                while (i + run < wave.count && is_ready_pending(seen, pending, i + run)) {
+                    const IoRequest next_req = get_req(i + run);
+                    if (next_req.lkey != lkey ||
+                        reinterpret_cast<uint64_t>(next_req.address) !=
+                            base_addr + static_cast<uint64_t>(run) * blk_bytes)
+                        break;
+                    ++run;
+                }
+                const uint64_t laddr_be = to_be64(base_addr);
+                store_seg16(&segs[2u + sge_cnt],
+                            (run == 1u) ? blk_bytes_be : to_be32(run * blk_bytes),
+                            cached_lkey_be,
+                            static_cast<uint32_t>(laddr_be),
+                            static_cast<uint32_t>(laddr_be >> 32));
+                ++sge_cnt;
+                pages += run;
+                i += run;
+            }
+            uint32_t peek = i;
+            while (peek < wave.count && !is_ready_pending(seen, pending, peek))
+                ++peek;
+            const uint32_t ds = 2u + sge_cnt;
+            const uint32_t wqebbs = (ds + 3u) >> 2;
+            const uint32_t total_segs = wqebbs << 2;
+            const bool all_done = (peek >= wave.count);
+            const bool chunk_last = all_done || (used_wqebbs + wqebbs + 5u > max_wqebbs);
+            is_final_chunk = all_done;
+            // If piggybacking next CQ read on the final chunk, leave data read unsignaled and signal the CQ read.
+            const bool sig = chunk_last && !(all_done && next_cq_span > 0u);
+            const uint32_t wqe_idx = ctx.state.nic.sq_pi;
+            const uint8_t fm_ce_se = static_cast<uint8_t>(sig ? kMlx5WqeCtrlCqUpdate : 0u);
+            const uint64_t raddr_be =
+                to_be64(ctx.reg.data.addr + static_cast<uint64_t>(wqe_remote_slot) * blk_bytes);
+
+            store_seg16(&segs[0],
+                        to_be32(((wqe_idx & 0xFFFFu) << 8) | kMlx5OpcodeRdmaRead),
+                        to_be32((ctx.qp.qpn << 8) | ds),
+                        static_cast<uint32_t>(fm_ce_se) << 24,
+                        0u);
+            store_seg16(&segs[1],
+                        static_cast<uint32_t>(raddr_be),
+                        static_cast<uint32_t>(raddr_be >> 32),
+                        rkey_be,
+                        0u);
+            for (uint32_t s = ds; s < total_segs; ++s)
+                store_seg16(&segs[s], 0u, 0u, 0u, 0u);
+
+            wqeb.used_wqebbs += wqebbs;
+            if (sig)
+                ctx.last_signaled_wqe = wqe_idx;
+            ctx.state.nic.sq_pi = wqe_idx + wqebbs;
+            ctx.state.nic.sq_pending_blocks += wqebbs;
+            ctx.stats.rdma_ops += 1u;
+            ctx.stats.data_reads += pages;
+            used_wqebbs += wqebbs;
+            i = peek;
+        }
+
+        if (used_wqebbs == 0u)
+            return false;
+
+        bool appended_cqdb = false;
+        uint32_t cq_db = 0;
+        if (is_final_chunk && next_cq_span > 0u) {
+            const uint32_t head = ctx.state.nvme.cq_head;
+            const uint32_t first = min_u32(next_cq_span, ctx.nvme.depth - head);
+            const uint64_t cq_rdma_base =
+                ctx.local.storage_rdma_addr + offsetof(LocalStorage, nvme_cq_snapshot);
+            post_rdma_wqe(ctx, wqeb, false, ctx.reg.cq, static_cast<uint64_t>(head) * 16ull,
+                          cq_rdma_base, ctx.local.lkey, first * 16u, first == next_cq_span, false);
+            if (first < next_cq_span) {
+                post_rdma_wqe(ctx, wqeb, false, ctx.reg.cq, 0ull,
+                              cq_rdma_base + static_cast<uint64_t>(first) * 16ull, ctx.local.lkey,
+                              (next_cq_span - first) * 16u, true, false);
+            }
+            ctx.stats.cq_reads += 1u;
+            out_prefetched_cq = true;
+        } else if (is_final_chunk && piggyback_cqdb) {
+            cq_db = ctx.state.nvme.cq_head;
+            mfence_lm();
+            LM2GM_ASYNC(&cq_db, &ctx.local.storage->cq_doorbell_value, sizeof(cq_db));
+            const uint64_t cqdb_rdma =
+                ctx.local.storage_rdma_addr + offsetof(LocalStorage, cq_doorbell_value);
+            // Fenced unsignaled CQDB fires only after all preceding Data Reads complete on the RC QP.
+            post_rdma_wqe(ctx, wqeb, true, ctx.reg.cqdb, 0ull, cqdb_rdma, ctx.local.lkey, 4u, false, true);
+            ctx.stats.cq_doorbells += 1u;
+            appended_cqdb = true;
+            out_cqdb_posted = true;
+        }
+
+        const uint32_t target_wqe = ctx.last_signaled_wqe;
+        maybe_invalidate_cqe_slot(ctx, target_wqe);
+        ring_sq_doorbell(ctx, wqeb);
+        if (!await_nic_cqe(ctx, target_wqe, wave.start_cycles, wave.timeout_cycles))
+            return false;
+        if (appended_cqdb)
+            ctx.state.nic.sq_pending_blocks = 1u; // 1 unsignaled CQDB WQE still retiring after target_wqe
+
+        for (uint32_t j = batch_begin; j < i; ++j) {
+            if (is_ready_pending(seen, pending, j)) {
+                pending[j >> 5] &= ~(1u << (j & 31u));
+                if (sm_status_cached)
+                    write_sm_status(sm_status[j], IoCode::Success);
+            }
+        }
+    }
+    return true;
+}
+
+enum class WaveResult { Success, NvmeError, TransportError };
+
+template <uint32_t TeamSize>
+static __device__ inline void parallel_check_cq(uint32_t lane,
+                                                __shared_ptr__ const nvme::Completion* sm_cqe,
+                                                __shared_ptr__ IoStatus* sm_status,
+                                                const ParCqDesc& d,
+                                                __shared_ptr__ uint32_t* sm_ok_ptr) {
+    for (uint32_t i = lane; i < d.span; i += TeamSize) {
+        const nvme::Completion cqe = sm_cqe[i];
+        const uint32_t exp_phase = d.phase ^ ((i >= d.wrap_at) ? 1u : 0u);
+        if ((cqe.status & 1u) != exp_phase || (cqe.status >> 1) != 0u ||
+            cqe.sq_id != d.expected_qid || cqe.sq_head >= d.depth ||
+            cqe.cid != advance_cid_fast(d.base_cid, i)) {
+            *sm_ok_ptr = 0u;
+        } else if (d.write_status) {
+            write_sm_status(sm_status[i], IoCode::Success);
+        }
+    }
+}
+
+template <bool Pipelined, uint32_t TeamSize>
+static __device__ inline WaveResult finish_wave(LinkContext& ctx, WqeBatcher& wqeb,
+                                                const SubmitState& wave_in,
+                                                __global_ptr__ const IoRequest* reqs,
+                                                __global_ptr__ IoStatus* results,
+                                                __shared_ptr__ IoRequest* sm_reqs,
+                                                __shared_ptr__ nvme::Completion* sm_cqe,
+                                                __shared_ptr__ IoStatus* sm_status,
+                                                __shared_ptr__ Mlx5WqeSeg16* sm_wqes,
+                                                __shared_ptr__ uint32_t* sm_cmd_ptr,
+                                                __shared_ptr__ uint32_t* sm_contig_ptr,
+                                                __shared_ptr__ FinishInitDesc* sm_init_ptr,
+                                                __shared_ptr__ ParSglDesc* sm_par_ptr,
+                                                __shared_ptr__ ParCqDesc* sm_cq_ptr,
+                                                uint32_t gmask, uint32_t num_batches,
+                                                bool is_last_wave, bool& out_ctx_stored) {
+    constexpr bool kCoop = (TeamSize > 1u);
+    out_ctx_stored = false;
+    SubmitState wave = wave_in;
+    // Anchor the polling deadline to a local device clock source.
+    wave.start_cycles = static_cast<uint64_t>(get_clock64());
+    wave.timeout_cycles = ns_to_cycles(ctx.timeout_ns);
+
+    const bool read = (wave.op == Operation::Read);
+    const bool pipelined = Pipelined && read;
+    const bool sm_reqs_cached = (wave.count <= kFinishReqCap);
+    const bool sm_status_cached = (wave.count <= kSmTile);
+
+    // Overlap the previous CQE check with request staging.
+    Mlx5Cqe64 prior_cqe;
+    mfence_lm();
+    GM2LM_ASYNC((__global_ptr__ const void*)ctx.qp.cq_base, &prior_cqe, sizeof(prior_cqe));
+    if (sm_reqs_cached && read)
+        GM2SM_ASYNC(reqs, sm_reqs, static_cast<int>(wave.count * sizeof(IoRequest)));
+    if (!kCoop && sm_status_cached) {
+        for (uint32_t i = 0; i < wave.count; ++i)
+            write_sm_status(sm_status[i], IoCode::Pending);
+    }
+    mfence();
+
+    bool all_contig = false;
+    // For kCoop, skip upfront Pending init (b.results already initialized by issue; lazy-init only on fallback).
+    if (kCoop && sm_reqs_cached && read) {
+        FinishInitDesc id{};
+        id.wave = wave.count;
+        id.init_status = 0u;
+        id.check_contig = 1u;
+        id.blk_bytes = ctx.nvme.block_bytes;
+        const IoRequest r0 = sm_reqs[0];
+        id.addr0 = reinterpret_cast<uint64_t>(r0.address);
+        id.lkey0 = r0.lkey;
+        *sm_init_ptr = id;
+        *sm_contig_ptr = 1u;
+        *sm_cmd_ptr = 3u;
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+        for (uint32_t i = 0u; i < id.wave; i += TeamSize) {
+            const IoRequest ri = sm_reqs[i];
+            if (ri.lkey != id.lkey0 ||
+                reinterpret_cast<uint64_t>(ri.address) !=
+                    id.addr0 + static_cast<uint64_t>(i) * id.blk_bytes)
+                *sm_contig_ptr = 0u;
+        }
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+        all_contig = (*sm_contig_ptr != 0u);
+    }
+
+    uint32_t seen[(kQueueDepth + 31) / 32];
+    uint32_t pending[(kQueueDepth + 31) / 32];
+    uint32_t nvme_err[(kQueueDepth + 31) / 32];
+    const uint32_t words = (wave.count + 31u) / 32u;
+    bool slow_state_inited = !kCoop;
+    if (!kCoop) {
+        for (uint32_t w = 0; w < words; ++w) {
+            seen[w] = 0;
+            nvme_err[w] = 0;
+            const uint32_t rem = wave.count - (w << 5);
+            pending[w] = rem >= 32u ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+        }
+    }
+    auto ensure_slow_state = [&]() {
+        if (slow_state_inited)
+            return;
+        slow_state_inited = true;
+        for (uint32_t w = 0; w < words; ++w) {
+            seen[w] = 0;
+            nvme_err[w] = 0;
+            const uint32_t rem = wave.count - (w << 5);
+            pending[w] = rem >= 32u ? 0xFFFFFFFFu : ((1u << rem) - 1u);
+        }
+        if (sm_status_cached) {
+            if (kCoop) {
+                FinishInitDesc id{};
+                id.wave = wave.count;
+                id.init_status = 1u;
+                id.check_contig = 0u;
+                *sm_init_ptr = id;
+                *sm_cmd_ptr = 3u;
+                mfence_sm();
+                sync_team<TeamSize>(gmask);
+                for (uint32_t i = 0u; i < wave.count; i += TeamSize)
+                    write_sm_status(sm_status[i], IoCode::Pending);
+                mfence_sm();
+                sync_team<TeamSize>(gmask);
+            } else {
+                for (uint32_t i = 0u; i < wave.count; ++i)
+                    write_sm_status(sm_status[i], IoCode::Pending);
+            }
+        }
+    };
+
+    auto invoke_parallel_sgl = [&](bool signal_last, bool fence_first) {
+        ParSglDesc pd{};
+        pd.wave = wave.count;
+        pd.base_bb = wqeb.used_wqebbs;
+        pd.base_sq_pi = ctx.state.nic.sq_pi;
+        pd.qpn = ctx.qp.qpn;
+        pd.blk_bytes = ctx.nvme.block_bytes;
+        pd.blk_bytes_be = to_be32(ctx.nvme.block_bytes);
+        pd.rkey_be = to_be32(ctx.reg.data.rkey);
+        pd.flags = (signal_last ? 2u : 0u) | (fence_first ? 4u : 0u);
+        pd.data_raddr = ctx.reg.data.addr;
+        *sm_par_ptr = pd;
+        *sm_cmd_ptr = 1u;
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+        parallel_fill_sgl_wqes<TeamSize>(0u, sm_reqs, sm_wqes, pd);
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+        commit_parallel_sgl(ctx, wqeb, wave.count, false, signal_last);
+    };
+
+    auto invoke_parallel_mark_success = [&]() {
+        sm_init_ptr->wave = wave.count;
+        *sm_cmd_ptr = 2u;
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+        for (uint32_t i = 0u; i < wave.count; i += TeamSize)
+            write_sm_status(sm_status[i], IoCode::Success);
+        mfence_sm();
+        sync_team<TeamSize>(gmask);
+    };
+
+    auto flush_status = [&](bool all_success) {
+        // A first-poll or payload timeout can bypass CQ decoding even on a multi-tile wave.
+        if (!all_success && !slow_state_inited)
+            ensure_slow_state();
+        if (sm_status_cached) {
+            mfence_sm();
+            SM2GM(sm_status, results, static_cast<int>(wave.count * sizeof(IoStatus)));
+            return;
+        }
+        if (all_success) {
+            // Reuse a single tile of success statuses for all result transfers.
+            const uint32_t init_n = min_u32(kSmTile, wave.count);
+            for (uint32_t k = 0; k < init_n; ++k)
+                write_sm_status(sm_status[k], IoCode::Success);
+            mfence_sm();
+            for (uint32_t off = 0; off < wave.count; off += kSmTile) {
+                const uint32_t chunk = min_u32(kSmTile, wave.count - off);
+                SM2GM_ASYNC(sm_status, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+            }
+            mfence();
+            return;
+        }
+        // Bulk-flush statuses per kSmTile (avoiding per-element GM writes on multi-tile waves).
+        for (uint32_t off = 0; off < wave.count; off += kSmTile) {
+            const uint32_t chunk = min_u32(kSmTile, wave.count - off);
+            const uint32_t w0 = off >> 5;
+            const uint32_t w1 = (off + chunk + 31u) >> 5;
+            bool has_err = false;
+            for (uint32_t w = w0; w < w1; ++w) {
+                if (nvme_err[w]) {
+                    has_err = true;
+                    break;
+                }
+            }
+            if (has_err) {
+                mfence_sm();
+                GM2SM(results + off, sm_status, static_cast<int>(chunk * sizeof(IoStatus)));
+            }
+            for (uint32_t k = 0; k < chunk; ++k) {
+                const uint32_t idx = off + k;
+                const uint32_t bit = 1u << (idx & 31u);
+                if (nvme_err[idx >> 5] & bit)
+                    continue; // preserve NvmeError + SCT/SC already written to GM
+                write_sm_status(sm_status[k], (pending[idx >> 5] & bit) ? IoCode::Pending : IoCode::Success);
+            }
+            mfence_sm();
+            SM2GM(sm_status, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+        }
+    };
+
+    if (cqe_is_error(prior_cqe)) {
+        flush_status(false);
+        return WaveResult::TransportError;
+    }
+
+    auto compute_cq_span = [](uint32_t rem, uint32_t iter, uint32_t last_adv, uint32_t empties) -> uint32_t {
+        // Poll the full remaining range initially, then limit repeated empty polls to 4 KiB.
+        if (rem <= 256u || iter == 0u || empties <= 2u)
+            return rem;
+        if (last_adv < 256u)
+            return min_u32(rem, 256u);
+        return rem;
+    };
+
+    uint32_t completed = 0, errors = 0;
+    uint32_t poll_iter = 0;
+    uint32_t prev_advance = 1u;
+    uint32_t empty_polls = 0;
+    bool have_prefetched_cq = false;
+    uint32_t cur_cq_span = 0;
+    bool cqdb_posted = false;
+    bool fetched_any = false;
+    // After an empty first poll, use CQ-first reads for up to 15 waves.
+    // Resume speculative reads sooner if the first snapshot contains every completion.
+    const bool try_adaptive_fused = read && !pipelined && (wave.count >= 64u);
+    bool eff_pipelined = pipelined;
+    if (try_adaptive_fused && ctx.state.fused_cooldown > 0u) {
+        ctx.state.fused_cooldown -= 1u;
+        eff_pipelined = true;
+    }
+
+    while (completed < wave.count) {
+        if (!have_prefetched_cq) {
+            if (timed_out(wave.start_cycles, wave.timeout_cycles)) {
+                flush_status(false);
+                return WaveResult::TransportError;
+            }
+
+            if (poll_iter > 0u && prev_advance == 0u && empty_polls >= 2u) {
+                // Back off after repeated empty snapshots to reduce PCIe traffic.
+                uint64_t wait_cyc = 0;
+                if (num_batches >= 8u)
+                    wait_cyc = (empty_polls <= 2u) ? 1000ull : 3200ull;
+                else if (num_batches >= 4u)
+                    wait_cyc = (empty_polls <= 2u) ? 400ull : 1600ull;
+                else if (empty_polls >= 4u)
+                    wait_cyc = 400ull;
+                if (wait_cyc) {
+                    const uint64_t t_idle = static_cast<uint64_t>(get_clock64());
+                    while ((static_cast<uint64_t>(get_clock64()) - t_idle) < wait_cyc) {
+                    }
+                }
+            }
+
+            const uint32_t rem_span = wave.count - completed;
+            // Only the first poll may fetch data speculatively. Retries read the CQ first.
+            const bool poll_pipelined = read && (eff_pipelined || poll_iter > 0u);
+            const bool cq_only = !read || poll_pipelined;
+            cur_cq_span = cq_only ? compute_cq_span(rem_span, poll_iter, prev_advance, empty_polls) : rem_span;
+            ++poll_iter;
+            const uint32_t head = ctx.state.nvme.cq_head;
+            const uint32_t first = min_u32(cur_cq_span, ctx.nvme.depth - head);
+            const uint64_t cq_rdma_base =
+                ctx.local.storage_rdma_addr + offsetof(LocalStorage, nvme_cq_snapshot);
+            // For large writes and fused reads, fence the first full snapshot
+            // behind a single-CQE read to allow pending completions to arrive.
+            const bool cq_pace = (poll_iter == 1u) && (wave.count >= 128u) && (!read || !eff_pipelined);
+            if (cq_pace) {
+                post_rdma_wqe(ctx, wqeb, false, ctx.reg.cq, static_cast<uint64_t>(head) * 16ull,
+                              cq_rdma_base, ctx.local.lkey, 16u, false, false);
+            }
+            post_rdma_wqe(ctx, wqeb, false, ctx.reg.cq, static_cast<uint64_t>(head) * 16ull, cq_rdma_base,
+                          ctx.local.lkey, first * 16u, cq_only && first == cur_cq_span, cq_pace);
+            if (first < cur_cq_span) {
+                post_rdma_wqe(ctx, wqeb, false, ctx.reg.cq, 0ull,
+                              cq_rdma_base + static_cast<uint64_t>(first) * 16ull, ctx.local.lkey,
+                              (cur_cq_span - first) * 16u, cq_only, false);
+            }
+            if (!cq_only) {
+                if (kCoop && sm_reqs_cached && all_contig) {
+                    const IoRequest r0 = sm_reqs[0];
+                    post_contig_read_pipelined(ctx, wqeb, reinterpret_cast<uint64_t>(r0.address),
+                                               r0.lkey, wave.count, true, true);
+                } else if (kCoop && sm_reqs_cached &&
+                           wqeb.used_wqebbs + scatter_wqebbs(wave.count) <= wqeb.cap_wqebbs) {
+                    invoke_parallel_sgl(/*signal_last=*/true, /*fence_first=*/true);
+                } else {
+                    post_sgl_pages_range(ctx, wqeb, reqs, sm_reqs, sm_reqs_cached, 0u, wave.count, false,
+                                         true, true);
+                }
+            }
+
+            ctx.stats.cq_reads += 1u;
+            const uint32_t target_wqe = ctx.last_signaled_wqe;
+            maybe_invalidate_cqe_slot(ctx, target_wqe);
+            ring_sq_doorbell(ctx, wqeb);
+            if (!await_nic_cqe(ctx, target_wqe, wave.start_cycles, wave.timeout_cycles)) {
+                flush_status(false);
+                return WaveResult::TransportError;
+            }
+        } else {
+            have_prefetched_cq = false;
+            ++poll_iter;
+        }
+
+        const bool poll_pipelined = read && (eff_pipelined || poll_iter > 1u);
+        bool fast_cq_done = false;
+        if (kCoop && completed == 0u && cur_cq_span == wave.count && wave.count >= 32u &&
+            wave.count <= kFinishReqCap) {
+            // Probe the first and last phase bits before validating the full snapshot in parallel.
+            const uint32_t depth = ctx.nvme.depth;
+            const uint32_t head = ctx.state.nvme.cq_head;
+            const uint32_t phase = ctx.state.nvme.cq_phase;
+            const uint32_t wrap_at = depth - head;
+            GM2SM(&ctx.local.storage->nvme_cq_snapshot[0], sm_cqe,
+                  static_cast<int>(wave.count * sizeof(nvme::Completion)));
+            const uint32_t exp_last = phase ^ (((wave.count - 1u) >= wrap_at) ? 1u : 0u);
+            if ((sm_cqe[0].status & 1u) == phase && (sm_cqe[wave.count - 1u].status & 1u) == exp_last) {
+                ParCqDesc cqd{};
+                cqd.span = wave.count;
+                cqd.wrap_at = wrap_at;
+                cqd.depth = depth;
+                cqd.phase = phase;
+                cqd.base_cid = wave.base_cid;
+                cqd.expected_qid = static_cast<uint16_t>(ctx.nvme.qid);
+                cqd.write_status = (!poll_pipelined && sm_status_cached) ? 1u : 0u;
+                *sm_cq_ptr = cqd;
+                *sm_contig_ptr = 1u;
+                *sm_cmd_ptr = 4u;
+                mfence_sm();
+                sync_team<TeamSize>(gmask);
+                parallel_check_cq<TeamSize>(0u, sm_cqe, sm_status, cqd, sm_contig_ptr);
+                mfence_sm();
+                sync_team<TeamSize>(gmask);
+                if (*sm_contig_ptr != 0u) {
+                    ctx.state.nvme.cq_head = nvme::ring_advance(head, wave.count, depth);
+                    if (head + wave.count >= depth)
+                        ctx.state.nvme.cq_phase ^= 1u;
+                    completed = wave.count;
+                    prev_advance = wave.count;
+                    fast_cq_done = true;
+                }
+            } else if ((sm_cqe[0].status & 1u) != phase) {
+                // An empty snapshot needs no per-request bitmaps.
+                prev_advance = 0u;
+                fast_cq_done = true;
+            }
+        }
+        if (!fast_cq_done) {
+            ensure_slow_state();
+            if (!consume_cq(ctx, wave, cur_cq_span, seen, pending, nvme_err, results, sm_cqe, sm_status,
+                            sm_status_cached, poll_pipelined, completed, errors, prev_advance)) {
+                // An invalid CQE may follow an async error-status store in the same snapshot.
+                mfence();
+                flush_status(false);
+                return WaveResult::TransportError;
+            }
+        }
+        empty_polls = (prev_advance == 0u) ? (empty_polls + 1u) : 0u;
+        if (try_adaptive_fused && poll_iter == 1u) {
+            if (!eff_pipelined) {
+                ctx.state.fused_cooldown = (prev_advance == 0u) ? 15u : 0u;
+            } else if (prev_advance == wave.count) {
+                // A full first snapshot ends the cooldown.
+                ctx.state.fused_cooldown = 0u;
+            }
+        }
+        if (poll_pipelined && prev_advance > 0u) {
+            // Fetch a fully completed wave in one submission when the SQ has room.
+            const uint32_t req_wqebbs = all_contig ? ((wave.count + 63u) >> 6) : scatter_wqebbs(wave.count);
+            if (!fetched_any && prev_advance == wave.count && completed == wave.count && errors == 0u &&
+                req_wqebbs + 2u + ctx.state.nic.sq_pending_blocks <= ctx.qp.sq_depth) {
+                if (kCoop && sm_reqs_cached && all_contig) {
+                    const IoRequest r0 = sm_reqs[0];
+                    post_contig_read_pipelined(ctx, wqeb, reinterpret_cast<uint64_t>(r0.address),
+                                               r0.lkey, wave.count, true, false);
+                } else if (kCoop && sm_reqs_cached &&
+                           wqeb.used_wqebbs + req_wqebbs + 1u <= wqeb.cap_wqebbs) {
+                    invoke_parallel_sgl(/*signal_last=*/true, /*fence_first=*/false);
+                } else {
+                    post_sgl_pages_range(ctx, wqeb, reqs, sm_reqs, sm_reqs_cached, 0u, wave.count, false,
+                                         true, false);
+                }
+                const uint32_t target_wqe = ctx.last_signaled_wqe;
+                uint32_t cq_db = ctx.state.nvme.cq_head;
+                mfence_lm();
+                LM2GM_ASYNC(&cq_db, &ctx.local.storage->cq_doorbell_value, sizeof(cq_db));
+                const uint64_t cqdb_rdma =
+                    ctx.local.storage_rdma_addr + offsetof(LocalStorage, cq_doorbell_value);
+                post_rdma_wqe(ctx, wqeb, true, ctx.reg.cqdb, 0ull, cqdb_rdma, ctx.local.lkey, 4u, false,
+                              true);
+                ctx.stats.cq_doorbells += 1u;
+                maybe_invalidate_cqe_slot(ctx, target_wqe);
+                ring_sq_doorbell(ctx, wqeb);
+                if (!await_nic_cqe(ctx, target_wqe, wave.start_cycles, wave.timeout_cycles)) {
+                    flush_status(false);
+                    return WaveResult::TransportError;
+                }
+                ctx.state.nic.sq_pending_blocks = 1u;
+                cqdb_posted = true;
+                fetched_any = true;
+                for (uint32_t w = 0; w < words; ++w)
+                    pending[w] = 0u;
+                if (sm_status_cached) {
+                    if (kCoop) {
+                        invoke_parallel_mark_success();
+                    } else {
+                        for (uint32_t j = 0; j < wave.count; ++j)
+                            write_sm_status(sm_status[j], IoCode::Success);
+                    }
+                }
+                break;
+            }
+
+            // If fast_cq_done succeeded (all wave.count CQEs ready with 0 errors) but the single-pass
+            // SQ-room check above fell through to chunked fetch_ready_pipelined, initialize seen/pending
+            // bitmaps so fetch_ready_pipelined never reads uninitialized stack arrays.
+            if (!slow_state_inited) {
+                ensure_slow_state();
+                if (fast_cq_done && completed == wave.count) {
+                    for (uint32_t w = 0; w < words; ++w)
+                        seen[w] = pending[w];
+                }
+            }
+            fetched_any = true;
+            const uint32_t next_cq_span =
+                (completed < wave.count)
+                    ? compute_cq_span(wave.count - completed, poll_iter, prev_advance, empty_polls)
+                    : 0u;
+            const bool piggyback_cqdb = (completed == wave.count) && (errors < wave.count);
+            bool did_prefetch = false;
+            bool did_cqdb = false;
+            if (!fetch_ready_pipelined(ctx, wqeb, wave, reqs, sm_reqs, sm_reqs_cached, sm_status,
+                                       sm_status_cached, seen, pending, next_cq_span, piggyback_cqdb,
+                                       did_prefetch, did_cqdb)) {
+                flush_status(false);
+                return WaveResult::TransportError;
+            }
+            if (did_prefetch) {
+                have_prefetched_cq = true;
+                cur_cq_span = next_cq_span;
+            }
+            if (did_cqdb)
+                cqdb_posted = true;
+        }
+    }
+
+    if (cqdb_posted) {
+        if (sm_status_cached && is_last_wave) {
+            ctx.state.submit.count = 0;
+            mfence();
+            SM2GM_ASYNC(sm_status, results, static_cast<int>(wave.count * sizeof(IoStatus)));
+            LM2GM_ASYNC(&ctx.state, &ctx.gm_link->state, sizeof(ctx.state));
+            LM2GM_ASYNC(&ctx.stats, &ctx.gm_link->statistics, sizeof(ctx.stats));
+            mfence();
+            out_ctx_stored = true;
+        } else {
+            flush_status(errors == 0u);
+        }
+        return errors ? WaveResult::NvmeError : WaveResult::Success;
+    }
+
+    // Acknowledge NVMe CQ head doorbell. Match CUDA batch.cuh: unsignaled on the fast path
+    // (retired by the next wave's signaled WQE), signaled only if all failed or SQ is nearly full.
+    uint32_t cq_db = ctx.state.nvme.cq_head;
+    ctx.stats.cq_doorbells += 1u;
+    const bool ack = (errors == wave.count) ||
+                     (ctx.state.nic.sq_pending_blocks + 16u >= ctx.qp.sq_depth);
+    const uint64_t cqdb_rdma =
+        ctx.local.storage_rdma_addr + offsetof(LocalStorage, cq_doorbell_value);
+    post_rdma_wqe(ctx, wqeb, true, ctx.reg.cqdb, 0ull, cqdb_rdma, ctx.local.lkey, 4u, ack, false);
+    const uint32_t ack_wqe = ctx.last_signaled_wqe;
+    if (ack)
+        maybe_invalidate_cqe_slot(ctx, ack_wqe);
+
+    if (sm_status_cached) {
+        // Publish results and the CQ head value before ringing the doorbell.
+        mfence_lm();
+        LM2GM_ASYNC(&cq_db, &ctx.local.storage->cq_doorbell_value, sizeof(cq_db));
+        mfence_sm();
+        SM2GM_ASYNC(sm_status, results, static_cast<int>(wave.count * sizeof(IoStatus)));
+    } else {
+        flush_status(errors == 0u);
+        mfence_lm();
+        LM2GM_ASYNC(&cq_db, &ctx.local.storage->cq_doorbell_value, sizeof(cq_db));
+    }
+
+    if (!ack && is_last_wave) {
+        ctx.state.submit.count = 0;
+        ring_sq_doorbell_and_store_ctx(ctx, wqeb);
+        out_ctx_stored = true;
+    } else {
+        ring_sq_doorbell(ctx, wqeb);
+        if (ack && !await_nic_cqe(ctx, ack_wqe, wave.start_cycles, wave.timeout_cycles))
+            return WaveResult::TransportError;
+    }
+
+    return errors ? WaveResult::NvmeError : WaveResult::Success;
+}
+
+#endif // defined(__XPU_ARCH__)
+
+__global__ void mflashkv_kunlunxin_issue(const IoBatch* batches, uint32_t num_batches, uint32_t op_raw) {
+#if defined(__XPU_ARCH__)
+    // Overlay this layout in the shared arena.
+    auto* sm = reinterpret_cast<__shared_ptr__ SmIssueLayout*>(g_sm_raw);
+    __shared_ptr__ IoRequest* sm_reqs = sm->reqs;
+    __shared_ptr__ uint64_t* sm_dma = sm->dma;
+    __shared_ptr__ nvme::Command* sm_cmds = sm->cmds;
+    __shared_ptr__ IoStatus* sm_status = sm->status;
+    __shared_ptr__ Mlx5WqeSeg16* sm_wqes = sm->wqes;
+    __shared_ptr__ IssueDesc& sm_desc = sm->desc;
+    __shared_ptr__ uint32_t& sm_bad = sm->bad;
+    __shared_ptr__ uint32_t& sm_contig = sm->contig;
+
+    const uint32_t lane = static_cast<uint32_t>(core_id());
+    const uint32_t cid = static_cast<uint32_t>(cluster_id());
+    const uint32_t nclusters = static_cast<uint32_t>(cluster_num());
+    const Operation op = static_cast<Operation>(op_raw);
+
+    for (uint32_t bidx = cid; bidx < num_batches; bidx += nclusters) {
+        IoBatch b{};
+        LinkContext ctx{};
+        WqeBatcher wqeb{};
+        uint32_t count = 0;
+        uint32_t issued = 0;
+        bool ctx_stored = false;
+
+        if (lane == 0) {
+            GM2LM(batches + bidx, &b, sizeof(b));
+            auto* gm_link = static_cast<__global_ptr__ DeviceLink*>(b.link);
+            load_link_ctx_and_count(gm_link, b.requests.count, ctx, count);
+            wqeb.init(sm_wqes, kIssueWqeCap, ctx.state.nic.sq_pi);
+
+            const uint32_t wave = nvme::wave_size(count, ctx.nvme.depth);
+            ctx.state.submit.count = 0;
+            bool can = (wave != 0) && (count <= b.requests.capacity) && !ctx.state.fault;
+            if (can) {
+                const uint32_t first_sq = min_u32(wave, ctx.nvme.depth - ctx.state.nvme.sq_tail);
+                const uint32_t sq_writes = 1u + (first_sq < wave ? 1u : 0u);
+                const uint32_t cq_reads = 1u + (wave > ctx.nvme.depth - ctx.state.nvme.cq_head ? 1u : 0u);
+                const uint32_t worst_required = scatter_wqebbs(wave) + sq_writes + 2u + cq_reads;
+                if (worst_required + ctx.state.nic.sq_pending_blocks > ctx.qp.sq_depth)
+                    can = false;
+            }
+            if (can) {
+                // Overlap the previous CQE check with request and DMA table staging.
+                Mlx5Cqe64 prior_cqe;
+                mfence_lm();
+                GM2LM_ASYNC((__global_ptr__ const void*)ctx.qp.cq_base, &prior_cqe, sizeof(prior_cqe));
+                if (wave <= kIssueTile) {
+                    GM2SM_ASYNC(b.requests.items, sm_reqs, static_cast<int>(wave * sizeof(IoRequest)));
+                    GM2SM_ASYNC(&ctx.gm_link->remote.memory.data_dma[0], sm_dma,
+                                static_cast<int>(wave * sizeof(uint64_t)));
+                }
+                mfence();
+                if (cqe_is_error(prior_cqe)) {
+                    ctx.state.fault = 1;
+                    can = false;
+                }
+            }
+            sm_desc.can_submit = can ? 1u : 0u;
+            sm_desc.wave = wave;
+            sm_desc.write = (op == Operation::Write) ? 1u : 0u;
+            sm_desc.nsid = ctx.nvme.nsid;
+            sm_desc.lbas = ctx.nvme.block_bytes / ctx.nvme.lba_bytes;
+            sm_desc.block_bytes = ctx.nvme.block_bytes;
+            sm_desc.blk_bytes_be = to_be32(ctx.nvme.block_bytes);
+            sm_desc.qpn = ctx.qp.qpn;
+            sm_desc.sq_pi = ctx.state.nic.sq_pi;
+            sm_desc.rkey_be = to_be32(ctx.reg.data.rkey);
+            sm_desc.data_raddr = ctx.reg.data.addr;
+            sm_desc.base_cid = ctx.state.nvme.next_cid;
+            sm_desc.first_block = ctx.nvme.first_block;
+            sm_desc.block_count = ctx.nvme.block_count;
+            if (can && wave <= kIssueTile) {
+                const IoRequest r0 = sm_reqs[0];
+                sm_desc.addr0 = reinterpret_cast<uint64_t>(r0.address);
+                sm_desc.lkey0 = r0.lkey;
+            } else {
+                sm_desc.addr0 = 0;
+                sm_desc.lkey0 = 0;
+            }
+            sm_bad = 0;
+            sm_contig = 1u;
+            mfence_sm();
+        }
+        sync_cluster();
+
+        if (sm_desc.can_submit) {
+            const uint32_t wave = sm_desc.wave;
+            const uint8_t nvme_op = sm_desc.write ? nvme::kWrite : nvme::kRead;
+
+            if (wave <= kIssueTile) {
+                // Build NVMe commands and check contiguity in parallel.
+                const uint32_t init_st_cnt = min_u32(wave, kSmTile);
+                for (uint32_t i = lane; i < init_st_cnt; i += kClusterCores)
+                    write_sm_status(sm_status[i], IoCode::Pending);
+
+                const bool check_contig = (sm_desc.write != 0u);
+                const uint64_t addr0 = sm_desc.addr0;
+                const uint32_t lkey0 = sm_desc.lkey0;
+                const uint32_t blk_bytes = sm_desc.block_bytes;
+                for (uint32_t i = lane; i < wave; i += kClusterCores) {
+                    const IoRequest req = sm_reqs[i];
+                    if (req.block_id >= sm_desc.block_count) {
+                        sm_bad = 1u;
+                    } else {
+                        if (check_contig &&
+                            (req.lkey != lkey0 ||
+                             reinterpret_cast<uint64_t>(req.address) !=
+                                 addr0 + static_cast<uint64_t>(i) * blk_bytes)) {
+                            sm_contig = 0u;
+                        }
+                        nvme::Command cmd{};
+                        const uint64_t dma = sm_dma[i];
+                        const uint64_t prp2 = (blk_bytes > 4096u) ? (dma + 4096ull) : 0ull;
+                        nvme::fill_rw(cmd, nvme_op, advance_cid_fast(sm_desc.base_cid, i),
+                                      sm_desc.nsid, dma, sm_desc.first_block + req.block_id,
+                                      sm_desc.lbas, prp2);
+                        sm_cmds[i] = cmd;
+                    }
+                }
+                mfence_sm();
+                sync_cluster();
+
+                if (sm_desc.write && !sm_bad && !sm_contig) {
+                    // Build scattered write WQEs across all lanes.
+                    ParSglDesc pd{};
+                    pd.wave = wave;
+                    pd.base_bb = 0u;
+                    pd.base_sq_pi = sm_desc.sq_pi;
+                    pd.qpn = sm_desc.qpn;
+                    pd.blk_bytes = blk_bytes;
+                    pd.blk_bytes_be = sm_desc.blk_bytes_be;
+                    pd.rkey_be = sm_desc.rkey_be;
+                    pd.flags = 1u; // write, unsignaled, unfenced
+                    pd.data_raddr = sm_desc.data_raddr;
+                    parallel_fill_sgl_wqes<kClusterCores>(lane, sm_reqs, sm_wqes, pd);
+                    mfence_sm();
+                    sync_cluster();
+                }
+
+                if (lane == 0 && !sm_bad) {
+                    SM2GM_ASYNC(sm_cmds, &ctx.local.storage->nvme_sq_staging[0],
+                                static_cast<int>(wave * sizeof(nvme::Command)));
+                    for (uint32_t off = 0; off < wave; off += kSmTile) {
+                        const uint32_t chunk = min_u32(kSmTile, wave - off);
+                        SM2GM_ASYNC(sm_status, b.results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                    }
+                    if (sm_desc.write) {
+                        if (sm_contig) {
+                            post_rdma_wqe(ctx, wqeb, true, ctx.reg.data, 0ull, addr0, lkey0,
+                                          wave * blk_bytes, false, false);
+                        } else {
+                            commit_parallel_sgl(ctx, wqeb, wave, true, false);
+                        }
+                    }
+                }
+            } else {
+                // Multi-tile path: parallel validation first, then tiled build.
+                for (uint32_t off = 0; off < wave; off += kSmTile) {
+                    const uint32_t chunk = min_u32(kSmTile, wave - off);
+                    if (lane == 0)
+                        GM2SM(b.requests.items + off, sm_reqs, static_cast<int>(chunk * sizeof(IoRequest)));
+                    sync_cluster();
+                    for (uint32_t i = lane; i < chunk; i += kClusterCores) {
+                        if (sm_reqs[i].block_id >= sm_desc.block_count)
+                            sm_bad = 1u;
+                    }
+                    mfence_sm();
+                    sync_cluster();
+                    if (sm_bad)
+                        break;
+                }
+
+                if (!sm_bad) {
+                    for (uint32_t off = 0; off < wave; off += kSmTile) {
+                        const uint32_t chunk = min_u32(kSmTile, wave - off);
+                        if (lane == 0) {
+                            GM2SM_ASYNC(b.requests.items + off, sm_reqs,
+                                        static_cast<int>(chunk * sizeof(IoRequest)));
+                            GM2SM_ASYNC(&ctx.gm_link->remote.memory.data_dma[off], sm_dma,
+                                        static_cast<int>(chunk * sizeof(uint64_t)));
+                            mfence();
+                        }
+                        sync_cluster();
+                        for (uint32_t i = lane; i < chunk; i += kClusterCores) {
+                            nvme::Command cmd{};
+                            const uint64_t dma = sm_dma[i];
+                            const uint64_t prp2 = (sm_desc.block_bytes > 4096u) ? (dma + 4096ull) : 0ull;
+                            nvme::fill_rw(cmd, nvme_op, nvme::advance_cid(sm_desc.base_cid, off + i),
+                                          sm_desc.nsid, dma,
+                                          sm_desc.first_block + sm_reqs[i].block_id, sm_desc.lbas, prp2);
+                            sm_cmds[i] = cmd;
+                            sm_status[i] = {IoCode::Pending, 0, 0, 0};
+                        }
+                        mfence_sm();
+                        sync_cluster();
+                        if (lane == 0) {
+                            if (sm_desc.write)
+                                post_sgl_pages_sm(ctx, wqeb, sm_reqs, off, 0, chunk, true, false, false);
+                            SM2GM_ASYNC(sm_cmds, &ctx.local.storage->nvme_sq_staging[off],
+                                        static_cast<int>(chunk * sizeof(nvme::Command)));
+                            SM2GM_ASYNC(sm_status, b.results + off,
+                                        static_cast<int>(chunk * sizeof(IoStatus)));
+                            mfence();
+                        }
+                        sync_cluster();
+                    }
+                }
+            }
+
+            if (lane == 0 && !sm_bad) {
+                const uint32_t first_sq = min_u32(wave, ctx.nvme.depth - ctx.state.nvme.sq_tail);
+                const uint32_t tail = nvme::ring_advance(ctx.state.nvme.sq_tail, wave, ctx.nvme.depth);
+                uint32_t db_val = tail;
+                mfence_lm();
+                LM2GM_ASYNC(&db_val, &ctx.local.storage->sq_doorbell_value, sizeof(db_val));
+
+                const uint64_t sq_rdma_base =
+                    ctx.local.storage_rdma_addr + offsetof(LocalStorage, nvme_sq_staging);
+                post_rdma_wqe(ctx, wqeb, true, ctx.reg.sq,
+                              static_cast<uint64_t>(ctx.state.nvme.sq_tail) * 64ull, sq_rdma_base,
+                              ctx.local.lkey, first_sq * 64u, false, false);
+                if (wave > first_sq) {
+                    post_rdma_wqe(ctx, wqeb, true, ctx.reg.sq, 0ull,
+                                  sq_rdma_base + static_cast<uint64_t>(first_sq) * 64ull,
+                                  ctx.local.lkey, (wave - first_sq) * 64u, false, false);
+                }
+                const uint32_t last_off =
+                    ((ctx.state.nvme.sq_tail + wave - 1u) % ctx.nvme.depth) * 64u;
+                post_rdma_wqe(ctx, wqeb, false, ctx.reg.sq, last_off, ctx.qp.ordering_scratch_rdma_addr,
+                              ctx.qp.ordering_scratch_lkey, sizeof(uint64_t), false, false);
+                const uint64_t sqdb_rdma =
+                    ctx.local.storage_rdma_addr + offsetof(LocalStorage, sq_doorbell_value);
+                post_rdma_wqe(ctx, wqeb, true, ctx.reg.sqdb, 0ull, sqdb_rdma, ctx.local.lkey, 4u, false,
+                              true);
+
+                ctx.state.nvme.next_cid = advance_cid_fast(sm_desc.base_cid, wave);
+                ctx.state.nvme.sq_tail = tail;
+                ctx.state.submit.count = wave;
+                ctx.state.submit.base_cid = sm_desc.base_cid;
+                ctx.state.submit.op = op;
+                ctx.state.submit.start_cycles = static_cast<uint64_t>(get_clock64());
+                ctx.state.submit.timeout_cycles = ns_to_cycles(ctx.timeout_ns);
+                ctx.stats.nvme_submitted += wave;
+                ctx.stats.sq_doorbells += 1u;
+                ctx.stats.batches += 1u;
+                issued = wave;
+
+                const uint32_t limit = min_u32(count, b.requests.capacity);
+                if (issued == limit) {
+                    ring_sq_doorbell_and_store_ctx(ctx, wqeb);
+                    ctx_stored = true;
+                } else {
+                    ring_sq_doorbell(ctx, wqeb);
+                }
+            }
+        }
+
+        if (lane == 0 && !ctx_stored) {
+            const IoCode code = ctx.state.fault ? IoCode::TransportError : IoCode::NotCompleted;
+            const uint32_t limit = min_u32(count, b.requests.capacity);
+            for (uint32_t off = issued; off < limit; off += kSmTile) {
+                const uint32_t chunk = min_u32(kSmTile, limit - off);
+                for (uint32_t i = 0; i < chunk; ++i)
+                    sm_status[i] = {code, 0, 0, 0};
+                mfence_sm();
+                SM2GM(sm_status, b.results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+            }
+            store_link_ctx(ctx);
+        }
+        sync_cluster();
+    }
+#else
+    (void)batches;
+    (void)num_batches;
+    (void)op_raw;
+#endif
+}
+
+#if defined(__XPU_ARCH__)
+template <bool Pipelined>
+static __device__ inline void finish_batches_1w_impl(__global_ptr__ const IoBatch* batches,
+                                                     uint32_t num_batches) {
+    // Cooperative kernel with one worker per link.
+    auto* sm = reinterpret_cast<__shared_ptr__ SmFinish1wLayout*>(g_sm_raw);
+    __shared_ptr__ IoRequest* sm_reqs = sm->reqs;
+    __shared_ptr__ uint64_t* sm_dma = sm->dma;
+    __shared_ptr__ nvme::Completion* sm_cqe = sm->cqe;
+    __shared_ptr__ IoStatus* sm_tile64 = sm->status;
+    __shared_ptr__ Mlx5WqeSeg16* sm_wqes = sm->wqes;
+    __shared_ptr__ uint32_t& sm_cmd = sm->cmd;
+    __shared_ptr__ uint32_t& sm_contig = sm->contig;
+    __shared_ptr__ FinishInitDesc& sm_init = sm->init;
+    __shared_ptr__ ParSglDesc& sm_par = sm->par;
+    __shared_ptr__ ParCqDesc& sm_cq = sm->cq;
+    const uint32_t lane = static_cast<uint32_t>(core_id());
+    const uint32_t cid = static_cast<uint32_t>(cluster_id());
+    const uint32_t nclusters = static_cast<uint32_t>(cluster_num());
+
+    for (uint32_t bidx = cid; bidx < num_batches; bidx += nclusters) {
+        if (lane != 0u) {
+            // Cooperative helper loop for lanes 1..63 (strictly 1-to-1 paired sync_cluster with lane 0).
+            for (;;) {
+                sync_cluster();
+                const uint32_t cmd = sm_cmd;
+                if (cmd == 0u)
+                    break;
+                if (cmd == 1u) {
+                    const ParSglDesc d = sm_par;
+                    parallel_fill_sgl_wqes<64u>(lane, sm_reqs, sm_wqes, d);
+                } else if (cmd == 2u) {
+                    const uint32_t w = sm_init.wave;
+                    for (uint32_t i = lane; i < w; i += 64u)
+                        write_sm_status(sm_tile64[i], IoCode::Success);
+                } else if (cmd == 3u) {
+                    const FinishInitDesc id = sm_init;
+                    if (id.init_status) {
+                        for (uint32_t i = lane; i < id.wave; i += 64u)
+                            write_sm_status(sm_tile64[i], IoCode::Pending);
+                    }
+                    if (id.check_contig) {
+                        for (uint32_t i = lane; i < id.wave; i += 64u) {
+                            const IoRequest ri = sm_reqs[i];
+                            if (ri.lkey != id.lkey0 ||
+                                reinterpret_cast<uint64_t>(ri.address) !=
+                                    id.addr0 + static_cast<uint64_t>(i) * id.blk_bytes)
+                                sm_contig = 0u;
+                        }
+                    }
+                } else if (cmd == 4u) {
+                    const ParCqDesc d = sm_cq;
+                    parallel_check_cq<64u>(lane, sm_cqe, sm_tile64, d, &sm_contig);
+                }
+                mfence_sm();
+                sync_cluster();
+            }
+            continue;
+        }
+
+        IoBatch b;
+        GM2LM(batches + bidx, &b, sizeof(b));
+        auto* gm_link = static_cast<__global_ptr__ DeviceLink*>(b.link);
+        LinkContext ctx;
+        uint32_t total = 0;
+        load_link_ctx_and_count(gm_link, b.requests.count, ctx, total);
+
+        SubmitState wave = ctx.state.submit;
+        if (wave.count) {
+            WqeBatcher wqeb{};
+            wqeb.init(sm_wqes, kIssueWqeCap, ctx.state.nic.sq_pi);
+
+            total = min_u32(total, b.requests.capacity);
+            if (wave.count > total)
+                wave.count = total;
+
+            uint32_t first = 0;
+            bool ctx_stored = false;
+            for (;;) {
+                auto* results = b.results + first;
+                const bool is_last_wave = (first + wave.count >= total);
+                const WaveResult status = finish_wave<Pipelined, 64u>(
+                    ctx, wqeb, wave, b.requests.items + first, results, sm_reqs, sm_cqe, sm_tile64,
+                    sm_wqes, &sm_cmd, &sm_contig, &sm_init, &sm_par, &sm_cq, 0xFFFFu, num_batches,
+                    is_last_wave, ctx_stored);
+                if (status == WaveResult::TransportError) {
+                    ctx.state.fault = 1;
+                    ctx.stats.failures += 1;
+                    ctx_stored = false;
+                    for (uint32_t off = 0; off < wave.count; off += kSmTile) {
+                        const uint32_t chunk = min_u32(kSmTile, wave.count - off);
+                        GM2SM(results + off, sm_tile64, static_cast<int>(chunk * sizeof(IoStatus)));
+                        for (uint32_t i = 0; i < chunk; ++i) {
+                            if (sm_tile64[i].code == IoCode::Pending)
+                                write_sm_status(sm_tile64[i], IoCode::TransportError);
+                        }
+                        mfence_sm();
+                        SM2GM(sm_tile64, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                    }
+                }
+                first += wave.count;
+                if (status != WaveResult::Success || first >= total)
+                    break;
+                ctx_stored = false;
+                const uint32_t next = nvme::wave_size(total - first, ctx.nvme.depth);
+                if (!submit_wave_core0(ctx, wqeb, wave.op, b.requests.items + first, next,
+                                       b.results + first, sm_reqs, sm_dma,
+                                       static_cast<__shared_ptr__ void*>(sm_tile64))) {
+                    if (ctx.state.fault) {
+                        for (uint32_t off = first; off < total; off += kSmTile) {
+                            const uint32_t chunk = min_u32(kSmTile, total - off);
+                            for (uint32_t i = 0; i < chunk; ++i)
+                                write_sm_status(sm_tile64[i], IoCode::TransportError);
+                            mfence_sm();
+                            SM2GM(sm_tile64, b.results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                        }
+                    }
+                    break;
+                }
+                wave = ctx.state.submit;
+            }
+            if (!ctx_stored) {
+                ctx.state.submit.count = 0;
+                store_link_ctx(ctx);
+            }
+        }
+        // Release helper lanes 1..63 for this batch.
+        sm_cmd = 0u;
+        mfence_sm();
+        sync_cluster();
+    }
+}
+
+// Cooperative kernel with multiple workers per cluster. Workers use
+// independent synchronization and regions of the shared arena.
+template <bool Pipelined>
+static __device__ inline void finish_batches_2w_impl(__global_ptr__ const IoBatch* batches,
+                                                     uint32_t num_batches) {
+    const uint32_t raw_core = static_cast<uint32_t>(core_id());
+    const uint32_t gid = raw_core & 15u;
+    const uint32_t slot_in_grp = raw_core >> 4;
+    const uint32_t wid = (gid < 8u) ? 0u : 1u;
+    const uint32_t gmask = (wid == 0u) ? 0x00FFu : 0xFF00u;
+    const uint32_t lane = (slot_in_grp << 3) | (gid & 7u);
+
+    auto* sm = reinterpret_cast<__shared_ptr__ SmFinish2wLayout*>(g_sm_raw);
+    __shared_ptr__ IoRequest* sm_reqs = sm->reqs[wid];
+    __shared_ptr__ uint64_t* sm_dma = sm->dma[wid];
+    __shared_ptr__ nvme::Completion* sm_cqe = sm->cqe[wid];
+    __shared_ptr__ IoStatus* sm_tile64 = sm->status[wid];
+    __shared_ptr__ Mlx5WqeSeg16* sm_wqes = sm->wqes[wid];
+    __shared_ptr__ uint32_t* sm_cmd = &sm->cmd[wid];
+    __shared_ptr__ uint32_t* sm_contig = &sm->contig[wid];
+    __shared_ptr__ FinishInitDesc* sm_init = &sm->init[wid];
+    __shared_ptr__ ParSglDesc* sm_par = &sm->par[wid];
+    __shared_ptr__ ParCqDesc* sm_cq = &sm->cq[wid];
+
+    const uint32_t cid = static_cast<uint32_t>(cluster_id());
+    const uint32_t nclusters = static_cast<uint32_t>(cluster_num());
+    const uint32_t worker_idx = cid * 2u + wid;
+    const uint32_t total_workers = nclusters * 2u;
+
+    for (uint32_t bidx = worker_idx; bidx < num_batches; bidx += total_workers) {
+        if (lane != 0u) {
+            for (;;) {
+                sync_group(gmask);
+                const uint32_t cmd = *sm_cmd;
+                if (cmd == 0u)
+                    break;
+                if (cmd == 1u) {
+                    const ParSglDesc d = *sm_par;
+                    parallel_fill_sgl_wqes<32u>(lane, sm_reqs, sm_wqes, d);
+                } else if (cmd == 2u) {
+                    const uint32_t w = sm_init->wave;
+                    for (uint32_t i = lane; i < w; i += 32u)
+                        write_sm_status(sm_tile64[i], IoCode::Success);
+                } else if (cmd == 3u) {
+                    const FinishInitDesc id = *sm_init;
+                    if (id.init_status) {
+                        for (uint32_t i = lane; i < id.wave; i += 32u)
+                            write_sm_status(sm_tile64[i], IoCode::Pending);
+                    }
+                    if (id.check_contig) {
+                        for (uint32_t i = lane; i < id.wave; i += 32u) {
+                            const IoRequest ri = sm_reqs[i];
+                            if (ri.lkey != id.lkey0 ||
+                                reinterpret_cast<uint64_t>(ri.address) !=
+                                    id.addr0 + static_cast<uint64_t>(i) * id.blk_bytes)
+                                *sm_contig = 0u;
+                        }
+                    }
+                } else if (cmd == 4u) {
+                    const ParCqDesc d = *sm_cq;
+                    parallel_check_cq<32u>(lane, sm_cqe, sm_tile64, d, sm_contig);
+                }
+                mfence_sm();
+                sync_group(gmask);
+            }
+            continue;
+        }
+
+        IoBatch b;
+        GM2LM(batches + bidx, &b, sizeof(b));
+        auto* gm_link = static_cast<__global_ptr__ DeviceLink*>(b.link);
+        LinkContext ctx;
+        uint32_t total = 0;
+        load_link_ctx_and_count(gm_link, b.requests.count, ctx, total);
+
+        SubmitState wave = ctx.state.submit;
+        if (wave.count) {
+            WqeBatcher wqeb{};
+            wqeb.init(sm_wqes, kIssueWqeCap, ctx.state.nic.sq_pi);
+
+            total = min_u32(total, b.requests.capacity);
+            if (wave.count > total)
+                wave.count = total;
+
+            uint32_t first = 0;
+            bool ctx_stored = false;
+            for (;;) {
+                auto* results = b.results + first;
+                const bool is_last_wave = (first + wave.count >= total);
+                const WaveResult status = finish_wave<Pipelined, 32u>(
+                    ctx, wqeb, wave, b.requests.items + first, results, sm_reqs, sm_cqe, sm_tile64,
+                    sm_wqes, sm_cmd, sm_contig, sm_init, sm_par, sm_cq, gmask, num_batches,
+                    is_last_wave, ctx_stored);
+                if (status == WaveResult::TransportError) {
+                    ctx.state.fault = 1;
+                    ctx.stats.failures += 1;
+                    ctx_stored = false;
+                    for (uint32_t off = 0; off < wave.count; off += kSmTile) {
+                        const uint32_t chunk = min_u32(kSmTile, wave.count - off);
+                        GM2SM(results + off, sm_tile64, static_cast<int>(chunk * sizeof(IoStatus)));
+                        for (uint32_t i = 0; i < chunk; ++i) {
+                            if (sm_tile64[i].code == IoCode::Pending)
+                                write_sm_status(sm_tile64[i], IoCode::TransportError);
+                        }
+                        mfence_sm();
+                        SM2GM(sm_tile64, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                    }
+                }
+                first += wave.count;
+                if (status != WaveResult::Success || first >= total)
+                    break;
+                ctx_stored = false;
+                const uint32_t next = nvme::wave_size(total - first, ctx.nvme.depth);
+                if (!submit_wave_core0(ctx, wqeb, wave.op, b.requests.items + first, next,
+                                       b.results + first, sm_reqs, sm_dma,
+                                       static_cast<__shared_ptr__ void*>(sm_tile64))) {
+                    if (ctx.state.fault) {
+                        for (uint32_t off = first; off < total; off += kSmTile) {
+                            const uint32_t chunk = min_u32(kSmTile, total - off);
+                            for (uint32_t i = 0; i < chunk; ++i)
+                                write_sm_status(sm_tile64[i], IoCode::TransportError);
+                            mfence_sm();
+                            SM2GM(sm_tile64, b.results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                        }
+                    }
+                    break;
+                }
+                wave = ctx.state.submit;
+            }
+            if (!ctx_stored) {
+                ctx.state.submit.count = 0;
+                store_link_ctx(ctx);
+            }
+        }
+        *sm_cmd = 0u;
+        mfence_sm();
+        sync_group(gmask);
+    }
+}
+
+template <bool Pipelined>
+static __device__ inline void finish_batches_impl(__global_ptr__ const IoBatch* batches,
+                                                  uint32_t num_batches,
+                                                  uint32_t workers_per_cluster) {
+    // Each worker owns one region of the shared arena.
+    const uint32_t raw_core = static_cast<uint32_t>(core_id());
+    uint32_t wid = kFinishWorkersPerCluster;
+    if (raw_core == 0u)
+        wid = 0u;
+    else if (raw_core == 8u)
+        wid = 1u;
+    else if (raw_core == 4u)
+        wid = 2u;
+    else if (raw_core == 12u)
+        wid = 3u;
+    if (wid >= workers_per_cluster || wid >= kFinishWorkersPerCluster)
+        return;
+
+    auto* sm = reinterpret_cast<__shared_ptr__ SmFinish4wLayout*>(g_sm_raw);
+    __shared_ptr__ IoRequest* sm_reqs = sm->reqs[wid];
+    __shared_ptr__ uint64_t* sm_dma = sm->dma[wid];
+    __shared_ptr__ nvme::Completion* sm_cqe = sm->cqe[wid];
+    __shared_ptr__ IoStatus* sm_status = sm->status[wid];
+    __shared_ptr__ void* sm_tile64 = static_cast<__shared_ptr__ void*>(sm->status[wid]);
+    __shared_ptr__ Mlx5WqeSeg16* sm_wqes = sm->wqes[wid];
+
+    const uint32_t cid = static_cast<uint32_t>(cluster_id());
+    const uint32_t nclusters = static_cast<uint32_t>(cluster_num());
+    const uint32_t worker_idx = cid * workers_per_cluster + wid;
+    const uint32_t total_workers = nclusters * workers_per_cluster;
+
+    for (uint32_t bidx = worker_idx; bidx < num_batches; bidx += total_workers) {
+        IoBatch b;
+        GM2LM(batches + bidx, &b, sizeof(b));
+        auto* gm_link = static_cast<__global_ptr__ DeviceLink*>(b.link);
+        LinkContext ctx;
+        uint32_t total = 0;
+        load_link_ctx_and_count(gm_link, b.requests.count, ctx, total);
+
+        SubmitState wave = ctx.state.submit;
+        if (!wave.count)
+            continue;
+
+        WqeBatcher wqeb{};
+        wqeb.init(sm_wqes, kFinishWqeCap, ctx.state.nic.sq_pi);
+
+        total = min_u32(total, b.requests.capacity);
+        if (wave.count > total)
+            wave.count = total;
+
+        uint32_t first = 0;
+        bool ctx_stored = false;
+        for (;;) {
+            auto* results = b.results + first;
+            const bool is_last_wave = (first + wave.count >= total);
+            const WaveResult status = finish_wave<Pipelined, 1u>(
+                ctx, wqeb, wave, b.requests.items + first, results, sm_reqs, sm_cqe, sm_status,
+                sm_wqes, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, num_batches, is_last_wave,
+                ctx_stored);
+            if (status == WaveResult::TransportError) {
+                ctx.state.fault = 1;
+                ctx.stats.failures += 1;
+                ctx_stored = false;
+                for (uint32_t off = 0; off < wave.count; off += kSmTile) {
+                    const uint32_t chunk = min_u32(kSmTile, wave.count - off);
+                    GM2SM(results + off, sm_status, static_cast<int>(chunk * sizeof(IoStatus)));
+                    for (uint32_t i = 0; i < chunk; ++i) {
+                        if (sm_status[i].code == IoCode::Pending)
+                            write_sm_status(sm_status[i], IoCode::TransportError);
+                    }
+                    mfence_sm();
+                    SM2GM(sm_status, results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                }
+            }
+            first += wave.count;
+            if (status != WaveResult::Success || first >= total)
+                break;
+            ctx_stored = false;
+            const uint32_t next = nvme::wave_size(total - first, ctx.nvme.depth);
+            if (!submit_wave_core0(ctx, wqeb, wave.op, b.requests.items + first, next, b.results + first,
+                                   sm_reqs, sm_dma, sm_tile64)) {
+                if (ctx.state.fault) {
+                    for (uint32_t off = first; off < total; off += kSmTile) {
+                        const uint32_t chunk = min_u32(kSmTile, total - off);
+                        for (uint32_t i = 0; i < chunk; ++i)
+                            write_sm_status(sm_status[i], IoCode::TransportError);
+                        mfence_sm();
+                        SM2GM(sm_status, b.results + off, static_cast<int>(chunk * sizeof(IoStatus)));
+                    }
+                }
+                break;
+            }
+            wave = ctx.state.submit;
+        }
+        if (!ctx_stored) {
+            ctx.state.submit.count = 0;
+            store_link_ctx(ctx);
+        }
+    }
+}
+#endif
+
+__global__ void mflashkv_kunlunxin_finish_1w_fused(const IoBatch* batches, uint32_t num_batches) {
+#if defined(__XPU_ARCH__)
+    finish_batches_1w_impl<false>(batches, num_batches);
+#else
+    (void)batches;
+    (void)num_batches;
+#endif
+}
+
+__global__ void mflashkv_kunlunxin_finish_1w_pipelined(const IoBatch* batches, uint32_t num_batches) {
+#if defined(__XPU_ARCH__)
+    finish_batches_1w_impl<true>(batches, num_batches);
+#else
+    (void)batches;
+    (void)num_batches;
+#endif
+}
+
+__global__ void mflashkv_kunlunxin_finish_2w_fused(const IoBatch* batches, uint32_t num_batches) {
+#if defined(__XPU_ARCH__)
+    finish_batches_2w_impl<false>(batches, num_batches);
+#else
+    (void)batches;
+    (void)num_batches;
+#endif
+}
+
+__global__ void mflashkv_kunlunxin_finish_2w_pipelined(const IoBatch* batches, uint32_t num_batches) {
+#if defined(__XPU_ARCH__)
+    finish_batches_2w_impl<true>(batches, num_batches);
+#else
+    (void)batches;
+    (void)num_batches;
+#endif
+}
+
+__global__ void mflashkv_kunlunxin_finish_fused(const IoBatch* batches, uint32_t num_batches,
+                                          uint32_t workers_per_cluster) {
+#if defined(__XPU_ARCH__)
+    finish_batches_impl<false>(batches, num_batches, workers_per_cluster);
+#else
+    (void)batches;
+    (void)num_batches;
+    (void)workers_per_cluster;
+#endif
+}
+
+__global__ void mflashkv_kunlunxin_finish_pipelined(const IoBatch* batches, uint32_t num_batches,
+                                              uint32_t workers_per_cluster) {
+#if defined(__XPU_ARCH__)
+    finish_batches_impl<true>(batches, num_batches, workers_per_cluster);
+#else
+    (void)batches;
+    (void)num_batches;
+    (void)workers_per_cluster;
+#endif
+}
+
+#if !defined(__XPU_ARCH__)
+static inline int launch_status() {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess)
+        return 0;
+    if (e == cudaErrorStreamCaptureUnsupported || e == cudaErrorStreamCaptureInvalidated)
+        return -ECANCELED;
+    if (e == cudaErrorInvalidValue || e == cudaErrorInvalidResourceHandle)
+        return -EINVAL;
+    return -EIO;
+}
+#endif
+
+} // namespace detail
+
+int submit_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Operation op) {
+#if !defined(__XPU_ARCH__)
+    if (!n)
+        return 0;
+    if (!batches || (op != Operation::Read && op != Operation::Write))
+        return -EINVAL;
+    const int clusters = static_cast<int>(n < 12u ? n : 12u);
+    XPUStream xstream = reinterpret_cast<XPUStream>(stream);
+    detail::mflashkv_kunlunxin_issue<<<clusters, 64, xstream>>>(batches, n, static_cast<uint32_t>(op));
+    return detail::launch_status();
+#else
+    (void)batches;
+    (void)n;
+    (void)stream;
+    (void)op;
+    return 0;
+#endif
+}
+
+int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, ReadPolicy policy) {
+#if !defined(__XPU_ARCH__)
+    if (!n)
+        return 0;
+    if (!batches)
+        return -EINVAL;
+    // Assign workers to clusters and their corresponding DMA engines.
+    uint32_t workers = 1u;
+    uint32_t clusters = n;
+    if (n > 4u && n <= 16u) {
+        workers = 2u;
+        clusters = (n + 1u) / 2u;
+    } else if (n > 16u) {
+        clusters = 12u;
+        workers = (n + 11u) / 12u;
+        if (workers > 4u)
+            workers = 4u;
+    }
+    XPUStream xstream = reinterpret_cast<XPUStream>(stream);
+    switch (policy) {
+    case ReadPolicy::Fused:
+        if (workers == 1u)
+            detail::mflashkv_kunlunxin_finish_1w_fused<<<static_cast<int>(clusters), 64, xstream>>>(batches, n);
+        else if (workers == 2u)
+            detail::mflashkv_kunlunxin_finish_2w_fused<<<static_cast<int>(clusters), 64, xstream>>>(batches, n);
+        else
+            detail::mflashkv_kunlunxin_finish_fused<<<static_cast<int>(clusters), 64, xstream>>>(batches, n, workers);
+        break;
+    case ReadPolicy::Pipelined:
+        if (workers == 1u)
+            detail::mflashkv_kunlunxin_finish_1w_pipelined<<<static_cast<int>(clusters), 64, xstream>>>(batches, n);
+        else if (workers == 2u)
+            detail::mflashkv_kunlunxin_finish_2w_pipelined<<<static_cast<int>(clusters), 64, xstream>>>(batches, n);
+        else
+            detail::mflashkv_kunlunxin_finish_pipelined<<<static_cast<int>(clusters), 64, xstream>>>(batches, n, workers);
+        break;
+    default:
+        return -EINVAL;
+    }
+    return detail::launch_status();
+#else
+    (void)batches;
+    (void)n;
+    (void)stream;
+    (void)policy;
+    return 0;
+#endif
+}
+
+} // namespace mflashkv::kunlunxin

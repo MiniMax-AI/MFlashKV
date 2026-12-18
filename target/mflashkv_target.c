@@ -36,7 +36,7 @@
 #include "nvme_qos.h"
 
 #define DEPTH 16
-#define KT_DATA_CHUNKS (MFLASHKV_DATA_BYTES / MFLASHKV_DATA_CHUNK_BYTES)
+#define KT_DATA_CHUNKS (MFLASHKV_MAX_DATA_BYTES / MFLASHKV_DATA_CHUNK_BYTES)
 static char *bdfs[MFLASHKV_MAX_TARGETS],*serials[MFLASHKV_MAX_TARGETS];
 static unsigned int nbdfs,nserials;
 module_param_array(bdfs,charp,&nbdfs,0400);
@@ -68,7 +68,7 @@ static unsigned int port=1,path_mtu,traffic_class;
 module_param(port,uint,0400);
 module_param(path_mtu,uint,0400);
 module_param(traffic_class,uint,0400);
-MODULE_PARM_DESC(path_mtu,"RoCE path MTU limit in bytes; 0 uses the port active MTU");
+MODULE_PARM_DESC(path_mtu,"RDMA path MTU limit in bytes; 0 uses the port active MTU");
 static unsigned int rd_atomic=16;
 module_param(rd_atomic,uint,0400);
 MODULE_PARM_DESC(rd_atomic,"Outstanding RDMA READ/ATOMIC per QP, responder and requester (1..16); the GPU side must use the same value");
@@ -76,7 +76,10 @@ MODULE_PARM_DESC(rd_atomic,"Outstanding RDMA READ/ATOMIC per QP, responder and r
 /* Runtime depths share one endpoint ABI. DRAM queues and payload pools
  * are sized by each QID's actual depth; HBM buffers keep the ABI maximum. */
 static unsigned int queue_depth=256;
+static unsigned int block_bytes=4096;
 static unsigned int queue_count=MFLASHKV_QPS;
+module_param(block_bytes,uint,0400);
+MODULE_PARM_DESC(block_bytes,"NVMe block and staging slot size in bytes: 4096 (default) or 8192 (2-page PRP2)");
 module_param(queue_count,uint,0400);
 MODULE_PARM_DESC(queue_count,"NVMe I/O queue pairs to create (1..160), default 160");
 static unsigned int queue_depths[MFLASHKV_QPS],nqueue_depths;
@@ -365,7 +368,7 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     for(j=0;j<queue_count;j++) {
         struct kt_target *q=&targets[index][j];
         q->ssd=t->ssd;q->bar=t->bar;
-        q->ep.abi=MFLASHKV_ABI;q->ep.qid=j+1;
+        q->ep.abi=MFLASHKV_ABI;q->ep.qid=j+1;q->ep.block_bytes=block_bytes;
         q->ep.depth=qid_depth(j);
         q->ep.buffer_slots=q->ep.depth;q->ep.nsid=1;
         q->ep.db_stride=t->ep.db_stride;q->ep.lba_bytes=t->ep.lba_bytes;q->ep.ns_blocks=t->ep.ns_blocks;
@@ -379,13 +382,13 @@ static int nvme_start(struct kt_target *t,unsigned int index)
             ret=alloc_dram(&t->ssd->dev,q->queue_bytes,0,&q->queues,&q->queues_dma);
             if(ret)return ret;
             q->sq_dma=q->queues_dma;q->cq_dma=q->queues_dma+sq_bytes;
-            q->pool_bytes=(size_t)q->ep.buffer_slots*4096;
+            q->pool_bytes=(size_t)q->ep.buffer_slots*block_bytes;
             for(c=0;(size_t)c*MFLASHKV_DATA_CHUNK_BYTES<q->pool_bytes;c++) {
                 const size_t bytes=chunk_bytes(q,c);
                 ret=alloc_dram(&t->ssd->dev,bytes,0xa5,&q->data[c],&q->data_dma[c]);
                 if(ret)return ret;
                 q->data_chunks++;
-                ret=mflashkv_append_dma_slots(q->ep.data_dma,&slots,MFLASHKV_DEPTH,q->data_dma[c],bytes);
+                ret=mflashkv_append_dma_slots_stride(q->ep.data_dma,&slots,MFLASHKV_DEPTH,q->data_dma[c],bytes,block_bytes);
                 if(ret)return ret;
             }
             ret=create_io_queues(t,q);if(ret)return ret;
@@ -550,22 +553,43 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
     struct kt_target *t;
     int ret=0;
     if(!capable(CAP_SYS_RAWIO))return -EPERM;
+    /* Reject old or unknown layouts before touching the caller's buffer. */
+    switch(cmd) {
+    case MFLASHKV_QUERY:
+    case MFLASHKV_STOP:
+        break;
 #ifdef MFLASHKV_TARGET_LOCAL
-    if(cmd==MFLASHKV_LOCAL_SET_HBM)return local_set_hbm(f,arg);
-#ifndef MFLASHKV_TARGET_VERBS
-    if(cmd!=MFLASHKV_QUERY && cmd!=MFLASHKV_STOP &&
-       cmd!=MFLASHKV_LOCAL_QUERY && cmd!=MFLASHKV_LOCAL_CLAIM)return -EOPNOTSUPP;
+    case MFLASHKV_LOCAL_SET_HBM:
+        return local_set_hbm(f,arg);
+    case MFLASHKV_LOCAL_QUERY:
+    case MFLASHKV_LOCAL_CLAIM:
+        if(block_bytes!=4096U)return -EOPNOTSUPP;
+        break;
 #endif
-#elif defined(MFLASHKV_TARGET_URMA)
-    if(cmd==MFLASHKV_URMA_PREPARE)return urma_prepare_ioctl(arg);
-    if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT)return -EOPNOTSUPP;
+#ifdef MFLASHKV_TARGET_URMA
+    case MFLASHKV_URMA_PREPARE:
+        return urma_prepare_ioctl(arg);
 #endif
-    if(cmd==MFLASHKV_SET_HBM) {
+    case MFLASHKV_PREPARE:
+    case MFLASHKV_CONNECT:
+#ifdef MFLASHKV_TARGET_VERBS
+        break;
+#else
+        return -EOPNOTSUPP;
+#endif
+#if defined(MFLASHKV_TARGET_VERBS) || defined(MFLASHKV_TARGET_URMA)
+    case MFLASHKV_SET_HBM: {
         struct mflashkv_hbm_request request;
         if(copy_from_user(&request,(void __user*)arg,sizeof(request)))return -EFAULT;
         mutex_lock(&target_lock);
         ret=lifecycle==READY?set_hbm(f,&request):-ENODEV;
         mutex_unlock(&target_lock);return ret;
+    }
+#else
+    case MFLASHKV_SET_HBM:
+        return -EOPNOTSUPP;
+#endif
+    default: return -ENOTTY;
     }
     /* The endpoint includes all per-slot DMA addresses; keep it off the stack. */
     r=memdup_user((void __user*)arg,sizeof(*r));if(IS_ERR(r))return PTR_ERR(r);
@@ -663,14 +687,19 @@ static int __init target_init(void)
     int ret,stop_error=0;
     unsigned int i,j;
 #ifdef MFLASHKV_TARGET_URMA
-    if(hbm || nssd_hcas)return -EOPNOTSUPP;
+    if(hbm || nssd_hcas || block_bytes!=4096U)return -EOPNOTSUPP;
     {
         union ubcore_eid eid;
         if(!hca || !urma_eid || !in6_pton(urma_eid,-1,eid.raw,-1,NULL))return -EINVAL;
     }
 #elif defined(MFLASHKV_TARGET_VERBS)
-    if(gid_index < -1 || gid_index>255 || (hca || nssd_hcas)!=(gid_index>=0))return -EINVAL;
+    if(gid_index < -1 || gid_index>255 || (!(hca || nssd_hcas) && gid_index>=0))return -EINVAL;
+    if(!hca && !nssd_hcas && block_bytes!=4096U)return -EOPNOTSUPP;
+#elif defined(MFLASHKV_TARGET_LOCAL)
+    if(block_bytes!=4096U)return -EOPNOTSUPP;
 #endif
+    if(!mflashkv_valid_block_bytes(block_bytes))return -EINVAL;
+    if(hbm && block_bytes!=4096U)return -EOPNOTSUPP;
     if(!queue_count || queue_count>MFLASHKV_QPS || nqueue_depths>queue_count)return -EINVAL;
     if(!nbdfs || nbdfs!=nserials)return -EINVAL;
     for(i=0;i<nvendor_ids;i++)if(!vendor_ids[i] || vendor_ids[i]>0xfffe)return -EINVAL;

@@ -39,7 +39,7 @@ inline constexpr uint8_t kRead = 0x02;
 inline constexpr uint16_t kForceUnitAccess = 1u << 14;
 // NVMe Base advises against CID 0xffff and some controllers reject it.
 // All backends allocate from [0, 65534] and use the same wrap arithmetic.
-#if defined(__CUDACC__) || defined(__MUSACC__)
+#if defined(__CUDACC__) || defined(__MUSACC__) || defined(__xpu__)
 #define MFLASH_NVME_FN __host__ __device__
 #elif defined(__CCE_AICORE__)
 #define MFLASH_NVME_FN __aicore__
@@ -67,17 +67,19 @@ MFLASH_NVME_FN inline uint32_t ring_advance(uint32_t position, uint32_t count, u
 }
 
 // The caller supplies a zero-initialized command or a previously filled R/W slot.
+// For 4 KiB transfers prp2 is 0; for 8 KiB (2-page) transfers pass prp2 = second page DMA address.
 MFLASH_NVME_FN inline void fill_rw(
 #if defined(__CCE_AICORE__)
     __gm__
 #endif
     Command& cmd, uint8_t opcode, uint16_t cid, uint32_t nsid, uint64_t dma,
-    uint64_t block, uint32_t lbas)
+    uint64_t block, uint32_t lbas, uint64_t prp2 = 0)
 {
     cmd.opcode = opcode;
     cmd.cid = cid;
     cmd.nsid = nsid;
     cmd.prp1 = dma;
+    cmd.prp2 = prp2;
     cmd.slba = block * lbas;
     cmd.nlb = uint16_t(lbas - 1);
     cmd.control = opcode == kWrite ? kForceUnitAccess : 0;

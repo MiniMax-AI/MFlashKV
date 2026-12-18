@@ -1,7 +1,7 @@
 #pragma once
 #include "target_uapi.h"
 
-#define MFLASHKV_URMA_ABI 1
+#define MFLASHKV_URMA_ABI 2
 #define MFLASHKV_URMA_DATA_CHUNKS (MFLASHKV_DATA_BYTES / MFLASHKV_DATA_CHUNK_BYTES)
 enum mflashkv_urma_region_id {
     MFLASHKV_URMA_SQ, MFLASHKV_URMA_CQ, MFLASHKV_URMA_SQDB,
@@ -28,4 +28,4 @@ struct mflashkv_urma_request {
     __u32 index, qid, state, registered_segments;
     struct mflashkv_urma_endpoint endpoint;
 };
-#define MFLASHKV_URMA_PREPARE _IOC(_IOC_READ | _IOC_WRITE, 'G', 6, 0)
+#define MFLASHKV_URMA_PREPARE _IOC(_IOC_READ | _IOC_WRITE, 'G', 0x16, 0)

@@ -150,6 +150,8 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         claim.target.qid = o.qid;
         if (ioctl(r->target_fd, MFLASHKV_LOCAL_QUERY, &claim))
             throw -errno;
+        if (claim.target.endpoint.block_bytes && claim.target.endpoint.block_bytes != kBlockBytes)
+            throw -ENOTSUP;
         DeviceLink initial{};
         initial.transport = LinkTransport::Local;
         initial.timeout_ns = o.timeout_ns;

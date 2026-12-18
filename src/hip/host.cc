@@ -125,6 +125,8 @@ static bool valid_region(const mflashkv_region& r, uint64_t minimum) {
 }
 static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
     const auto& e = options.endpoint;
+    if (mflashkv_endpoint_block_bytes(&e) != kBlockBytes)
+        return -EINVAL;
     if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.qid ||
         e.qid > MFLASHKV_QPS || !e.nsid || !valid_queue_depth(e.depth) || e.buffer_slots != e.depth ||
         (e.lba_bytes != 512 && e.lba_bytes != 1024 && e.lba_bytes != 2048 && e.lba_bytes != 4096) ||
@@ -357,6 +359,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
     link->device = r->device;
     *peer = {};
     peer->abi = MFLASHKV_ABI;
+    peer->block_bytes = kBlockBytes;
     peer->path_mtu = c->active_mtu;
     peer->qid = options.endpoint.qid;
     peer->qpn = r->self.qpn;
