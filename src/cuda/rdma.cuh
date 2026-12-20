@@ -4,6 +4,7 @@
 #include "mflashkv/batch.hpp"
 #include <doca_gpunetio_dev_verbs_qp.cuh>
 #include <doca_gpunetio_dev_verbs_cq.cuh>
+#include <doca_version.h>
 #include <cerrno>
 
 namespace mflashkv::cuda::detail {
@@ -131,9 +132,15 @@ __device__ inline uint32_t prepare_sgl(const Lanes& L, DeviceLink* q, uint64_t p
 // Before Hopper, DOCA compares the WQE counter with the CQ consumer index.
 // Selective signaling makes them diverge. Poll the owner bit on our dedicated
 // host-mapped 64-byte CQ instead.
+// DOCA 3.5 renamed the CQ form of poll_one_cq_at to poll_one_cq_device_at (poll_one_cq_at
+// now takes a QP), and its CQE error printer takes doca_gpu_dev_verbs_cqe64.
+#define MFLASHKV_DOCA_3_5 (DOCA_VERSION_MAJOR > 3 || (DOCA_VERSION_MAJOR == 3 && DOCA_VERSION_MINOR >= 5))
 __device__ inline int poll_one_cq(struct doca_gpu_dev_verbs_cq* cq) {
     const uint64_t cons_index = cq->cqe_ci;
-#if __CUDA_ARCH__ >= 900
+#if __CUDA_ARCH__ >= 900 && MFLASHKV_DOCA_3_5
+    return doca_gpu_dev_verbs_poll_one_cq_device_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(
+        cq, cons_index);
+#elif __CUDA_ARCH__ >= 900
     return doca_gpu_dev_verbs_poll_one_cq_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(cq, cons_index);
 #else
     uint8_t* cqe = (uint8_t*)__ldg((uintptr_t*)&cq->cqe_daddr);
@@ -147,7 +154,11 @@ __device__ inline int poll_one_cq(struct doca_gpu_dev_verbs_cq* cq) {
     const uint8_t opcode = opown >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
     if (opcode == MLX5_CQE_REQ_ERR) {
 #if DOCA_GPUNETIO_VERBS_ENABLE_DEBUG == 1
+#if MFLASHKV_DOCA_3_5
+        doca_gpu_dev_verbs_cq_print_cqe_err((struct doca_gpu_dev_verbs_cqe64*)cqe64);
+#else
         doca_gpu_dev_verbs_cq_print_cqe_err(cqe64);
+#endif
 #endif
         return -EIO;
     }

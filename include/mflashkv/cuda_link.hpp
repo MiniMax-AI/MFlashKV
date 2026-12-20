@@ -70,6 +70,7 @@ struct RemoteMemory {
 struct NicPeer {
     uint32_t qpn = 0;
     uint8_t gid[16]{};
+    uint32_t lid = 0; // InfiniBand port LID, zero on RoCE
 };
 
 struct LinkLocalDevice {

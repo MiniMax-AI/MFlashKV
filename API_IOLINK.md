@@ -38,9 +38,9 @@ mflashkv::IoBatch batch{link.device, {d_items, d_count, capacity}, d_results};
 
 Recompile CUDA callers when upgrading to local SSD support. The host and device link descriptors have grown.
 
-### RoCE connection and memory
+### RoCE and InfiniBand connection and memory
 
-1. Call `cuda::create_context` with the initiator GPU, local HCA and RoCEv2 GID index. The context owns the protection domain. Serialize its host operations.
+1. Call `cuda::create_context` with the initiator GPU, local HCA and RoCEv2 GID index. On an InfiniBand HCA, the link uses the port LID and exchanges it in the endpoint instead of routing by GID; the target must be an InfiniBand port in the same subnet. The context owns the protection domain. Serialize its host operations.
 2. Import the target QID with `cuda::prepare_link`, exchange the local peer with the SSD host, then call `cuda::activate_link` after the target acknowledges connection. Each link owns one local RC queue pair and one remote NVMe queue pair. The exported depth can be smaller than the build-time maximum.
 3. Call `cuda::register_buffer` for each caller-owned GPU allocation or range. Set each request's address and `lkey` from the registration that covers its full page. The context tracks the MR for cleanup. Only payload pages require NIC registration. Batch descriptors, counts and results may use any GPU-accessible memory.
 

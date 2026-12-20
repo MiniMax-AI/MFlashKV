@@ -112,6 +112,37 @@ static u32 target_state(struct kt_target *t)
     }
     return atomic_read(&t->faulted)?MFLASHKV_FAULTED:t->state;
 }
+/* ib_device_get_by_name is internal to ib_core and not exported by every kernel
+ * or OFED build. Registering a client calls its add hook for every existing RDMA
+ * device, so a short-lived client finds the mlx5 device by name instead. */
+static DEFINE_MUTEX(find_lock);
+static const char *find_name;
+static struct ib_device *find_result;
+static int find_add(struct ib_device *d)
+{
+    if(!find_result && d->ops.driver_id==RDMA_DRIVER_MLX5 && !strcmp(dev_name(&d->dev),find_name) &&
+       ib_device_try_get(d))
+        find_result=d;
+    return 0;
+}
+static void find_remove(struct ib_device *d,void *data) {}
+static struct ib_device *find_ib_device(const char *name)
+{
+    struct ib_client *c=kzalloc(sizeof(*c),GFP_KERNEL);
+    struct ib_device *d;
+    int ret;
+    if(!c)return ERR_PTR(-ENOMEM);
+    c->name="mflashkv_target_find";c->add=find_add;c->remove=find_remove;
+    mutex_lock(&find_lock);
+    find_name=name;find_result=NULL;
+    ret=ib_register_client(c);
+    if(!ret)ib_unregister_client(c);
+    d=find_result;
+    mutex_unlock(&find_lock);
+    kfree(c);
+    if(ret){if(d)ib_device_put(d);return ERR_PTR(ret);}
+    return d?d:ERR_PTR(-ENODEV);
+}
 static int transport_prepare(struct kt_target *t,const char *target_hca)
 {
     struct ib_qp_init_attr init={};
@@ -120,14 +151,20 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     union ib_gid gid;
     int ret;
     if(hbm && !t->hbm_buffer)return -ENODATA;
-    t->ibdev=ib_device_get_by_name(target_hca,RDMA_DRIVER_MLX5);
-    if(!t->ibdev)return -ENODEV;
+    t->ibdev=find_ib_device(target_hca);
+    if(IS_ERR(t->ibdev)){ret=PTR_ERR(t->ibdev);t->ibdev=NULL;return ret;}
     if(!dev_is_pci(t->ibdev->dma_device))return -EXDEV;
     ret=ib_query_port(t->ibdev,port,&port_attr);if(ret)return ret;
     t->ep.path_mtu=ib_mtu_enum_to_int(port_attr.active_mtu);
     if(path_mtu)t->ep.path_mtu=min(t->ep.path_mtu,path_mtu);
     ret=rdma_query_gid(t->ibdev,port,gid_index,&gid);if(ret)return ret;
     memcpy(t->ep.gid,gid.raw,16);
+    /* InfiniBand peers are addressed by LID within one subnet, RoCE peers by GID. */
+    t->ep.lid=0;
+    if(rdma_protocol_ib(t->ibdev,port)) {
+        if(!port_attr.lid)return -EADDRNOTAVAIL;
+        t->ep.lid=port_attr.lid;
+    }
     t->pd=ib_alloc_pd(t->ibdev,0);
     if(IS_ERR(t->pd)){ret=PTR_ERR(t->pd);t->pd=NULL;return ret;}
     t->cq=ib_alloc_cq(t->ibdev,t,32,0,IB_POLL_DIRECT);
@@ -210,12 +247,18 @@ static int transport_connect(struct kt_target *t,const struct mflashkv_endpoint 
     if(target_state(t)!=MFLASHKV_PREPARED)return -EIO;
     if(peer->abi!=MFLASHKV_ABI || peer->qid!=t->ep.qid || !peer->qpn || peer->qpn>0xffffff)return -EINVAL;
     if(!mflashkv_valid_path_mtu(peer->path_mtu) || peer->path_mtu>t->ep.path_mtu)return -EINVAL;
+    if(!t->ep.lid!=!peer->lid || peer->lid>0xffff)return -EINVAL;
     memcpy(gid.raw,peer->gid,16);
     a.qp_state=IB_QPS_RTR;a.path_mtu=ib_mtu_int_to_enum(peer->path_mtu);a.dest_qp_num=peer->qpn;
     a.max_dest_rd_atomic=rd_atomic<1?1:rd_atomic>16?16:rd_atomic;a.min_rnr_timer=12;
-    a.ah_attr.type=RDMA_AH_ATTR_TYPE_ROCE;a.ah_attr.port_num=port;
-    rdma_ah_set_grh(&a.ah_attr,&gid,0,gid_index,64,traffic_class);
-    ret=resolve_peer(t,&gid,&a.ah_attr);if(ret)goto fail;
+    if(t->ep.lid) {
+        a.ah_attr.type=RDMA_AH_ATTR_TYPE_IB;a.ah_attr.port_num=port;
+        rdma_ah_set_dlid(&a.ah_attr,peer->lid);rdma_ah_set_sl(&a.ah_attr,0);
+    }else {
+        a.ah_attr.type=RDMA_AH_ATTR_TYPE_ROCE;a.ah_attr.port_num=port;
+        rdma_ah_set_grh(&a.ah_attr,&gid,0,gid_index,64,traffic_class);
+        ret=resolve_peer(t,&gid,&a.ah_attr);if(ret)goto fail;
+    }
     ret=ib_modify_qp(t->qp,&a,IB_QP_STATE|IB_QP_AV|IB_QP_PATH_MTU|IB_QP_DEST_QPN|
         IB_QP_RQ_PSN|IB_QP_MAX_DEST_RD_ATOMIC|IB_QP_MIN_RNR_TIMER);
     if(ret)goto fail;
