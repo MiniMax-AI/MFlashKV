@@ -1,0 +1,100 @@
+syntax = "proto3";
+package kvcache.pm.v1;
+
+enum OpCode {
+  OP_UNSPECIFIED = 0;
+  OP_PING = 1;                   // Heartbeat and config_version reconciliation
+  OP_BATCH_ALLOC_EXTENTS = 2;    // Batch-allocate large extents; one RPC supports multiple sessions and allocation items
+  OP_ATTACH_SESSION = 3;         // After a Mode B failover, the client reports held extents to reattach ownership
+  OP_RELEASE_SESSION = 4;        // Explicitly release all extents held by a session
+  OP_CONFIG_PUSH = 100;          // Server -> Client one-way broadcast (frame header wire_id == 0)
+
+  // Internal RPC between Raft nodes (dedicated Raft port, reusing the 12B frame header and length-delimited codec with bincode payloads)
+  OP_RAFT_APPEND = 200;
+  OP_RAFT_VOTE = 201;
+  OP_RAFT_INSTALL_SNAPSHOT = 202;
+}
+
+message Status {
+  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER
+  string message = 2;
+  string leader_hint = 3; // Leader service address (host:port) when the status is NOT_LEADER
+}
+
+message PingReq {
+  uint64 req_id = 1;   // Request ID for cross-component debugging and auditing; if the client passes 0, a globally unique ID is generated automatically
+  string node_id = 2;
+  uint64 local_config_version = 3;
+}
+
+message PingResp {
+  uint64 req_id = 1;                  // Echo the request req_id unchanged
+  Status status = 2;
+  uint64 server_config_version = 3;
+  int64 server_time_ms = 4;
+  uint32 num_shards = 5;              // Number of Multi-Raft shards; 0 or 1 means a single shard
+  repeated string shard_leaders = 6;  // Index s contains the current Leader service address for shard s
+}
+
+message ExtentDescriptor {
+  uint32 stripe_group_id = 1;
+  uint64 base_stripe_idx = 2;
+  uint32 valid_subblocks = 3;
+  uint64 generation = 4;
+  uint64 rolling_hash = 5;
+}
+
+message ExtentAllocItem {
+  string session_id = 1;
+  uint32 count = 2;              // Number of large extents requested by this item
+  uint32 preferred_group_id = 3; // Preferred stripe group for affinity
+  uint64 ttl_sec = 4;            // Idle session lease TTL
+}
+
+message ExtentAllocResult {
+  string session_id = 1;
+  repeated ExtentDescriptor extents = 2;
+}
+
+message BatchAllocExtentsReq {
+  uint64 req_id = 1;                   // Request ID for debugging and auditing
+  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N)
+  string client_id = 3;                // Client identifier for idempotent deduplication by (client_id, req_id)
+}
+
+message BatchAllocExtentsResp {
+  uint64 req_id = 1;                      // Echo the request req_id unchanged
+  Status status = 2;
+  repeated ExtentAllocResult results = 3; // One-to-one correspondence with request items, in the same order
+}
+
+message AttachSessionReq {
+  uint64 req_id = 1;
+  string client_id = 2;
+  string session_id = 3;
+  uint64 ttl_sec = 4;
+  repeated ExtentDescriptor held_extents = 5;
+}
+
+message AttachSessionResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  uint32 attached_count = 3;
+}
+
+message ReleaseSessionReq {
+  uint64 req_id = 1;
+  string session_id = 2;
+}
+
+message ReleaseSessionResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  uint64 released_extents = 3;
+}
+
+message ConfigPushEvent {
+  uint64 req_id = 1;   // Server-generated audit ID for the broadcast event
+  uint64 config_version = 2;
+  string reason = 3;
+}

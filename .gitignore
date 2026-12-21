@@ -10,3 +10,7 @@
 /target/target_hbm
 /runs/
 .DS_Store
+
+# poolmanager (Rust workspace + C++ bench) build outputs
+/poolmanager/target/
+/poolmanager/build/

@@ -1,0 +1,538 @@
+use std::{
+    ffi::{c_char, c_void, CStr},
+    panic::{catch_unwind, AssertUnwindSafe},
+    slice,
+    time::Duration,
+};
+
+use prost::Message;
+use tokio::runtime::Runtime;
+
+use pm_proto::proto::{
+    AttachSessionReq, BatchAllocExtentsReq, BatchAllocExtentsResp, ConfigPushEvent,
+    ExtentAllocItem, ExtentDescriptor, OpCode, PingReq, PingResp, ReleaseSessionReq,
+};
+use crate::client::{ClientError, PmClient};
+
+pub const PM_OK: i32 = 0;
+pub const PM_ERR_INVALID_ARG: i32 = -1;
+pub const PM_ERR_TIMEOUT: i32 = -2;
+pub const PM_ERR_DISCONNECTED: i32 = -3;
+pub const PM_ERR_BUF_TOO_SMALL: i32 = -4;
+pub const PM_ERR_SERVER: i32 = -5;
+pub const PM_ERR_DECODE: i32 = -6;
+pub const PM_ERR_INTERNAL: i32 = -99;
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PmExtentDesc {
+    pub base_stripe_idx: u64,
+    pub generation: u64,
+    pub rolling_hash: u64,
+    pub stripe_group_id: u32,
+    pub valid_subblocks: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PmExtentDesc>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PmAllocItem {
+    pub session_id: *const c_char,
+    pub count: u32,
+    pub preferred_group_id: u32,
+    pub ttl_sec: u64,
+}
+
+pub type PmPushCallback = Option<
+    extern "C" fn(
+        user_ctx: *mut c_void,
+        op: u16,
+        push_req_id: u64,
+        config_version: u64,
+        reason_ptr: *const c_char,
+        reason_len: usize,
+    ),
+>;
+
+pub type PmBatchAllocDoneCallback =
+    Option<extern "C" fn(cb_ctx: *mut c_void, req_id: u64, status: i32, total_written: u32)>;
+
+pub struct PmClientHandle {
+    rt: Runtime,
+    client: PmClient,
+}
+
+struct SendPtr<T>(*mut T);
+impl<T> Copy for SendPtr<T> {}
+impl<T> Clone for SendPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+#[inline]
+fn map_client_err(e: ClientError) -> i32 {
+    match e {
+        ClientError::Timeout => PM_ERR_TIMEOUT,
+        ClientError::Disconnected
+        | ClientError::ClusterUnreachable(_)
+        | ClientError::Rdma(_)
+        | ClientError::Io(_) => PM_ERR_DISCONNECTED,
+        ClientError::ServerFlagErr => PM_ERR_SERVER,
+        ClientError::Decode(_) => PM_ERR_DECODE,
+        ClientError::EmptyAddressList => PM_ERR_INVALID_ARG,
+    }
+}
+
+#[inline]
+unsafe fn build_batch_req(
+    eff_req_id: u64,
+    client_id: &str,
+    items_ptr: *const PmAllocItem,
+    num_items: u32,
+    out_buf: *mut PmExtentDesc,
+    out_cap: u32,
+) -> Result<BatchAllocExtentsReq, i32> {
+    if num_items > 0 && items_ptr.is_null() {
+        return Err(PM_ERR_INVALID_ARG);
+    }
+    let raw_items = if num_items == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(items_ptr, num_items as usize)
+    };
+
+    let mut total_need: usize = 0;
+    let mut proto_items = Vec::with_capacity(raw_items.len());
+    for it in raw_items {
+        if it.session_id.is_null() {
+            return Err(PM_ERR_INVALID_ARG);
+        }
+        let Ok(sid) = CStr::from_ptr(it.session_id).to_str() else {
+            return Err(PM_ERR_INVALID_ARG);
+        };
+        total_need = total_need.saturating_add(it.count as usize);
+        proto_items.push(ExtentAllocItem {
+            session_id: sid.to_owned(),
+            count: it.count,
+            preferred_group_id: it.preferred_group_id,
+            ttl_sec: it.ttl_sec,
+        });
+    }
+
+    if total_need > 0 && out_buf.is_null() {
+        return Err(PM_ERR_INVALID_ARG);
+    }
+    if total_need > out_cap as usize {
+        return Err(PM_ERR_BUF_TOO_SMALL);
+    }
+
+    Ok(BatchAllocExtentsReq {
+        req_id: eff_req_id,
+        items: proto_items,
+        client_id: client_id.to_owned(),
+    })
+}
+
+#[inline]
+fn unpack_batch_alloc_resp(
+    resp: BatchAllocExtentsResp,
+    out_buf: *mut PmExtentDesc,
+    out_cap: u32,
+) -> Result<u32, i32> {
+    if let Some(st) = resp.status {
+        if st.code != 0 {
+            return Err(PM_ERR_SERVER);
+        }
+    }
+    let total_extents: usize = resp.results.iter().map(|r| r.extents.len()).sum();
+    if total_extents > out_cap as usize {
+        return Err(PM_ERR_BUF_TOO_SMALL);
+    }
+    if total_extents > 0 {
+        let dst = unsafe { slice::from_raw_parts_mut(out_buf, total_extents) };
+        let mut cursor = 0usize;
+        for res in resp.results {
+            for ext in res.extents {
+                dst[cursor] = PmExtentDesc {
+                    base_stripe_idx: ext.base_stripe_idx,
+                    generation: ext.generation,
+                    rolling_hash: ext.rolling_hash,
+                    stripe_group_id: ext.stripe_group_id,
+                    valid_subblocks: ext.valid_subblocks,
+                };
+                cursor += 1;
+            }
+        }
+    }
+    Ok(total_extents as u32)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_create(
+    addr: *const c_char,
+    node_id: *const c_char,
+    num_conns: u32,
+    worker_threads: u32,
+    heartbeat_ms: u32,
+    push_cb: PmPushCallback,
+    user_ctx: *mut c_void,
+    out_handle: *mut *mut PmClientHandle,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if addr.is_null() || out_handle.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let Ok(addr_str) = CStr::from_ptr(addr).to_str() else {
+            return PM_ERR_INVALID_ARG;
+        };
+        let nid_str = if node_id.is_null() {
+            "ffi-client"
+        } else {
+            let Ok(s) = CStr::from_ptr(node_id).to_str() else {
+                return PM_ERR_INVALID_ARG;
+            };
+            s
+        };
+
+        let workers = worker_threads.clamp(1, 32) as usize;
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("kvcache-pm-io")
+            .enable_all()
+            .build()
+        else {
+            return PM_ERR_INTERNAL;
+        };
+
+        let hb = Duration::from_millis(heartbeat_ms.max(200) as u64);
+        let res = rt.block_on(PmClient::start(
+            addr_str.to_owned(),
+            nid_str.to_owned(),
+            num_conns.max(1) as usize,
+            hb,
+        ));
+
+        let (client, mut push_rx) = match res {
+            Ok(pair) => pair,
+            Err(e) => return map_client_err(e),
+        };
+
+        let ctx = SendPtr(user_ctx);
+        let client_push = client.clone();
+        rt.spawn(async move {
+            while let Some((op, body)) = push_rx.recv().await {
+                let ctx_ptr = ctx;
+                if op == OpCode::OpConfigPush as u16 {
+                    if let Ok(ev) = ConfigPushEvent::decode(body) {
+                        client_push.update_local_version(ev.config_version);
+                        if let Some(cb) = push_cb {
+                            let bytes = ev.reason.as_bytes();
+                            cb(
+                                ctx_ptr.0,
+                                op,
+                                ev.req_id,
+                                ev.config_version,
+                                bytes.as_ptr() as *const c_char,
+                                bytes.len(),
+                            );
+                        }
+                    }
+                } else if let Some(cb) = push_cb {
+                    cb(
+                        ctx_ptr.0,
+                        op,
+                        0,
+                        client_push.local_version(),
+                        std::ptr::null(),
+                        0,
+                    );
+                }
+            }
+        });
+
+        *out_handle = Box::into_raw(Box::new(PmClientHandle { rt, client }));
+        PM_OK
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_destroy(handle: *mut PmClientHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_ping(
+    handle: *mut PmClientHandle,
+    req_id: u64,
+    timeout_ms: u32,
+    out_server_version: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let h = &*handle;
+        let eff_req_id = h.client.resolve_req_id(req_id);
+        let req = PingReq {
+            req_id: eff_req_id,
+            node_id: h.client.node_id().to_owned(),
+            local_config_version: h.client.local_version(),
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        match h
+            .rt
+            .block_on(h.client.call::<PingReq, PingResp>(OpCode::OpPing as u16, &req, timeout))
+        {
+            Ok(resp) => {
+                if let Some(st) = resp.status {
+                    if st.code != 0 {
+                        return PM_ERR_SERVER;
+                    }
+                }
+                h.client.update_local_version(resp.server_config_version);
+                if !out_server_version.is_null() {
+                    *out_server_version = resp.server_config_version;
+                }
+                PM_OK
+            }
+            Err(e) => map_client_err(e),
+        }
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_batch_alloc_extents(
+    handle: *mut PmClientHandle,
+    req_id: u64,
+    items: *const PmAllocItem,
+    num_items: u32,
+    timeout_ms: u32,
+    out_buf: *mut PmExtentDesc,
+    out_cap: u32,
+    out_total_written: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_total_written.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let h = &*handle;
+        let eff_req_id = h.client.resolve_req_id(req_id);
+        let req = match build_batch_req(
+            eff_req_id,
+            h.client.node_id(),
+            items,
+            num_items,
+            out_buf,
+            out_cap,
+        ) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+
+        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        match h.rt.block_on(h.client.call_batch_alloc(&req, timeout)) {
+            Ok(resp) => match unpack_batch_alloc_resp(resp, out_buf, out_cap) {
+                Ok(written) => {
+                    *out_total_written = written;
+                    PM_OK
+                }
+                Err(code) => code,
+            },
+            Err(e) => map_client_err(e),
+        }
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
+    handle: *mut PmClientHandle,
+    req_id: u64,
+    items: *const PmAllocItem,
+    num_items: u32,
+    timeout_ms: u32,
+    out_buf: *mut PmExtentDesc,
+    out_cap: u32,
+    done_cb: PmBatchAllocDoneCallback,
+    cb_ctx: *mut c_void,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(cb) = done_cb else {
+            return PM_ERR_INVALID_ARG;
+        };
+        if handle.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let h = &*handle;
+        let eff_req_id = h.client.resolve_req_id(req_id);
+        let req = match build_batch_req(
+            eff_req_id,
+            h.client.node_id(),
+            items,
+            num_items,
+            out_buf,
+            out_cap,
+        ) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+
+        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        let client = h.client.clone();
+        let out_ptr = SendPtr(out_buf);
+        let ctx_ptr = SendPtr(cb_ctx);
+
+        h.rt.spawn(async move {
+            let (out_p, ctx_p) = (out_ptr, ctx_ptr);
+            match client.call_batch_alloc(&req, timeout).await {
+                Ok(resp) => {
+                    let echoed_id = if resp.req_id != 0 { resp.req_id } else { eff_req_id };
+                    match unpack_batch_alloc_resp(resp, out_p.0, out_cap) {
+                        Ok(written) => cb(ctx_p.0, echoed_id, PM_OK, written),
+                        Err(code) => cb(ctx_p.0, echoed_id, code, 0),
+                    }
+                }
+                Err(e) => cb(ctx_p.0, eff_req_id, map_client_err(e), 0),
+            }
+        });
+
+        PM_OK
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_release_session(
+    handle: *mut PmClientHandle,
+    req_id: u64,
+    session_id: *const c_char,
+    timeout_ms: u32,
+    out_released_extents: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || session_id.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let Ok(sid) = CStr::from_ptr(session_id).to_str() else {
+            return PM_ERR_INVALID_ARG;
+        };
+        let h = &*handle;
+        let eff_req_id = h.client.resolve_req_id(req_id);
+        let req = ReleaseSessionReq {
+            req_id: eff_req_id,
+            session_id: sid.to_owned(),
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        match h
+            .rt
+            .block_on(h.client.call_release_session(&req, timeout))
+        {
+            Ok(resp) => {
+                if let Some(st) = resp.status {
+                    if st.code != 0 {
+                        return PM_ERR_SERVER;
+                    }
+                }
+                if !out_released_extents.is_null() {
+                    *out_released_extents = resp.released_extents;
+                }
+                PM_OK
+            }
+            Err(e) => map_client_err(e),
+        }
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_attach_session(
+    handle: *mut PmClientHandle,
+    req_id: u64,
+    session_id: *const c_char,
+    ttl_sec: u64,
+    extents: *const PmExtentDesc,
+    num_extents: u32,
+    timeout_ms: u32,
+    out_attached_count: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || session_id.is_null() || (num_extents > 0 && extents.is_null()) {
+            return PM_ERR_INVALID_ARG;
+        }
+        let Ok(sid) = CStr::from_ptr(session_id).to_str() else {
+            return PM_ERR_INVALID_ARG;
+        };
+        let h = &*handle;
+        let eff_req_id = h.client.resolve_req_id(req_id);
+        let raw = if num_extents == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(extents, num_extents as usize)
+        };
+        let held_extents = raw
+            .iter()
+            .map(|e| ExtentDescriptor {
+                stripe_group_id: e.stripe_group_id,
+                base_stripe_idx: e.base_stripe_idx,
+                valid_subblocks: e.valid_subblocks,
+                generation: e.generation,
+                rolling_hash: e.rolling_hash,
+            })
+            .collect();
+        let req = AttachSessionReq {
+            req_id: eff_req_id,
+            client_id: h.client.node_id().to_owned(),
+            session_id: sid.to_owned(),
+            ttl_sec,
+            held_extents,
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        match h.rt.block_on(h.client.call_attach_session(&req, timeout)) {
+            Ok(resp) => {
+                if let Some(st) = resp.status {
+                    if st.code != 0 {
+                        return PM_ERR_SERVER;
+                    }
+                }
+                if !out_attached_count.is_null() {
+                    *out_attached_count = resp.attached_count;
+                }
+                PM_OK
+            }
+            Err(e) => map_client_err(e),
+        }
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_client_get_stats(
+    handle: *mut PmClientHandle,
+    out_leader_switches: *mut u64,
+    out_retries: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return PM_ERR_INVALID_ARG;
+        }
+        let h = &*handle;
+        if !out_leader_switches.is_null() {
+            *out_leader_switches = h.client.leader_switches();
+        }
+        if !out_retries.is_null() {
+            *out_retries = h.client.failover_retries();
+        }
+        PM_OK
+    }))
+    .unwrap_or(PM_ERR_INTERNAL)
+}

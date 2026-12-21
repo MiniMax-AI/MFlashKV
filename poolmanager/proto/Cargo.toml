@@ -1,0 +1,25 @@
+[package]
+name = "pm-proto"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "KVCache Pool Manager (PM) wire protocol: protobuf messages + frame codec"
+
+[lib]
+name = "pm_proto"
+
+[features]
+default = []
+rdma = []
+
+[dependencies]
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+dashmap = { workspace = true }
+bytes = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }

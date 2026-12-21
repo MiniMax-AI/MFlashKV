@@ -1,0 +1,27 @@
+[package]
+name = "kvcache-pm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "KVCache Pool Manager (PM) client with C FFI"
+
+[lib]
+name = "kvcache_pm"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+rdma = ["pm-proto/rdma"]
+jemalloc-global = []
+
+[dependencies]
+pm-proto = { workspace = true }
+pm-pprof = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+dashmap = { workspace = true }
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
