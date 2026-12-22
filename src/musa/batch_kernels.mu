@@ -8,7 +8,8 @@ __global__ void issue(const IoBatch* batches, Operation op) {
 }
 __global__ void finish(const IoBatch* batches, ReadPolicy policy) {
     __shared__ detail::Scratch scratch;
-    detail::finish_link(batches[blockIdx.x], detail::group(&scratch), policy);
+    __shared__ detail::LocalFinishShared local_shared;
+    detail::finish_link(batches[blockIdx.x], detail::group(&scratch), policy, &local_shared);
 }
 int launch_status(musaError_t e) {
     if (e == musaSuccess)
@@ -37,7 +38,7 @@ int finish_batches(const IoBatch* batches, uint32_t n, musaStream_t stream, Read
         return 0;
     if (!on_device(batches) || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
-    finish<<<n, detail::kLanes, 0, stream>>>(batches, policy);
+    finish<<<n, detail::kLocalFinishThreads, 0, stream>>>(batches, policy);
     return launch_status(musaGetLastError());
 }
 } // namespace mflashkv::musa

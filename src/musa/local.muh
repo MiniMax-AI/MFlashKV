@@ -2,6 +2,40 @@
 #include "queue.muh"
 
 namespace mflashkv::musa::detail {
+// Multi-warp, warp-specialized finish for local I/O.
+// Warp 0 owns the CQ: it snapshots completions in parallel, validates the completed
+// prefix, and publishes ready slots into a double-buffered shared queue. The remaining
+// warps copy pages from host staging to GPU memory using MUSA g2s async copies through
+// per-warp shared staging pages, overlapping CQ consumption with the previous copies.
+#ifndef MFLASHKV_MUSA_LOCAL_FINISH_THREADS
+#define MFLASHKV_MUSA_LOCAL_FINISH_THREADS 512
+#endif
+inline constexpr unsigned kLocalFinishThreads = MFLASHKV_MUSA_LOCAL_FINISH_THREADS;
+inline constexpr unsigned kLocalFinishWarps = kLocalFinishThreads / 32;
+inline constexpr unsigned kLocalCopyWarps = kLocalFinishWarps - 1;
+inline constexpr unsigned kLocalStageWords = kBlockBytes / sizeof(uint64_t);
+
+struct LocalFinishShared {
+    uint64_t cqe[kQueueDepth];
+    uint32_t ready[2][kQueueDepth];
+    uint32_t count[2];
+    uint32_t seen[(kQueueDepth + 31) / 32];
+    uint32_t cq_head, cq_phase;
+    uint32_t ready_count, malformed, any_error, timeout, status;
+    uint32_t produced_seq, workers_done, stop;
+};
+__device__ inline uint32_t load_volatile(const uint32_t* p) {
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+}
+__device__ inline void copy_page_warp(uint32_t lane, uint8_t* dst, const uint8_t* src) {
+    if ((uintptr_t(dst) | uintptr_t(src)) % alignof(uint4) == 0) {
+        for (unsigned j = lane; j < kBlockBytes / sizeof(uint4); j += 32)
+            reinterpret_cast<uint4*>(dst)[j] = reinterpret_cast<const uint4*>(src)[j];
+    } else {
+        for (unsigned j = lane; j < kBlockBytes; j += 32)
+            dst[j] = src[j];
+    }
+}
 __device__ inline void copy_page(const Lanes& l, uint8_t* dst, const uint8_t* src) {
     if ((uintptr_t(dst) | uintptr_t(src)) % alignof(uint4) == 0) {
         for (unsigned j = l.rank; j < kBlockBytes / sizeof(uint4); j += l.size)
@@ -37,58 +71,206 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& l, Operation op, c
 // Both policies copy only confirmed pages. The phase bit publishes the CQE;
 // the CID, not the CQ position, selects the payload and result.
 __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& l, const SubmitState& wave,
-                                          const IoRequest* req, IoStatus* out) {
+                                          const IoRequest* req, IoStatus* out,
+                                          LocalFinishShared* ls) {
     const auto& mem = q->remote.memory;
     auto& state = q->state.nvme;
-    auto& sh = *l.shared;
+    const uint32_t depth = q->remote.nvme.depth;
     const auto* cq = reinterpret_cast<const volatile uint32_t*>(mem.cq.addr);
-    bool errors = false;
-    for (unsigned done = 0; done < wave.count; ++done) {
-        if (!l.rank) {
-            const auto* entry = cq + state.cq_head * 4;
-            sh.slot = wave.count;
-            while (!expired(q, wave)) {
-                const uint32_t last = entry[3];
-                ++q->statistics.cq_reads;
-                if (((last >> 16) & 1u) != state.cq_phase)
-                    continue;
-                __threadfence_system();
-                const uint32_t sq = entry[2];
-                const unsigned i = nvme::cid_slot(uint16_t(last), wave.base_cid);
-                if (!valid_completion(q->remote.nvme, wave, i, sq >> 16, uint16_t(sq), out))
-                    break;
-                sh.slot = i;
-                sh.status = last >> 16;
-                advance_cq(state, q->remote.nvme.depth, 1);
-                break;
-            }
-        }
-        sync();
-        const unsigned i = sh.slot;
-        if (i == wave.count)
-            return WaveResult::TransportError;
-        if (sh.status >> 1) {
-            errors = true;
-            if (!l.rank)
-                out[i] = nvme_error(sh.status);
-        } else {
-            if (wave.op == Operation::Read) {
-                copy_page(l, req[i].address,
-                          reinterpret_cast<const uint8_t*>(mem.data.addr) + i * kBlockBytes);
-                sync();
-                if (!l.rank)
-                    ++q->statistics.data_reads;
-            }
-            if (!l.rank)
-                out[i] = {IoCode::Success};
-        }
-        sync();
-    }
+    const uint32_t nseen = (kQueueDepth + 31) / 32;
+#ifdef MFLASHKV_MUSA_LOCAL_G2S
+    __shared__ __attribute__((address_space(3))) uint64_t stage[kLocalCopyWarps][kLocalStageWords];
+#endif
+    for (uint32_t i = threadIdx.x; i < nseen; i += blockDim.x)
+        ls->seen[i] = 0;
     if (!l.rank) {
-        local_doorbell(mem.cqdb, state.cq_head);
-        ++q->statistics.cq_doorbells;
+        ls->cq_head = state.cq_head;
+        ls->cq_phase = state.cq_phase;
+        ls->ready_count = 0;
+        ls->malformed = 0;
+        ls->any_error = 0;
+        ls->timeout = 0;
+        ls->status = static_cast<uint32_t>(WaveResult::Success);
+        ls->produced_seq = 0;
+        ls->workers_done = 0;
+        ls->stop = 0;
     }
     sync();
-    return errors ? WaveResult::NvmeError : WaveResult::Success;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31;
+    if (warp == 0) {
+        bool errors = false, transport_error = false;
+        uint32_t done = 0, seq = 0;
+        while (done < wave.count) {
+            const uint32_t head = ls->cq_head;
+            const uint32_t phase0 = ls->cq_phase;
+            const uint32_t pending = wave.count - done;
+            // Parallel CQ snapshot by the owner warp. Read status/phase first, fence
+            // once per lane, then read the SQ word, matching the controller's publish order.
+            for (uint32_t p = lane; p < pending; p += 32) {
+                uint32_t pos = head + p;
+                if (pos >= depth)
+                    pos -= depth;
+                const volatile uint32_t* entry = cq + pos * 4;
+                ls->cqe[p] = entry[3];
+            }
+            __threadfence_system();
+            for (uint32_t p = lane; p < pending; p += 32) {
+                uint32_t pos = head + p;
+                if (pos >= depth)
+                    pos -= depth;
+                const volatile uint32_t* entry = cq + pos * 4;
+                const uint32_t sq = entry[2];
+                ls->cqe[p] = (uint64_t(sq) << 32) | (ls->cqe[p] & 0xFFFFFFFFull);
+            }
+            __threadfence_block();
+            __syncwarp();
+            if (!lane) {
+                // Wait until the ready buffer for this sequence is no longer in use.
+                while (seq >= 2 &&
+                       load_volatile(&ls->workers_done) < (seq - 1) * kLocalCopyWarps) {
+                }
+            }
+            __syncwarp();
+            if (!lane) {
+                q->statistics.cq_reads += pending;
+                uint32_t k = 0;
+                bool malformed = false, err = false;
+                const uint32_t buf = seq & 1u;
+                for (uint32_t p = 0; p < pending; ++p) {
+                    const uint64_t w = ls->cqe[p];
+                    const uint32_t last = uint32_t(w);
+                    const uint32_t sq = uint32_t(w >> 32);
+                    const uint32_t phase = phase0 ^ ((head + p) >= depth ? 1u : 0u);
+                    if (((last >> 16) & 1u) != phase)
+                        break;
+                    const uint32_t slot = nvme::cid_slot(uint16_t(last), wave.base_cid);
+                    if (!valid_completion(q->remote.nvme, wave, slot, sq >> 16, uint16_t(sq), out) ||
+                        (ls->seen[slot >> 5] & (1u << (slot & 31)))) {
+                        malformed = true;
+                        break;
+                    }
+                    ls->seen[slot >> 5] |= 1u << (slot & 31);
+                    const uint32_t status = last >> 16;
+                    ls->ready[buf][k++] = slot | (status << 16);
+                    if (status >> 1)
+                        err = true;
+                }
+                ls->ready_count = k;
+                ls->malformed = malformed ? 1u : 0u;
+                ls->any_error = err ? 1u : 0u;
+                ls->timeout = 0;
+                if (k)
+                    advance_cq(state, depth, k);
+                ls->cq_head = state.cq_head;
+                ls->cq_phase = state.cq_phase;
+                if (k) {
+                    ls->count[buf] = k;
+                    __threadfence_block();
+                    ls->produced_seq = seq + 1;
+                }
+            }
+            __threadfence_block();
+            __syncwarp();
+            const uint32_t k = ls->ready_count;
+            if (k) {
+                done += k;
+                ++seq;
+                if (ls->any_error)
+                    errors = true;
+                if (ls->malformed) {
+                    transport_error = true;
+                    break;
+                }
+            } else {
+                if (ls->malformed) {
+                    transport_error = true;
+                    break;
+                }
+                if (!lane)
+                    ls->timeout = expired(q, wave) ? 1u : 0u;
+                __syncwarp();
+                if (ls->timeout) {
+                    transport_error = true;
+                    break;
+                }
+            }
+        }
+        if (!lane) {
+            ls->stop = 1;
+            while (load_volatile(&ls->workers_done) < seq * kLocalCopyWarps) {
+            }
+            const WaveResult result = transport_error ? WaveResult::TransportError
+                                                      : (errors ? WaveResult::NvmeError : WaveResult::Success);
+            if (result != WaveResult::TransportError) {
+                local_doorbell(mem.cqdb, state.cq_head);
+                ++q->statistics.cq_doorbells;
+            }
+            ls->status = static_cast<uint32_t>(result);
+        }
+    } else {
+        const uint32_t worker = warp - 1;
+        uint32_t seq = 0;
+        for (;;) {
+            uint32_t produced = load_volatile(&ls->produced_seq);
+            while (seq >= produced && !load_volatile(&ls->stop)) {
+                produced = load_volatile(&ls->produced_seq);
+            }
+            if (seq >= produced)
+                break;
+            __syncwarp();
+            __threadfence_block();
+            const uint32_t buf = seq & 1u;
+            const uint32_t count = ls->count[buf];
+            for (uint32_t j = worker; j < count; j += kLocalCopyWarps) {
+                const uint32_t r = ls->ready[buf][j];
+                const uint32_t slot = r & 0xFFFFu;
+                const uint32_t status = r >> 16;
+                if (status >> 1) {
+                    if (!lane)
+                        out[slot] = nvme_error(status);
+                } else {
+                    if (wave.op == Operation::Read) {
+                        uint8_t* dst = req[slot].address;
+                        const uint8_t* src =
+                            reinterpret_cast<const uint8_t*>(mem.data.addr) + size_t(slot) * kBlockBytes;
+#ifdef MFLASHKV_MUSA_LOCAL_G2S
+                        if (((uintptr_t(dst) & (sizeof(uint64_t) - 1)) == 0) &&
+                            ((uintptr_t(src) & 15u) == 0)) {
+                            if (lane < 4) {
+                                __musa_memcpy_g2s(
+                                    stage[worker] + lane * 128,
+                                    (const __attribute__((address_space(1))) uint8_t*)(src + lane * 1024),
+                                    1024, 0);
+                                __musa_memcpy_g2s_commit_group();
+                                __musa_memcpy_g2s_wait_group(0);
+                            }
+                            __syncwarp();
+                            uint64_t* d = reinterpret_cast<uint64_t*>(dst);
+                            #pragma unroll
+                            for (unsigned qword = 0; qword < 16; ++qword)
+                                d[qword * 32 + lane] = stage[worker][qword * 32 + lane];
+                            __syncwarp();
+                        } else {
+                            copy_page_warp(lane, dst, src);
+                        }
+#else
+                        copy_page_warp(lane, dst, src);
+#endif
+                        if (!lane)
+                            ++q->statistics.data_reads;
+                    }
+                    if (!lane)
+                        out[slot] = {IoCode::Success};
+                }
+            }
+            __syncwarp();
+            if (!lane)
+                atomicAdd(&ls->workers_done, 1u);
+            ++seq;
+        }
+    }
+    sync();
+    return static_cast<WaveResult>(ls->status);
 }
 } // namespace mflashkv::musa::detail

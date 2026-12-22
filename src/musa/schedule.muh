@@ -77,7 +77,8 @@ __device__ inline void issue_link(const IoBatch& b, const Lanes& l, Operation op
         submit_wave(q, l, op, b.requests.items, nvme::wave_size(total, q->remote.nvme.depth), b.results);
 }
 
-__device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy policy) {
+__device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy policy,
+                                   LocalFinishShared* ls) {
     auto* q = static_cast<DeviceLink*>(b.link);
     SubmitState wave = q->state.submit;
     if (!wave.count)
@@ -94,7 +95,7 @@ __device__ inline void finish_link(const IoBatch& b, const Lanes& l, ReadPolicy 
             status = finish_roce(q, l, wave, items, results, policy);
         else
 #endif
-            status = finish_local(q, l, wave, items, results);
+            status = finish_local(q, l, wave, items, results, ls);
         if (status == WaveResult::TransportError)
             fail(q, l, results, wave.count);
         if (status != WaveResult::Success || first == total)
