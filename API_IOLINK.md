@@ -1,12 +1,12 @@
 # IoLink and IoBatch API
 
-Use `mflashkv` for shared descriptors and `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` or `mflashkv::ascend` for the host API. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
+Use `mflashkv` for shared descriptors and `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa`, `mflashkv::iluvatar` or `mflashkv::ascend` for the host API. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
 
-| | CUDA | HIP | MUSA | Ascend |
-|---|---|---|---|---|
-| Public header | [cuda.hpp](include/mflashkv/cuda.hpp) | [hip.hpp](include/mflashkv/hip.hpp) | [musa.hpp](include/mflashkv/musa.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
-| Link and stream | `mflashkv::cuda::IoLink` and `cudaStream_t` | `mflashkv::hip::IoLink` and `hipStream_t` | `mflashkv::musa::IoLink` and `musaStream_t` | `mflashkv::ascend::IoLink` and `aclrtStream` |
-| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
+| | CUDA | HIP | MUSA | Ascend | Iluvatar |
+|---|---|---|---|---|---|
+| Public header | [cuda.hpp](include/mflashkv/cuda.hpp) | [hip.hpp](include/mflashkv/hip.hpp) | [musa.hpp](include/mflashkv/musa.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) | [iluvatar.hpp](include/mflashkv/iluvatar.hpp) |
+| Link and stream | `mflashkv::cuda::IoLink` and `cudaStream_t` | `mflashkv::hip::IoLink` and `hipStream_t` | `mflashkv::musa::IoLink` and `musaStream_t` | `mflashkv::ascend::IoLink` and `aclrtStream` | `mflashkv::iluvatar::IoLink` and `cudaStream_t` |
+| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) | [Read](examples/iluvatar/read.cc), [write](examples/iluvatar/write.cc), [setup](examples/iluvatar/common.hpp) |
 
 ## Requests, counts and graph replay
 
@@ -107,6 +107,12 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 `mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
 
 `LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
+
+## Iluvatar
+
+`mflashkv::iluvatar` follows the CUDA RoCE setup and cleanup sequence on a COREX `cudaStream_t` and requires a DRAM-backed verbs target. Build the application and library with the same `MFLASHKV_IO_DEPTH` (default 256). Each link uses the target's queue depth, which must be supported and within this limit.
+
+`register_buffer` registers a 4 KiB-aligned range of whole pages within one caller-owned GPU allocation via DMA-BUF. Leave in-flight pages unchanged and keep the allocation live until `unregister_buffer` or `close_context` succeeds. After stream synchronization, check `link.device->state.fault` separately from `query_link_state`. Stop submissions and retire graphs before closing links or the context. On `kProcessExitRequired`, retain resources until process exit. Otherwise, after `-ESHUTDOWN` or a failed `close_context`, retry only `close_context`.
 
 ## Ascend
 
