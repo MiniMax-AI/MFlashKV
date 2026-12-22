@@ -21,5 +21,6 @@ Every backend uses the same batch descriptors in `mflashkv`. Each provides its o
 | AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv::hip](include/mflashkv/hip.hpp) |
 | Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::musa](include/mflashkv/musa.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
+| Iluvatar COREX | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::iluvatar](include/mflashkv/iluvatar.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).
