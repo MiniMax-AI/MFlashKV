@@ -162,7 +162,9 @@ where
                 };
 
                 let sem = Arc::new(Semaphore::new(max_inflight_per_conn.max(1)));
-                let conn_id_holder = Arc::new(AtomicU64::new(u64::MAX));
+                // A close before registration leaves None. Otherwise the close
+                // callback gets the published id and removes it exactly once.
+                let conn_id_holder = Arc::new(std::sync::OnceLock::new());
                 let conn_id_close = conn_id_holder.clone();
                 let hub_close = hub.clone();
 
@@ -170,13 +172,14 @@ where
                     .accept(
                         std_stream,
                         hs_buf,
-                        move |frame, ch| {
+                        move |mut frame, ch| {
                             if frame.len() < HDR_LEN {
                                 return;
                             }
                             let req_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                             let op = u16::from_be_bytes(frame[8..10].try_into().unwrap());
-                            let body = frame.slice(HDR_LEN..);
+                            bytes::Buf::advance(&mut frame, HDR_LEN);
+                            let body = frame;
                             let sink = ClientSink::Rdma(ch.clone());
                             match fast_handler(req_id, op, &body, &sink, &rt_handle) {
                                 DispatchOutcome::Immediate(resp) => {
@@ -197,8 +200,7 @@ where
                             }
                         },
                         move || {
-                            let cid = conn_id_close.load(Ordering::Acquire);
-                            if cid != u64::MAX {
+                            if let Some(&cid) = conn_id_close.get_or_init(|| None).as_ref() {
                                 hub_close.unregister(cid);
                             }
                         },
@@ -206,9 +208,8 @@ where
                     .await
                 {
                     Ok(ch) => {
-                        let cid = hub.register_rdma(ch.clone());
-                        conn_id_holder.store(cid, Ordering::Release);
-                        if !ch.is_alive() {
+                        let cid = hub.register_rdma(ch);
+                        if conn_id_holder.set(Some(cid)).is_err() {
                             hub.unregister(cid);
                         }
                     }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::alloc::{RangeSet, ReservedGroupChunk};
+use crate::alloc::{OwnedRanges, RangeSet, ReservedGroupChunk};
 use crate::raft::{PmNode, TypeConfig};
 #[cfg(test)]
 use pm_proto::transport::fnv1a_64;
@@ -89,7 +89,8 @@ impl CompactDedupItem {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DedupEntry {
     One(CompactDedupItem),
-    Many(Vec<CompactDedupItem>),
+    // Shared by the dedup ring, the lookup cache and any in-progress snapshot.
+    Many(Arc<Vec<CompactDedupItem>>),
 }
 
 impl DedupEntry {
@@ -148,7 +149,7 @@ impl BatchItems {
         match self {
             BatchItems::One(item) => DedupEntry::One(item.to_dedup_item()),
             BatchItems::Many(v) => {
-                DedupEntry::Many(v.iter().map(|it| it.to_dedup_item()).collect())
+                DedupEntry::Many(Arc::new(v.iter().map(|it| it.to_dedup_item()).collect()))
             }
         }
     }
@@ -173,8 +174,10 @@ pub enum PmCommand {
     },
     /// Batch-commit extent ownership using a batch-local interned `session_table`.
     CommitAllocs {
-        session_table: Vec<String>,
-        entries: Vec<CompactCommitEntry>,
+        // Replication and application clone the same immutable log entry.
+        // Serde serializes the Vec contents, preserving the existing WAL format.
+        session_table: Arc<Vec<String>>,
+        entries: Arc<Vec<CompactCommitEntry>>,
         now_ms: u64,
     },
     /// Mode B failover reconciliation: attach client-held extents to a session.
@@ -239,7 +242,9 @@ pub struct SessionState {
     pub lease_expire_ms: u64,
     pub ttl_ms: u64,
     /// Direct O(1) indexed by `group_id as usize`.
-    pub owned: Vec<RangeSet>,
+    // Snapshot capture shares each group. Only a writer racing the encoder
+    // copies its own group's intervals, outside the snapshot read section.
+    pub owned: Vec<Arc<OwnedRanges>>,
 }
 
 impl SessionState {
@@ -248,58 +253,99 @@ impl SessionState {
             name,
             lease_expire_ms: expire_ms,
             ttl_ms,
-            owned: vec![RangeSet::new(); num_groups],
+            owned: vec![Arc::new(OwnedRanges::default()); num_groups],
         }
     }
 
     #[inline]
-    fn owned_group_mut(&mut self, gidx: usize) -> &mut RangeSet {
+    fn owned_group_mut(&mut self, gidx: usize) -> &mut OwnedRanges {
         if gidx >= self.owned.len() {
-            self.owned.resize_with(gidx + 1, RangeSet::new);
+            self.owned.resize_with(gidx + 1, Arc::default);
         }
-        &mut self.owned[gidx]
+        Arc::make_mut(&mut self.owned[gidx])
     }
 }
 
-/// Shard-wide bounded FIFO dedup ring keyed by `(client_hash, req_id)`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+// A snapshot only has to pin the pages. Appending to the live ring copies
+// the page being overwritten, not all 32K entries under the state read lock.
+type DedupKey = (u64, u64);
+const DEDUP_PAGE: usize = 128;
+type DedupPage = Vec<(DedupKey, DedupEntry)>;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DedupRing {
-    pub order: VecDeque<(u64, u64)>,
-    pub entries: FxHashMap<(u64, u64), DedupEntry>,
+    pages: Vec<Arc<DedupPage>>,
+    head: usize,
+    len: usize,
+    // A read-only snapshot never needs the lookup index.
+    #[serde(skip)]
+    index: std::sync::OnceLock<FxHashMap<DedupKey, usize>>,
+}
+
+impl Clone for DedupRing {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            head: self.head,
+            len: self.len,
+            index: Default::default(),
+        }
+    }
 }
 
 impl DedupRing {
-    pub fn with_capacity(cap: usize) -> Self {
+    fn with_capacity(cap: usize) -> Self {
         Self {
-            order: VecDeque::with_capacity(cap),
-            entries: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher),
+            pages: Vec::with_capacity(cap.div_ceil(DEDUP_PAGE)),
+            index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher).into(),
+            ..Default::default()
         }
     }
 
     #[inline]
-    pub fn get(&self, key: &(u64, u64)) -> Option<&DedupEntry> {
-        self.entries.get(key)
+    fn slot(&self, i: usize) -> &(DedupKey, DedupEntry) {
+        &self.pages[i / DEDUP_PAGE][i % DEDUP_PAGE]
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &(DedupKey, DedupEntry)> {
+        (0..self.len).map(|n| self.slot((self.head + n) % MAX_DEDUP_ENTRIES_PER_SHARD))
     }
 
     #[inline]
-    pub fn insert(
-        &mut self,
-        key: (u64, u64),
-        entry: DedupEntry,
-        max_len: usize,
-    ) -> Option<(u64, u64)> {
-        if self.entries.contains_key(&key) {
+    fn positions(&self) -> &FxHashMap<DedupKey, usize> {
+        self.index
+            .get_or_init(|| (0..self.len).map(|i| (self.slot(i).0, i)).collect())
+    }
+
+    #[inline]
+    fn get(&self, key: &DedupKey) -> Option<&DedupEntry> {
+        self.positions().get(key).map(|&i| &self.slot(i).1)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: DedupKey, entry: DedupEntry) -> Option<DedupKey> {
+        let i = (self.head + self.len) % MAX_DEDUP_ENTRIES_PER_SHARD;
+        self.positions();
+        let index = self.index.get_mut().unwrap();
+        match index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(_) => return None,
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(i),
+        };
+        if i / DEDUP_PAGE == self.pages.len() {
+            self.pages.push(Arc::new(Vec::with_capacity(DEDUP_PAGE)));
+        }
+        let page = Arc::make_mut(&mut self.pages[i / DEDUP_PAGE]);
+        if self.len < MAX_DEDUP_ENTRIES_PER_SHARD {
+            page.push((key, entry));
+            self.len += 1;
             return None;
         }
-        self.order.push_back(key);
-        self.entries.insert(key, entry);
-        if self.order.len() > max_len {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-                return Some(evicted);
-            }
-        }
-        None
+        let slot = &mut page[i % DEDUP_PAGE];
+        let old = slot.0;
+        *slot = (key, entry);
+        self.head = (self.head + 1) % MAX_DEDUP_ENTRIES_PER_SHARD;
+        index.remove(&old);
+        Some(old)
     }
 }
 
@@ -436,7 +482,7 @@ impl PmStateData {
                 // Use 0 for initial expire/ttl so Step 2 sets the exact per-item TTL (including
                 // short TTLs < 600s) rather than clamping to the 600s default.
                 let mut sid_map = Vec::with_capacity(session_table.len());
-                for name in &session_table {
+                for name in session_table.iter() {
                     let id = self.get_or_intern_session(name, 0, 0);
                     sid_map.push(id);
                 }
@@ -445,7 +491,7 @@ impl PmStateData {
                 let n_groups = self.groups.len();
 
                 // Step 2: Zero-String, O(1) array-indexed application loop.
-                for (idx, entry) in entries.into_iter().enumerate() {
+                for (idx, entry) in entries.iter().enumerate() {
                     let ch = entry.client_hash;
                     let req_id = entry.req_id;
 
@@ -501,11 +547,7 @@ impl PmStateData {
                     if req_id != 0 {
                         let key = (ch, req_id);
                         let dedup_val = entry.items.to_dedup_entry();
-                        let evicted = self.dedup.insert(
-                            key,
-                            dedup_val.clone(),
-                            MAX_DEDUP_ENTRIES_PER_SHARD,
-                        );
+                        let evicted = self.dedup.insert(key, dedup_val.clone());
                         dedup_cache.insert(key, dedup_val);
                         if let Some(old_key) = evicted {
                             dedup_cache.remove(&old_key);
@@ -601,7 +643,9 @@ impl PmStateData {
                     }
                     released += rs.len();
                     if let Some(grp) = self.groups.get_mut(gid) {
-                        grp.free_list.merge_from(&rs);
+                        for page in rs.pages() {
+                            grp.free_list.merge_from(page);
+                        }
                     }
                 }
                 PmResponse::Released(released)
@@ -620,8 +664,8 @@ impl PmStateData {
                     }
                     for sess in self.sessions.iter().flatten() {
                         if let Some(owned) = sess.owned.get(gidx) {
-                            if !owned.is_empty() {
-                                candidate.subtract(owned);
+                            for page in owned.pages() {
+                                candidate.subtract(page);
                             }
                         }
                     }
@@ -666,8 +710,39 @@ impl PmStateData {
     }
 }
 
+/// Session ranges interleave. Removing them one session at a time repeatedly
+/// shifts the tail of a fragmented Vec. Sort once and sweep both lists instead.
+fn unowned_ranges(reserved: &RangeSet, owned: &mut [(u64, u64)]) -> Vec<(u64, u64)> {
+    if owned.is_empty() {
+        return reserved.to_vec();
+    }
+    owned.sort_unstable();
+    let mut free = Vec::new();
+    let mut i = 0;
+    for (mut pos, end) in reserved.iter() {
+        while i < owned.len() && owned[i].0 < end {
+            let (lo, hi) = owned[i];
+            if pos < lo {
+                free.push((pos, lo));
+            }
+            pos = pos.max(hi);
+            if hi > end {
+                // This interval may also cover the next reservation.
+                break;
+            }
+            i += 1;
+        }
+        if pos < end {
+            free.push((pos, end));
+        }
+    }
+    free
+}
+
 /// Shared concurrent read view of the applied state machine for fast-path handlers & background scanners.
 pub struct SmSharedView {
+    #[cfg(feature = "otel")]
+    shard_id: usize,
     pub layout_version: AtomicU64,
     pub num_groups: AtomicU64,
     pub dedup_cache: FastDedupMap,
@@ -680,6 +755,8 @@ impl SmSharedView {
         let data = PmStateData::new_for_shard(shard_id, num_shards, num_local_groups);
         let (layout_tx, _) = broadcast::channel(64);
         Self {
+            #[cfg(feature = "otel")]
+            shard_id,
             layout_version: AtomicU64::new(data.layout_version),
             num_groups: AtomicU64::new(data.groups.len() as u64),
             dedup_cache: DashMap::with_capacity_and_hasher(1024, FxBuildHasher),
@@ -710,27 +787,32 @@ impl SmSharedView {
             .collect()
     }
 
-    /// Compute reclaimable abandoned ranges (abandoned \ all owned).
+    /// Copy a consistent view, then release the read lock before the expensive
+    /// set difference. ReclaimAbandoned checks current ownership again at apply.
     pub fn compute_reclaimable_abandoned(&self) -> Vec<(u32, Vec<(u64, u64)>)> {
-        let guard = self.state.read().unwrap();
-        let mut out = Vec::new();
-        for (gid, grp) in guard.groups.iter().enumerate() {
-            if grp.abandoned_ranges.is_empty() {
-                continue;
-            }
-            let mut cand = grp.abandoned_ranges.clone();
-            for sess in guard.sessions.iter().flatten() {
-                if let Some(owned) = sess.owned.get(gid) {
-                    if !owned.is_empty() {
-                        cand.subtract(owned);
+        let mut pending = Vec::new();
+        {
+            let guard = self.state.read().unwrap();
+            for (gid, grp) in guard.groups.iter().enumerate() {
+                if grp.abandoned_ranges.is_empty() {
+                    continue;
+                }
+                let mut owned = Vec::new();
+                for sess in guard.sessions.iter().flatten() {
+                    if let Some(rs) = sess.owned.get(gid) {
+                        owned.extend(rs.iter());
                     }
                 }
-            }
-            if !cand.is_empty() {
-                out.push((gid as u32, cand.to_vec()));
+                pending.push((gid as u32, grp.abandoned_ranges.clone(), owned));
             }
         }
-        out
+        pending
+            .into_iter()
+            .filter_map(|(gid, reserved, mut owned)| {
+                let free = unowned_ranges(&reserved, &mut owned);
+                (!free.is_empty()).then_some((gid, free))
+            })
+            .collect()
     }
 
     pub fn num_sessions(&self) -> usize {
@@ -738,9 +820,11 @@ impl SmSharedView {
     }
 
     pub fn rebuild_dedup_cache(&self, data: &PmStateData) {
+        // Rebuild the transient index before the first live apply.
+        data.dedup.positions();
         self.dedup_cache.clear();
-        for (&key, entry) in &data.dedup.entries {
-            self.dedup_cache.insert(key, entry.clone());
+        for (key, entry) in data.dedup.iter() {
+            self.dedup_cache.insert(*key, entry.clone());
         }
     }
 }
@@ -771,11 +855,16 @@ pub struct PmStateMachineStore {
     pub shared: Arc<SmSharedView>,
     data_dir: Option<PathBuf>,
     snapshot_idx: Arc<AtomicU64>,
+    snapshot_slots: Arc<tokio::sync::Semaphore>,
     current_snapshot: Arc<RwLock<Option<StoredSnapshot>>>,
 }
 
 impl PmStateMachineStore {
-    pub fn open(shared: Arc<SmSharedView>, data_dir: Option<PathBuf>) -> std::io::Result<Self> {
+    pub fn open(
+        shared: Arc<SmSharedView>,
+        data_dir: Option<PathBuf>,
+        snapshot_slots: Arc<tokio::sync::Semaphore>,
+    ) -> std::io::Result<Self> {
         let mut loaded_snap: Option<StoredSnapshot> = None;
 
         if let Some(ref dir) = data_dir {
@@ -813,6 +902,7 @@ impl PmStateMachineStore {
             shared,
             data_dir,
             snapshot_idx: Arc::new(AtomicU64::new(0)),
+            snapshot_slots,
             current_snapshot: Arc::new(RwLock::new(loaded_snap)),
         })
     }
@@ -820,14 +910,51 @@ impl PmStateMachineStore {
 
 impl RaftSnapshotBuilder<TypeConfig> for PmStateMachineStore {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<u64>> {
-        let data_clone = {
-            let guard = self.shared.state.read().unwrap();
-            guard.clone()
-        };
-        let last_applied = data_clone.last_applied_log;
-        let last_membership = data_clone.last_membership.clone();
-
-        let bytes = bincode::serialize(&data_clone)
+        // Large snapshots must not stall the executor driving Raft heartbeats.
+        // Publish only after the await, even if the caller cancels this build.
+        let shared = self.shared.clone();
+        // Wait before taking the state lock or occupying a blocking thread.
+        #[cfg(feature = "otel")]
+        let queued = std::time::Instant::now();
+        let permit = self
+            .snapshot_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| StorageIOError::read_state_machine(AnyError::error(e)))?;
+        #[cfg(feature = "otel")]
+        crate::otel::record("pm.snapshot.queue", shared.shard_id, 1, queued, &[]);
+        let (last_applied, last_membership, bytes, stored_bytes) =
+            tokio::task::spawn_blocking(move || {
+                // A cancelled builder can leave a blocking task running.
+                let _permit = permit;
+                #[cfg(feature = "otel")]
+                let start = std::time::Instant::now();
+                let guard = shared.state.read().unwrap();
+                #[cfg(feature = "otel")]
+                let locked = std::time::Instant::now();
+                let data = guard.clone();
+                drop(guard);
+                #[cfg(feature = "otel")]
+                let copied = std::time::Instant::now();
+                let bytes = bincode::serialize(&data)?;
+                #[cfg(feature = "otel")]
+                crate::otel::record(
+                    "pm.snapshot",
+                    shared.shard_id,
+                    bytes.len(),
+                    start,
+                    &[("locked", locked), ("copied", copied)],
+                );
+                // Release the captured ranges before copying the outgoing buffer.
+                let last_applied = data.last_applied_log;
+                let membership = data.last_membership.clone();
+                drop(data);
+                let stored_bytes = bytes.clone();
+                Ok::<_, bincode::Error>((last_applied, membership, bytes, stored_bytes))
+            })
+            .await
+            .map_err(|e| StorageIOError::read_state_machine(AnyError::error(e)))?
             .map_err(|e| StorageIOError::read_state_machine(AnyError::error(e)))?;
 
         let idx = self.snapshot_idx.fetch_add(1, Ordering::Relaxed) + 1;
@@ -844,7 +971,7 @@ impl RaftSnapshotBuilder<TypeConfig> for PmStateMachineStore {
 
         let stored = StoredSnapshot {
             meta: meta.clone(),
-            data: bytes.clone(),
+            data: stored_bytes,
         };
 
         if let Some(ref dir) = self.data_dir {
@@ -878,7 +1005,11 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
         I::IntoIter: OptionalSend,
     {
         let mut responses = Vec::new();
+        #[cfg(feature = "otel")]
+        let start = std::time::Instant::now();
         let mut guard = self.shared.state.write().unwrap();
+        #[cfg(feature = "otel")]
+        let locked = std::time::Instant::now();
 
         for entry in entries {
             guard.last_applied_log = Some(entry.log_id);
@@ -904,6 +1035,15 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
             .num_groups
             .store(guard.groups.len() as u64, Ordering::Release);
 
+        drop(guard);
+        #[cfg(feature = "otel")]
+        crate::otel::record(
+            "pm.apply",
+            self.shared.shard_id,
+            responses.len(),
+            start,
+            &[("locked", locked)],
+        );
         Ok(responses)
     }
 
@@ -969,6 +1109,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_ownership_isolated_and_restorable() {
+        let mut session = SessionState::new("session".into(), 101, 100, 1);
+        session.owned_group_mut(0).insert_range(10, 15);
+        let frozen = session.clone();
+        assert!(Arc::ptr_eq(&session.owned[0], &frozen.owned[0]));
+        session.owned_group_mut(0).insert_range(15, 18);
+        session.owned_group_mut(2).insert_range(20, 30);
+        assert_eq!(session.owned[0].len(), 8);
+        assert_eq!(frozen.owned.len(), 1);
+        assert_eq!(frozen.owned[0].iter().collect::<Vec<_>>(), [(10, 15)]);
+
+        let bytes = bincode::serialize(&frozen).unwrap();
+        let restored: SessionState = bincode::deserialize(&bytes).unwrap();
+        assert!(restored.owned[0].iter().eq(frozen.owned[0].iter()));
+    }
+
+    #[test]
+    fn shared_commit_and_dedup_roundtrip() {
+        let item = CompactBatchItem {
+            session_idx: 0,
+            group_id: 0,
+            range_start: 2,
+            range_end: 5,
+            extra_ranges: vec![(9, 12)],
+            gen_start: 11,
+            ttl_ms: 5000,
+        };
+        let entry = CompactCommitEntry {
+            client_hash: 10,
+            req_id: 7,
+            items: BatchItems::Many(vec![item.clone()]),
+        };
+        let cmd = PmCommand::CommitAllocs {
+            session_table: Arc::new(vec!["x".into()]),
+            entries: Arc::new(vec![entry.clone()]),
+            now_ms: 21,
+        };
+        let bytes = bincode::serialize(&cmd).unwrap();
+        let decoded: PmCommand = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(bincode::serialize(&decoded).unwrap(), bytes);
+        let bytes = bincode::serialize(&entry.items.to_dedup_entry()).unwrap();
+        let decoded: DedupEntry = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, entry.items.to_dedup_entry());
+    }
+
+    #[tokio::test]
+    async fn snapshot_roundtrip_preserves_captured_state() {
+        let shared = Arc::new(SmSharedView::new_for_shard(0, 1, 2));
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut store = PmStateMachineStore::open(shared.clone(), None, slots.clone()).unwrap();
+        let busy = slots.acquire().await.unwrap();
+        let waiting =
+            tokio::time::timeout(std::time::Duration::from_millis(10), store.build_snapshot());
+        assert!(waiting.await.is_err());
+        assert!(shared.state.try_write().is_ok());
+        drop(busy);
+        shared.state.write().unwrap().layout_version = 42;
+        let snapshot = store.build_snapshot().await.unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        shared.state.write().unwrap().layout_version = 43;
+        store
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(shared.state.read().unwrap().layout_version, 42);
+        assert_eq!(shared.layout_version.load(Ordering::Acquire), 42);
+    }
+
+    #[test]
+    fn reclaim_sweep_matches_range_subtraction() {
+        let mut reserved = RangeSet::new();
+        for (start, end) in [(0, 10), (20, 40), (50, 80), (90, 100)] {
+            reserved.insert_range(start, end);
+        }
+        let mut ranges = vec![
+            (55, 57),
+            (4, 22),
+            (0, 2),
+            (27, 36),
+            (1, 3),
+            (25, 34),
+            (40, 50),
+            (95, u64::MAX),
+            (4, 22),
+            (1, 92),
+        ];
+        for n in 0..=ranges.len() {
+            let mut expected = reserved.clone();
+            for &(lo, hi) in &ranges[..n] {
+                expected.remove_range(lo, hi);
+            }
+            assert_eq!(
+                unowned_ranges(&reserved, &mut ranges[..n]),
+                expected.to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_snapshot_fifo_wrap_and_restore() {
+        let mut ring = DedupRing::with_capacity(1);
+        let value = |i| DedupEntry::One(CompactDedupItem::from_ranges(0, &[(i, i + 1)], i));
+        let cap = MAX_DEDUP_ENTRIES_PER_SHARD as u64;
+        for i in 0..cap {
+            assert_eq!(ring.insert((7, i), value(i)), None);
+        }
+        let frozen = ring.clone();
+        assert!(Arc::ptr_eq(&ring.pages[0], &frozen.pages[0]));
+        for i in cap..cap + 257 {
+            assert_eq!(ring.insert((7, i), value(i)), Some((7, i - cap)));
+        }
+        assert_eq!(frozen.get(&(7, 0)), Some(&value(0)));
+        assert_eq!(ring.get(&(7, 0)), None);
+        assert!(Arc::ptr_eq(&ring.pages[3], &frozen.pages[3]));
+        assert!(!Arc::ptr_eq(&ring.pages[0], &frozen.pages[0]));
+        assert_eq!(ring.insert((7, 257), value(0)), None);
+        let bytes = bincode::serialize(&ring).unwrap();
+        let mut restored: DedupRing = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(restored.iter().next().unwrap().0, (7, 257));
+        assert_eq!(restored.get(&(7, 257)), Some(&value(257)));
+        assert!(restored.iter().eq(ring.iter()));
+        assert_eq!(restored.insert((7, 0), value(0)), Some((7, 257)));
+        let mut copy = ring.clone();
+        assert_eq!(copy.insert((7, 0), value(0)), Some((7, 257)));
+        assert_eq!(ring.get(&(7, 257)), Some(&value(257)));
+    }
+
+    #[test]
     fn sm_reserve_commit_dedup_release_recycle() {
         let shared = SmSharedView::new_for_shard(0, 1, 2);
         let mut data = PmStateData::new_for_shard(0, 1, 2);
@@ -1005,8 +1273,8 @@ mod tests {
         };
         let r = data.apply_command(
             PmCommand::CommitAllocs {
-                session_table: vec!["sess-1".into()],
-                entries: vec![entry.clone()],
+                session_table: Arc::new(vec!["sess-1".into()]),
+                entries: Arc::new(vec![entry.clone()]),
                 now_ms: 1000,
             },
             &shared.dedup_cache,
@@ -1025,8 +1293,8 @@ mod tests {
         // 3. Retry same (c1, 42) -> deduplicated!
         let r2 = data.apply_command(
             PmCommand::CommitAllocs {
-                session_table: vec!["sess-1".into()],
-                entries: vec![entry],
+                session_table: Arc::new(vec!["sess-1".into()]),
+                entries: Arc::new(vec![entry]),
                 now_ms: 1100,
             },
             &shared.dedup_cache,

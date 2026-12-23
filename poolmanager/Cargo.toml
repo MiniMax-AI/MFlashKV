@@ -16,6 +16,7 @@ futures = "0.3"
 dashmap = "6"
 arc-swap = "1"
 bytes = "1"
+smallvec = "1"
 prost = "0.13"
 prost-build = "0.13"
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
@@ -25,6 +26,7 @@ rustc-hash = "2"
 twox-hash = { version = "2", default-features = false, features = ["xxhash3_64", "std"] }
 anyhow = "1"
 thiserror = "1"
+nix = { version = "0.31.3", default-features = false, features = ["poll"] }
 axum = "0.7"
 jemalloc_pprof = "0.6"
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }

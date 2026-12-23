@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [features]
 default = []
+otel = ["pm-proto/otel"]
 rdma = ["pm-proto/rdma"]
+rdma-ibverbs = ["pm-proto/rdma-ibverbs"]
 
 [dependencies]
 pm-proto = { workspace = true }
@@ -22,11 +24,15 @@ futures = { workspace = true }
 dashmap = { workspace = true }
 arc-swap = { workspace = true }
 bytes = { workspace = true }
+smallvec = { workspace = true }
 prost = { workspace = true }
 openraft = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 bincode = { workspace = true }
 rustc-hash = { workspace = true }
 twox-hash = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["time"] }

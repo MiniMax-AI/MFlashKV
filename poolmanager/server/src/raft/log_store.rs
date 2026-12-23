@@ -600,11 +600,27 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
                 .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
                 .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
         }
-        let mut guard = self.inner.write().unwrap();
-        guard.last_purged_log_id = Some(log_id);
-        let keys: Vec<u64> = guard.logs.range(..=log_id.index).map(|(&k, _)| k).collect();
-        for k in keys {
-            guard.logs.remove(&k);
+        // WAL durability and the visible purge boundary are unchanged. Unlink
+        // the prefix under the lock, then free its nested batches outside it.
+        let retired = {
+            let mut guard = self.inner.write().unwrap();
+            guard.last_purged_log_id = Some(log_id);
+            let retained = match log_id.index.checked_add(1) {
+                Some(first) => guard.logs.split_off(&first),
+                None => BTreeMap::new(),
+            };
+            std::mem::replace(&mut guard.logs, retained)
+        };
+        // Bound outstanding background drops even if all shards purge at once.
+        // Small or excess purges fall back to synchronous drop outside the lock.
+        static DROPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        if retired.len() >= 256 {
+            if let Ok(permit) = DROPS.try_acquire() {
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    drop(retired);
+                });
+            }
         }
         Ok(())
     }
@@ -616,6 +632,37 @@ mod tests {
 
     use super::*;
     use crate::raft::state_machine::PmCommand;
+
+    #[tokio::test]
+    async fn large_purge_keeps_suffix_and_handles_max_index() {
+        let mut store = PmLogStore::new_memory();
+        {
+            let mut guard = store.inner.write().unwrap();
+            for index in (1..=300).chain([u64::MAX]) {
+                let log_id = LogId::new(CommittedLeaderId::new(1, 1), index);
+                guard.logs.insert(
+                    index,
+                    Entry {
+                        log_id,
+                        payload: EntryPayload::Blank,
+                    },
+                );
+            }
+        }
+        let boundary = LogId::new(CommittedLeaderId::new(1, 1), 299);
+        store.purge(boundary).await.unwrap();
+        {
+            let guard = store.inner.read().unwrap();
+            assert_eq!(guard.last_purged_log_id, Some(boundary));
+            assert_eq!(
+                guard.logs.keys().copied().collect::<Vec<_>>(),
+                [300, u64::MAX]
+            );
+        }
+        let last = LogId::new(CommittedLeaderId::new(1, 1), u64::MAX);
+        store.purge(last).await.unwrap();
+        assert!(store.inner.read().unwrap().logs.is_empty());
+    }
 
     #[tokio::test]
     async fn wal_persist_replay_truncate_purge_and_torn_tail() {

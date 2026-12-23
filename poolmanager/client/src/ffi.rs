@@ -87,8 +87,16 @@ fn map_client_err(e: ClientError) -> i32 {
     }
 }
 
+// No thread-local borrow is held across block_on. An async request always
+// owns its inputs, and a nested sync call can take an independent buffer.
+thread_local! {
+    static SYNC_REQ: std::cell::Cell<BatchAllocExtentsReq> =
+        std::cell::Cell::new(BatchAllocExtentsReq::default());
+}
+
 #[inline]
 unsafe fn build_batch_req(
+    mut req: BatchAllocExtentsReq,
     eff_req_id: u64,
     client_id: &str,
     items_ptr: *const PmAllocItem,
@@ -106,8 +114,9 @@ unsafe fn build_batch_req(
     };
 
     let mut total_need: usize = 0;
-    let mut proto_items = Vec::with_capacity(raw_items.len());
-    for it in raw_items {
+    req.items
+        .resize_with(raw_items.len(), ExtentAllocItem::default);
+    for (item, it) in req.items.iter_mut().zip(raw_items) {
         if it.session_id.is_null() {
             return Err(PM_ERR_INVALID_ARG);
         }
@@ -115,12 +124,10 @@ unsafe fn build_batch_req(
             return Err(PM_ERR_INVALID_ARG);
         };
         total_need = total_need.saturating_add(it.count as usize);
-        proto_items.push(ExtentAllocItem {
-            session_id: sid.to_owned(),
-            count: it.count,
-            preferred_group_id: it.preferred_group_id,
-            ttl_sec: it.ttl_sec,
-        });
+        sid.clone_into(&mut item.session_id);
+        item.count = it.count;
+        item.preferred_group_id = it.preferred_group_id;
+        item.ttl_sec = it.ttl_sec;
     }
 
     if total_need > 0 && out_buf.is_null() {
@@ -130,11 +137,9 @@ unsafe fn build_batch_req(
         return Err(PM_ERR_BUF_TOO_SMALL);
     }
 
-    Ok(BatchAllocExtentsReq {
-        req_id: eff_req_id,
-        items: proto_items,
-        client_id: client_id.to_owned(),
-    })
+    req.req_id = eff_req_id;
+    client_id.clone_into(&mut req.client_id);
+    Ok(req)
 }
 
 #[inline]
@@ -265,6 +270,8 @@ pub unsafe extern "C" fn pm_client_destroy(handle: *mut PmClientHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
+            #[cfg(feature = "otel")]
+            pm_proto::otel::flush();
         }
     }));
 }
@@ -328,6 +335,11 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents(
         let h = &*handle;
         let eff_req_id = h.client.resolve_req_id(req_id);
         let req = match build_batch_req(
+            if num_items == 1 {
+                SYNC_REQ.with(std::cell::Cell::take)
+            } else {
+                Default::default()
+            },
             eff_req_id,
             h.client.node_id(),
             items,
@@ -340,7 +352,14 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents(
         };
 
         let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
-        match h.rt.block_on(h.client.call_batch_alloc(&req, timeout)) {
+        let result = h.rt.block_on(h.client.call_batch_alloc(&req, timeout));
+        if num_items == 1
+            && req.items[0].session_id.capacity() <= 4096
+            && req.client_id.capacity() <= 4096
+        {
+            SYNC_REQ.with(|slot| slot.set(req));
+        }
+        match result {
             Ok(resp) => match unpack_batch_alloc_resp(resp, out_buf, out_cap) {
                 Ok(written) => {
                     *out_total_written = written;
@@ -367,6 +386,8 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
     cb_ctx: *mut c_void,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "otel")]
+        let start = std::time::Instant::now();
         let Some(cb) = done_cb else {
             return PM_ERR_INVALID_ARG;
         };
@@ -376,6 +397,7 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
         let h = &*handle;
         let eff_req_id = h.client.resolve_req_id(req_id);
         let req = match build_batch_req(
+            Default::default(),
             eff_req_id,
             h.client.node_id(),
             items,
@@ -392,9 +414,16 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
         let out_ptr = SendPtr(out_buf);
         let ctx_ptr = SendPtr(cb_ctx);
 
+        #[cfg(feature = "otel")]
+        let submitted = std::time::Instant::now();
         h.rt.spawn(async move {
             let (out_p, ctx_p) = (out_ptr, ctx_ptr);
-            match client.call_batch_alloc(&req, timeout).await {
+            #[cfg(feature = "otel")]
+            let running = std::time::Instant::now();
+            let result = client.call_batch_alloc(&req, timeout).await;
+            #[cfg(feature = "otel")]
+            let assembled = std::time::Instant::now();
+            match result {
                 Ok(resp) => {
                     let echoed_id = if resp.req_id != 0 { resp.req_id } else { eff_req_id };
                     match unpack_batch_alloc_resp(resp, out_p.0, out_cap) {
@@ -404,6 +433,11 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
                 }
                 Err(e) => cb(ctx_p.0, eff_req_id, map_client_err(e), 0),
             }
+            #[cfg(feature = "otel")]
+            pm_proto::otel::finish(
+                "pm.ffi", None, num_items as usize, start,
+                &[("submitted", submitted), ("running", running), ("assembled", assembled)], None,
+            );
         });
 
         PM_OK

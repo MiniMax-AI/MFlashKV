@@ -10,16 +10,26 @@ name = "pm_proto"
 
 [features]
 default = []
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 rdma = []
+rdma-ibverbs = ["dep:ibverbs", "dep:nix", "dep:smallvec"]
 
 [dependencies]
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"], optional = true }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"], optional = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 dashmap = { workspace = true }
 bytes = { workspace = true }
+smallvec = { workspace = true, optional = true }
 prost = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ibverbs = { git = "https://github.com/jonhoo/rust-ibverbs.git", rev = "33d8d4f434553a4773548380c78ff57c7d83c96a", optional = true }
+nix = { workspace = true, features = ["event"], optional = true }
 
 [build-dependencies]
 prost-build = { workspace = true }

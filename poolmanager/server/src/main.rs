@@ -1,4 +1,6 @@
 mod alloc;
+#[cfg(feature = "otel")]
+use pm_proto::otel;
 mod raft;
 mod server;
 
@@ -8,10 +10,7 @@ use std::{
     collections::BTreeMap,
     env,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -58,6 +57,8 @@ enum AllocMode {
     Fast,
 }
 
+// Only for externally visible timestamps and replicated session leases.
+// Local timeouts and leadership grace must use Instant instead.
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -186,7 +187,6 @@ struct ShardRuntime {
     shared: Arc<SmSharedView>,
     batcher: CommitBatcher,
     term_alloc: ArcSwap<TermAllocState>,
-    leader_since_ms: AtomicU64,
     batch_reqs: PaddedAtomic,
     total_extents: PaddedAtomic,
     audit_every: u64,
@@ -249,6 +249,8 @@ impl ShardRuntime {
         sink: &ClientSink,
         rt_handle: &Handle,
     ) -> DispatchOutcome {
+        #[cfg(feature = "otel")]
+        let start = std::time::Instant::now();
         let alloc_state = self.term_alloc.load();
         if !alloc_state.is_active() {
             let is_leader = current_leader_term_if_self(&self.raft, self.node_id).is_some();
@@ -389,7 +391,11 @@ impl ShardRuntime {
                 let rt_c = rt_handle.clone();
                 let sh_c = self.clone();
 
+                #[cfg(feature = "otel")]
+                let submitted = std::time::Instant::now();
                 let submit_res = self.batcher.try_submit_direct(commit_entry, move |res| {
+                    #[cfg(feature = "otel")]
+                    let ready = std::time::Instant::now();
                     let frame = match res {
                         Ok(None) => ok_frame,
                         Ok(Some(cached)) => {
@@ -425,6 +431,11 @@ impl ShardRuntime {
                         }
                     };
                     sink_c.send_reply(frame, &rt_c);
+                    #[cfg(feature = "otel")]
+                    otel::record(
+                        "pm.server.alloc", sh_c.shard_id, num_items, start,
+                        &[("submitted", submitted), ("ready", ready)],
+                    );
                 });
 
                 if submit_res.is_ok() {
@@ -1054,6 +1065,8 @@ fn print_usage(prog: &str) {
          \x20 --rdma-dev DEV                 RDMA HCA device name (default: auto-detect active HCA)\n\
          \x20 --rdma-gid-idx N               RoCEv2 GID index (default: -1 = auto-detect IPv4 RoCEv2)\n\
          \x20 --rdma-poll-us US              Hybrid adaptive CQ busy-poll window in us (default: 50, 0=event)\n\
+         \x20 --snapshot-builders N          Concurrent snapshot encoders per node (default: 0 = one per shard)\n\
+         \x20 --raft-rdma-stripes N          Outgoing RC connections per Raft peer (default: 1)\n\
          \x20 --rdma-reactors N              O(1)-QP IBV_QPT_UD reactor threads for client RDMA (default: 6)\n\
          \x20 --mode a|b                     a=strong quorum commit (default), b=fast async commit\n\
          \x20 --data-dir DIR                 Enable P2 persistent WAL + snapshot in DIR (omit for P1 memory)\n\
@@ -1063,7 +1076,7 @@ fn print_usage(prog: &str) {
          \x20 --election-timeout-ms MIN-MAX  Raft election timeout range (default: 150-300)\n\
          \x20 --reserve-chunk N              Stripes per ReserveRanges chunk (default: 65536)\n\
          \x20 --batch-size N                 Max entries per CommitAllocs batch (default: 4096)\n\
-         \x20 --batch-wait-us US             Group commit coalescing wait when busy (default: 0)\n\
+         \x20 --batch-wait-us US|auto        Adaptive wait (RDMA: auto, TCP: 0, 0 disables)\n\
          \x20 --batch-inflight N             Max pipelined CommitAllocs writes per shard (default: 2)\n\
          \x20 --snapshot-logs N              Snapshot interval in Raft logs (default: 20000)\n\
          \x20 --lease-scan-ms MS             Session expiry / reclaim scan interval (default: 1000)\n\
@@ -1076,6 +1089,8 @@ fn print_usage(prog: &str) {
     );
 }
 
+const AUTO_BATCH_WAIT_US: u64 = 750;
+
 fn main() -> Result<()> {
     let mut node_id: u64 = 1;
     let mut listen = String::from("0.0.0.0:9527");
@@ -1085,6 +1100,8 @@ fn main() -> Result<()> {
     let mut raft_transport = TransportKind::Tcp;
     let mut client_rdma_ud_enabled = false;
     let mut rdma_reactors: usize = 6;
+    let mut rdma_stripes: usize = 1;
+    let mut snapshot_builders: usize = 0;
     let mut rdma_cfg = RdmaConfig::default();
     let mut mode = AllocMode::Strong;
     let mut data_dir: Option<PathBuf> = None;
@@ -1095,7 +1112,7 @@ fn main() -> Result<()> {
     let mut election_max_ms: u64 = 300;
     let mut reserve_chunk: u64 = 65536;
     let mut batch_size: usize = 4096;
-    let mut batch_wait_us: u64 = 0;
+    let mut batch_wait_us = None;
     let mut batch_inflight: usize = 2;
     let mut snapshot_logs: u64 = 20_000;
     let mut lease_scan_ms: u64 = 1000;
@@ -1181,6 +1198,19 @@ fn main() -> Result<()> {
                 rdma_cfg.poll_us = args[i + 1].parse().context("invalid --rdma-poll-us")?;
                 i += 2;
             }
+            "--snapshot-builders" if i + 1 < args.len() => {
+                snapshot_builders = args[i + 1].parse().context("invalid --snapshot-builders")?;
+                i += 2;
+            }
+            "--raft-rdma-stripes" if i + 1 < args.len() => {
+                rdma_stripes = args[i + 1]
+                    .parse()
+                    .context("invalid --raft-rdma-stripes")?;
+                if rdma_stripes == 0 {
+                    bail!("--raft-rdma-stripes must be positive");
+                }
+                i += 2;
+            }
             "--rdma-reactors" if i + 1 < args.len() => {
                 rdma_reactors = args[i + 1].parse().context("invalid --rdma-reactors")?;
                 i += 2;
@@ -1214,10 +1244,16 @@ fn main() -> Result<()> {
             }
             "--batch-size" if i + 1 < args.len() => {
                 batch_size = args[i + 1].parse().context("invalid --batch-size")?;
+                if batch_size == 0 {
+                    bail!("--batch-size must be positive");
+                }
                 i += 2;
             }
             "--batch-wait-us" if i + 1 < args.len() => {
-                batch_wait_us = args[i + 1].parse().context("invalid --batch-wait-us")?;
+                batch_wait_us = Some(match args[i + 1].as_str() {
+                    "auto" => AUTO_BATCH_WAIT_US,
+                    value => value.parse::<u64>().context("invalid --batch-wait-us")?,
+                });
                 i += 2;
             }
             "--batch-inflight" if i + 1 < args.len() => {
@@ -1306,6 +1342,11 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let batch_wait_us = batch_wait_us.unwrap_or(if raft_transport == TransportKind::Rdma {
+        AUTO_BATCH_WAIT_US
+    } else {
+        0
+    });
     let n_rx = rdma_reactors.clamp(1, 32);
     let client_rdma_ud_pool = if client_rdma_ud_enabled {
         let ctx = shared_rdma_ctx
@@ -1325,6 +1366,8 @@ fn main() -> Result<()> {
         None
     };
 
+    #[cfg(feature = "otel")]
+    otel::init("pm-server", format!("{}-{}", node_id, std::process::id()));
     let started = start_multi_raft(RaftClusterConfig {
         node_id,
         raft_listen: eff_raft_listen,
@@ -1340,6 +1383,8 @@ fn main() -> Result<()> {
         wal_segment_bytes,
         rdma_ctx: raft_rdma_ctx,
         rdma_poll_us: rdma_cfg.poll_us,
+        rdma_stripes,
+        snapshot_builders,
     })?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1349,6 +1394,17 @@ fn main() -> Result<()> {
         .build()
         .context("failed to build business tokio runtime")?;
 
+    // Keep the Raft runtime on the synchronous stack. Dropping a Tokio
+    // runtime inside this future would mask startup errors (e.g. bind).
+    // Schedule RDMA group commits alongside OpenRaft so the write and its
+    // completion do not wake a second runtime. Client RPCs, watches and
+    // slow paths remain on the business runtime.
+    let commit_runtime = if raft_transport == TransportKind::Rdma {
+        started.raft_rt.handle()
+    } else {
+        rt.handle()
+    };
+    let shard_handles = &started.shards;
     rt.block_on(async move {
         let listener = TcpListener::bind(&listen)
             .await
@@ -1359,20 +1415,23 @@ fn main() -> Result<()> {
             println!("[pm_pprof] listening on http://{bound}/debug/pprof/heap");
         }
 
-        let mut shard_runtimes = Vec::with_capacity(started.shards.len());
-        let num_shards = started.shards.len();
-        for h in &started.shards {
+        let mut shard_runtimes = Vec::with_capacity(shard_handles.len());
+        let num_shards = shard_handles.len();
+        for h in shard_handles {
             let hint_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> = {
                 let r = h.raft.clone();
                 Arc::new(move || current_leader_client_addr(&r))
             };
             let batcher = CommitBatcher::spawn(
+                commit_runtime,
+                #[cfg(feature = "otel")]
+                h.shard_id,
                 h.raft.clone(),
                 batch_size,
                 batch_wait_us,
                 batch_inflight,
                 hint_fn,
-            );
+            )?;
             shard_runtimes.push(Arc::new(ShardRuntime {
                 node_id,
                 shard_id: h.shard_id,
@@ -1383,7 +1442,6 @@ fn main() -> Result<()> {
                 shared: h.shared.clone(),
                 batcher,
                 term_alloc: ArcSwap::from_pointee(TermAllocState::inactive()),
-                leader_since_ms: AtomicU64::new(0),
                 batch_reqs: PaddedAtomic::new(0),
                 total_extents: PaddedAtomic::new(0),
                 audit_every,
@@ -1458,8 +1516,6 @@ fn main() -> Result<()> {
                                     let alloc_state =
                                         TermAllocState::from_chunks(new_term, &chunks, low_wm);
                                     sh_w.term_alloc.store(Arc::new(alloc_state));
-                                    sh_w.leader_since_ms
-                                        .store(now_unix_ms(), Ordering::Release);
                                     armed_term = new_term;
 
                                     let ver = sh_w.shared.layout_version.load(Ordering::Acquire);
@@ -1499,7 +1555,6 @@ fn main() -> Result<()> {
                     } else if !is_leader && armed_term != 0 {
                         sh_w.term_alloc
                             .store(Arc::new(TermAllocState::inactive()));
-                        sh_w.leader_since_ms.store(0, Ordering::Release);
                         armed_term = 0;
                     }
 
@@ -1562,11 +1617,9 @@ fn main() -> Result<()> {
                     ticker.tick().await;
                     let now = now_unix_ms();
                     for sh in &st_scan.shards {
-                        if !sh.term_alloc.load().is_active() {
+                        let Some(leader_uptime) = sh.term_alloc.load().leader_uptime_ms() else {
                             continue;
-                        }
-                        let leader_since = sh.leader_since_ms.load(Ordering::Acquire);
-                        let leader_uptime = now.saturating_sub(leader_since);
+                        };
 
                         let expired = sh.shared.expired_sessions_past_grace(now, leader_uptime);
                         for sid in expired {
@@ -1675,7 +1728,6 @@ fn main() -> Result<()> {
         .await
         .context("server terminated with error")?;
 
-        drop(started);
         Ok(())
     })
 }

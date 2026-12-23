@@ -366,7 +366,7 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
                            uint32_t io_workers, uint32_t threads, uint32_t batch_items,
                            uint32_t count_per_item, uint32_t warmup_sec, uint32_t duration_sec,
                            uint32_t timeout_ms, PushStats& push_stats,
-                           const std::string& dump_path) {
+                           const std::string& dump_path, const std::string& hist_path) {
     const uint32_t cap = std::max<uint32_t>(batch_items * count_per_item, 1);
     const bool dump_enabled = !dump_path.empty();
 
@@ -459,6 +459,7 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
         merged.insert(merged.end(), v.begin(), v.end());
     }
 
+    write_lat_hist(hist_path, merged);
     print_report(cli, "sync", addr, conns, io_workers, threads, batch_items, count_per_item,
                  elapsed_sec, total_ok.load(), total_err.load(), push_stats.push_count.load(),
                  merged, outage);
@@ -828,7 +829,7 @@ int main(int argc, char** argv) {
         exit_code = run_smoke_test(cli, push_stats, wait_push_ms);
     } else if (mode == "sync") {
         run_sync_bench(cli, addr, conns, io_workers, threads, batch_items, count_per_item,
-                       warmup_sec, duration_sec, timeout_ms, push_stats, dump_path);
+                       warmup_sec, duration_sec, timeout_ms, push_stats, dump_path, hist_path);
     } else if (mode == "async") {
         run_async_bench(cli, addr, conns, io_workers, inflight, batch_items, count_per_item,
                         warmup_sec, duration_sec, timeout_ms, target_qps, push_stats, dump_path,

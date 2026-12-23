@@ -60,6 +60,8 @@ pub struct RaftClusterConfig {
     pub wal_segment_bytes: u64,
     pub rdma_ctx: Option<Arc<PmRdmaContext>>,
     pub rdma_poll_us: u64,
+    pub rdma_stripes: usize,
+    pub snapshot_builders: usize,
 }
 
 pub struct RaftShardHandle {
@@ -71,7 +73,7 @@ pub struct RaftShardHandle {
 pub struct StartedMultiRaft {
     pub shards: Vec<RaftShardHandle>,
     /// Keep the dedicated Multi-Raft Tokio runtime alive for the lifetime of the server.
-    pub _raft_rt: tokio::runtime::Runtime,
+    pub raft_rt: tokio::runtime::Runtime,
 }
 
 /// Start `num_shards` independent OpenRaft instances multiplexed over a single Raft RPC port,
@@ -79,8 +81,17 @@ pub struct StartedMultiRaft {
 /// Initial leadership is balanced evenly across peers (`shard_id % peers.len()`).
 pub fn start_multi_raft(cfg: RaftClusterConfig) -> Result<StartedMultiRaft> {
     let num_shards = cfg.num_shards.max(1);
-    let raft_workers = (num_shards / 2).clamp(2, 8);
-    let raft_rt = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let max_workers = if cfg.rdma_ctx.is_some() {
+        // CQ threads submit work from outside this runtime. Check the global
+        // queue regularly even while local replication tasks keep it busy.
+        builder.global_queue_interval(7);
+        6
+    } else {
+        8
+    };
+    let raft_workers = (num_shards / 2).clamp(2, max_workers);
+    let raft_rt = builder
         .worker_threads(raft_workers)
         .thread_name("pm-raft-rt")
         .enable_all()
@@ -103,14 +114,24 @@ pub fn start_multi_raft(cfg: RaftClusterConfig) -> Result<StartedMultiRaft> {
 
         let rdma_ctx = cfg.rdma_ctx;
         let transport_desc = match &rdma_ctx {
-            Some(ctx) => format!("rdma({} poll_us={})", ctx.info, cfg.rdma_poll_us),
+            Some(ctx) => format!(
+                "rdma({} poll_us={} stripes={})",
+                ctx.info, cfg.rdma_poll_us, cfg.rdma_stripes
+            ),
             None => "tcp".to_string(),
         };
 
-        let conn_pool = RaftConnPool::new(rdma_ctx.clone());
+        let conn_pool = RaftConnPool::new(rdma_ctx.clone(), cfg.rdma_stripes);
         let total_groups = (cfg.num_stripe_groups as usize).max(num_shards);
         let mut handles = Vec::with_capacity(num_shards);
         let mut raw_rafts = Vec::with_capacity(num_shards);
+
+        // All shards on this node compete for the same CPU and memory bandwidth.
+        let encoders = match cfg.snapshot_builders {
+            0 => num_shards,
+            n => n.min(num_shards),
+        };
+        let snapshot_slots = Arc::new(tokio::sync::Semaphore::new(encoders));
 
         for s in 0..num_shards {
             let local_groups = ((total_groups + num_shards - 1 - s) / num_shards).max(1) as u32;
@@ -125,8 +146,9 @@ pub fn start_multi_raft(cfg: RaftClusterConfig) -> Result<StartedMultiRaft> {
             let shared = Arc::new(SmSharedView::new_for_shard(s, num_shards, local_groups));
             let log_store = PmLogStore::open(shard_dir.clone(), cfg.wal_sync, cfg.wal_segment_bytes)
                 .with_context(|| format!("failed to open Raft log store for shard {s}"))?;
-            let sm_store = PmStateMachineStore::open(shared.clone(), shard_dir)
-                .with_context(|| format!("failed to open Raft SM store for shard {s}"))?;
+            let sm_store =
+                PmStateMachineStore::open(shared.clone(), shard_dir, snapshot_slots.clone())
+                    .with_context(|| format!("failed to open Raft SM store for shard {s}"))?;
             let network = PmNetworkFactory::new(s as u32, conn_pool.clone());
 
             let raft = Raft::new(cfg.node_id, or_cfg.clone(), network, log_store, sm_store)
@@ -237,7 +259,7 @@ pub fn start_multi_raft(cfg: RaftClusterConfig) -> Result<StartedMultiRaft> {
 
     Ok(StartedMultiRaft {
         shards,
-        _raft_rt: raft_rt,
+        raft_rt,
     })
 }
 

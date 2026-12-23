@@ -11,7 +11,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
 default = []
+otel = ["pm-proto/otel"]
 rdma = ["pm-proto/rdma"]
+rdma-ibverbs = ["pm-proto/rdma-ibverbs"]
 jemalloc-global = []
 
 [dependencies]

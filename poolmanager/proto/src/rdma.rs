@@ -1,5 +1,6 @@
 use std::env;
 use std::io;
+#[allow(unused_imports)]
 use std::sync::Arc;
 #[cfg(all(feature = "rdma", target_os = "linux"))]
 use std::collections::{HashMap, VecDeque};
@@ -208,7 +209,7 @@ impl ChunkReassembler {
         if chunk_cnt == 1 && chunk_idx == 0 {
             self.reset();
             if payload.len() >= total {
-                return Some(Bytes::copy_from_slice(&payload[..total]));
+                return Some(crate::transport::copy_frame(&payload[..total]));
             }
             return None;
         }
@@ -293,7 +294,7 @@ impl UdChunkReassembler {
         // Fast path: 1-chunk datagram (zero map lookup, zero partial allocation).
         if chunk_cnt == 1 {
             if payload.len() >= total {
-                return Some(Bytes::copy_from_slice(&payload[..total]));
+                return Some(crate::transport::copy_frame(&payload[..total]));
             }
             return None;
         }
@@ -381,6 +382,10 @@ pub fn chunk_count_for_len(len: usize, max_chunk_payload: usize) -> u16 {
 // ============================================================================
 // Real Linux libibverbs RDMA backend (`--features rdma`)
 // ============================================================================
+#[cfg(all(feature = "rdma-ibverbs", not(feature = "rdma"), target_os = "linux"))]
+#[path = "rdma_ibverbs.rs"]
+mod imp;
+
 #[cfg(all(feature = "rdma", target_os = "linux"))]
 mod imp {
     use super::*;
@@ -728,8 +733,8 @@ mod imp {
         #[inline]
         pub fn is_alive(&self) -> bool {
             match &self.inner {
-                ChannelInner::Dedicated(q) => q.alive.load(Ordering::Acquire),
-                ChannelInner::Ud(s) => s.alive.load(Ordering::Acquire),
+                ChannelInner::Dedicated(q) => q.alive.load(Ordering::SeqCst),
+                ChannelInner::Ud(s) => s.alive.load(Ordering::SeqCst),
             }
         }
 
@@ -738,7 +743,7 @@ mod imp {
         pub fn close(&self) {
             match &self.inner {
                 ChannelInner::Dedicated(q) => {
-                    q.alive.store(false, Ordering::Release);
+                    q.alive.store(false, Ordering::SeqCst);
                     if !q.close_req.swap(true, Ordering::SeqCst) {
                         let guard = q.tx.lock().unwrap();
                         if guard.wake_ptr != 0 {
@@ -747,10 +752,10 @@ mod imp {
                     }
                 }
                 ChannelInner::Ud(s) => {
-                    if s.alive.swap(false, Ordering::AcqRel) {
+                    if s.alive.swap(false, Ordering::SeqCst) {
                         {
                             let mut cmds_g = s.reactor.cmds.lock().unwrap();
-                            if !s.reactor.shutdown.load(Ordering::Acquire) {
+                            if !s.reactor.shutdown.load(Ordering::SeqCst) {
                                 cmds_g.push_back(UdReactorCmd::ClosePeer {
                                     peer_id: s.peer_id,
                                     state: s.clone(),
@@ -768,7 +773,7 @@ mod imp {
         pub fn send(&self, frame: Bytes) -> RdmaResult<()> {
             match &self.inner {
                 ChannelInner::Dedicated(q) => {
-                    if !q.alive.load(Ordering::Acquire) {
+                    if !q.alive.load(Ordering::SeqCst) {
                         return Err(RdmaError::ChannelClosed);
                     }
                     let mut guard = q.tx.lock().unwrap();
@@ -786,14 +791,14 @@ mod imp {
                     Ok(())
                 }
                 ChannelInner::Ud(s) => {
-                    if !s.alive.load(Ordering::Acquire) {
+                    if !s.alive.load(Ordering::SeqCst) {
                         return Err(RdmaError::ChannelClosed);
                     }
                     {
                         let mut tx_g = s.tx.lock().unwrap();
                         tx_g.push_back(frame);
                     }
-                    if !s.queued.swap(true, Ordering::AcqRel) {
+                    if !s.queued.swap(true, Ordering::SeqCst) {
                         let mut r_g = s.reactor.ready.lock().unwrap();
                         if r_g.wake_ptr == 0 {
                             return Err(RdmaError::ChannelClosing);
@@ -887,7 +892,7 @@ mod imp {
                 let mut idle_iters: u32 = 0;
 
                 'io: loop {
-                    if q_thr.close_req.load(Ordering::Acquire) {
+                    if q_thr.close_req.load(Ordering::SeqCst) {
                         break 'io;
                     }
                     let mut did_work = false;
@@ -911,7 +916,7 @@ mod imp {
                         did_work = true;
                     }
 
-                    if q_thr.has_tx.load(Ordering::Acquire) {
+                    if q_thr.has_tx.load(Ordering::SeqCst) {
                         let mut guard = q_thr.tx.lock().unwrap();
                         if local_tx.is_empty() {
                             std::mem::swap(&mut guard.frames, &mut local_tx);
@@ -920,7 +925,7 @@ mod imp {
                                 local_tx.push_back(f);
                             }
                         }
-                        q_thr.has_tx.store(false, Ordering::Release);
+                        q_thr.has_tx.store(false, Ordering::SeqCst);
                     }
 
                     let mut budget = unsafe { pm_rdma_conn_send_budget(conn) };
@@ -1024,21 +1029,21 @@ mod imp {
                         )
                     };
                     if n2 < 0 {
-                        q_thr.sleeping.store(false, Ordering::Release);
+                        q_thr.sleeping.store(false, Ordering::SeqCst);
                         break 'io;
                     }
                     if q_thr.close_req.load(Ordering::SeqCst) {
-                        q_thr.sleeping.store(false, Ordering::Release);
+                        q_thr.sleeping.store(false, Ordering::SeqCst);
                         break 'io;
                     }
                     if n2 > 0 || q_thr.has_tx.load(Ordering::SeqCst) {
-                        q_thr.sleeping.store(false, Ordering::Release);
+                        q_thr.sleeping.store(false, Ordering::SeqCst);
                         idle_iters = 0;
                         continue;
                     }
 
                     let wr = unsafe { pm_rdma_conn_wait(conn, 50) };
-                    q_thr.sleeping.store(false, Ordering::Release);
+                    q_thr.sleeping.store(false, Ordering::SeqCst);
                     if wr < 0 {
                         break 'io;
                     }
@@ -1047,7 +1052,7 @@ mod imp {
                     }
                 }
 
-                q_thr.alive.store(false, Ordering::Release);
+                q_thr.alive.store(false, Ordering::SeqCst);
                 {
                     let mut guard = q_thr.tx.lock().unwrap();
                     guard.wake_ptr = 0;
@@ -1326,7 +1331,7 @@ mod imp {
             return;
         };
         unsafe { pm_rdma_ud_reactor_unregister_peer(raw_r, entry.raw_peer) };
-        entry.state.alive.store(false, Ordering::Release);
+        entry.state.alive.store(false, Ordering::SeqCst);
         {
             let mut tx_g = entry.state.tx.lock().unwrap();
             tx_g.clear();
@@ -1392,13 +1397,13 @@ mod imp {
                     let mut closed_buf = [0u32; 32];
 
                     loop {
-                        if sh_thr.shutdown.load(Ordering::Acquire) {
+                        if sh_thr.shutdown.load(Ordering::SeqCst) {
                             break;
                         }
                         let mut did_work = false;
 
                         // 0. Process pending AddPeer / ClosePeer commands.
-                        if sh_thr.has_cmds.load(Ordering::Acquire) {
+                        if sh_thr.has_cmds.load(Ordering::SeqCst) {
                             let mut cmds_g = sh_thr.cmds.lock().unwrap();
                             while let Some(cmd) = cmds_g.pop_front() {
                                 match cmd {
@@ -1463,7 +1468,7 @@ mod imp {
                                     }
                                 }
                             }
-                            sh_thr.has_cmds.store(false, Ordering::Release);
+                            sh_thr.has_cmds.store(false, Ordering::SeqCst);
                         }
 
                         // 1. Poll shared UD CQ (up to 64 WCs, 1 batched ibv_post_recv repost).
@@ -1480,7 +1485,7 @@ mod imp {
                         }
 
                         // 2. Pull newly ready outbound peer_ids (O(1) swap when local_ready empty).
-                        if sh_thr.has_ready.load(Ordering::Acquire) {
+                        if sh_thr.has_ready.load(Ordering::SeqCst) {
                             let mut rg = sh_thr.ready.lock().unwrap();
                             if st.local_ready.is_empty() {
                                 std::mem::swap(&mut rg.peer_ids, &mut st.local_ready);
@@ -1489,7 +1494,7 @@ mod imp {
                                     st.local_ready.push_back(pid);
                                 }
                             }
-                            sh_thr.has_ready.store(false, Ordering::Release);
+                            sh_thr.has_ready.store(false, Ordering::SeqCst);
                         }
 
                         // 3. Stage chunks across ALL ready peers onto the SINGLE shared UD QP
@@ -1644,7 +1649,7 @@ mod imp {
                             || sh_thr.has_cmds.load(Ordering::SeqCst)
                             || sh_thr.shutdown.load(Ordering::SeqCst)
                         {
-                            sh_thr.sleeping.store(false, Ordering::Release);
+                            sh_thr.sleeping.store(false, Ordering::SeqCst);
                             idle_iters = 0;
                             continue;
                         }
@@ -1659,7 +1664,7 @@ mod imp {
                                 &mut n_closed,
                             )
                         };
-                        sh_thr.sleeping.store(false, Ordering::Release);
+                        sh_thr.sleeping.store(false, Ordering::SeqCst);
                         if n_closed > 0 {
                             for &pid in &closed_buf[..(n_closed as usize)] {
                                 let is_dead = st
@@ -1695,7 +1700,7 @@ mod imp {
                                 unsafe { pm_rdma_ud_peer_destroy(raw_peer.0) };
                             }
                         }
-                        sh_thr.has_cmds.store(false, Ordering::Release);
+                        sh_thr.has_cmds.store(false, Ordering::SeqCst);
                     }
                     let all_pids: Vec<u32> = st.peers.keys().copied().collect();
                     for pid in all_pids {
@@ -1980,7 +1985,10 @@ mod imp {
 // ============================================================================
 // Non-RDMA / non-Linux stub so default builds & macOS work with 0 dependencies
 // ============================================================================
-#[cfg(not(all(feature = "rdma", target_os = "linux")))]
+#[cfg(not(any(
+    all(feature = "rdma", target_os = "linux"),
+    all(feature = "rdma-ibverbs", target_os = "linux")
+)))]
 mod imp {
     use super::*;
 

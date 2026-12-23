@@ -8,3 +8,6 @@ pub mod proto {
 
 pub mod rdma;
 pub mod transport;
+
+#[cfg(feature = "otel")]
+pub mod otel;

@@ -119,6 +119,13 @@ impl Drop for RawConn {
     }
 }
 
+// try_join_all polls the shard futures in this task. Keep just the last
+// response, including across worker migrations, without a shared map.
+#[cfg(feature = "otel")]
+tokio::task_local! {
+    static LAST_UD: Cell<Option<pm_proto::otel::UdAttempt>>;
+}
+
 impl RawConn {
     async fn connect(
         addr: &str,
@@ -130,18 +137,19 @@ impl RawConn {
             let pending = Arc::new(PendingMap::with_capacity(1024));
             let pending_rx = pending.clone();
             let pending_close = pending.clone();
-            let on_frame = move |frame: Bytes, _ch: &Arc<RdmaChannel>| {
+            let on_frame = move |mut frame: Bytes, _ch: &Arc<RdmaChannel>| {
                 if frame.len() < HDR_LEN {
                     return;
                 }
                 let wire_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                 let op = u16::from_be_bytes(frame[8..10].try_into().unwrap());
                 let flags = u16::from_be_bytes(frame[10..12].try_into().unwrap());
-                let body = frame.slice(HDR_LEN..);
+                bytes::Buf::advance(&mut frame, HDR_LEN);
+                let body = frame;
                 if wire_id == PUSH_REQ_ID {
                     let _ = push_tx.try_send((op, body));
                 } else if let Some((_, resp_tx)) = pending_rx.remove(&wire_id) {
-                    let _ = resp_tx.send((flags, body));
+                    let _ = resp_tx.send(PendingReply::new(flags, body));
                 }
             };
             let on_close = move || {
@@ -182,7 +190,7 @@ impl RawConn {
                 if wire_id == PUSH_REQ_ID {
                     let _ = push_tx.try_send((op, body));
                 } else if let Some((_, resp_tx)) = pending_rd.remove(&wire_id) {
-                    let _ = resp_tx.send((flags, body));
+                    let _ = resp_tx.send(PendingReply::new(flags, body));
                 }
             }
             alive_rd.store(false, Ordering::Release);
@@ -210,6 +218,7 @@ impl RawConn {
         op: u16,
         req: &Req,
         timeout: Duration,
+        #[cfg(feature = "otel")] shard: usize,
     ) -> Result<Resp, ClientError> {
         if !self.is_alive() {
             return Err(ClientError::Disconnected);
@@ -224,7 +233,7 @@ impl RawConn {
         self.pending.insert(wire_id, resp_tx);
         let mut guard = InFlightGuard::new(wire_id, &self.pending);
 
-        let (flags, resp_bytes) = match &self.transport {
+        let reply = match &self.transport {
             ConnTransport::Tcp { tx, .. } => {
                 tx.send(frame)
                     .await
@@ -237,6 +246,8 @@ impl RawConn {
             ConnTransport::Rdma(ch) => {
                 // Standard IBV_QPT_UD: retransmit same idempotent frame on packet loss
                 // (20ms -> 40ms -> 80ms -> 160ms) until reply or overall RPC timeout.
+                #[cfg(feature = "otel")]
+                let (send, mut retransmits) = (Instant::now(), 0);
                 ch.send(frame.clone())
                     .map_err(|_| ClientError::Disconnected)?;
                 let deadline = tokio::time::Instant::now() + timeout;
@@ -248,7 +259,19 @@ impl RawConn {
                     }
                     let wait = rto.min(deadline - now);
                     match tokio::time::timeout(wait, &mut resp_rx).await {
-                        Ok(Ok(pair)) => break pair,
+                        Ok(Ok(pair)) => {
+                            #[cfg(feature = "otel")]
+                            let _ = LAST_UD.try_with(|slot| {
+                                slot.set(Some(pm_proto::otel::UdAttempt {
+                                    shard,
+                                    send,
+                                    delivered: pair.delivered,
+                                    received: Instant::now(),
+                                    retransmits,
+                                }));
+                            });
+                            break pair;
+                        }
                         Ok(Err(_)) => return Err(ClientError::Disconnected),
                         Err(_) => {
                             if tokio::time::Instant::now() >= deadline {
@@ -259,6 +282,8 @@ impl RawConn {
                             }
                             ch.send(frame.clone())
                                 .map_err(|_| ClientError::Disconnected)?;
+                            #[cfg(feature = "otel")]
+                            { retransmits += 1; }
                             rto = (rto * 2).min(Duration::from_millis(200));
                         }
                     }
@@ -268,10 +293,10 @@ impl RawConn {
 
         guard.disarm();
 
-        if (flags & FLAG_ERR) != 0 {
+        if (reply.flags & FLAG_ERR) != 0 {
             return Err(ClientError::ServerFlagErr);
         }
-        Ok(Resp::decode(resp_bytes)?)
+        Ok(Resp::decode(reply.body)?)
     }
 }
 
@@ -400,6 +425,8 @@ async fn discover_topology(
                 OpCode::OpPing as u16,
                 &ping,
                 Duration::from_millis(150),
+                #[cfg(feature = "otel")]
+                0,
             )
             .await
         {
@@ -449,8 +476,9 @@ struct BgGuard {
 
 impl Drop for BgGuard {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.shutdown.store(true, Ordering::SeqCst);
+        // One heartbeat task. Keep a permit if it has not entered select! yet.
+        self.notify.notify_one();
     }
 }
 
@@ -502,6 +530,8 @@ impl PmClient {
         num_conns: usize,
         heartbeat_interval: Duration,
     ) -> ClientResult<(Self, mpsc::Receiver<(u16, Bytes)>)> {
+        #[cfg(feature = "otel")]
+        pm_proto::otel::init("pm-client", std::process::id().to_string());
         if let Ok(pprof_addr) = std::env::var("PM_PPROF_LISTEN") {
             let pprof_addr = pprof_addr.trim().to_owned();
             if !pprof_addr.is_empty() && !CLI_PPROF_STARTED.swap(true, Ordering::AcqRel) {
@@ -631,7 +661,7 @@ impl PmClient {
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.tick().await;
             loop {
-                if bg_shutdown.load(Ordering::Acquire) {
+                if bg_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 tokio::select! {
@@ -639,7 +669,7 @@ impl PmClient {
                     _ = bg_notify.notified() => break,
                     _ = ticker.tick() => {}
                 }
-                if bg_shutdown.load(Ordering::Acquire) {
+                if bg_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 // Reconnect any dead socket / RDMA QP in active host pools.
@@ -675,6 +705,8 @@ impl PmClient {
                         OpCode::OpPing as u16,
                         &req,
                         Duration::from_millis(500),
+                        #[cfg(feature = "otel")]
+                        0,
                     )
                     .await
                 {
@@ -917,7 +949,11 @@ impl PmClient {
                 rem
             };
 
-            match conn.call_proto::<Req, Resp>(op, req, attempt_timeout).await {
+            match conn.call_proto::<Req, Resp>(
+                op, req, attempt_timeout,
+                #[cfg(feature = "otel")]
+                sid,
+            ).await {
                 Ok(resp) => {
                     let (code, hint) = match resp.status_ref() {
                         Some(st) => (
@@ -995,6 +1031,25 @@ impl PmClient {
     /// - Multi-shard fan-out path: splits items by `shard_for_session(session_id, S)`, dispatches
     ///   sub-batches in parallel directly to each shard leader, and reassembles in exact order.
     pub async fn call_batch_alloc(
+        &self,
+        req: &BatchAllocExtentsReq,
+        timeout: Duration,
+    ) -> Result<BatchAllocExtentsResp, ClientError> {
+        #[cfg(feature = "otel")]
+        {
+            return LAST_UD.scope(Cell::new(None), async {
+                let start = Instant::now();
+                let result = self.batch_alloc_inner(req, timeout).await;
+                let last = LAST_UD.with(Cell::take);
+                pm_proto::otel::finish("pm.client.batch", None, req.items.len(), start, &[], last);
+                result
+            }).await;
+        }
+        #[cfg(not(feature = "otel"))]
+        self.batch_alloc_inner(req, timeout).await
+    }
+
+    async fn batch_alloc_inner(
         &self,
         req: &BatchAllocExtentsReq,
         timeout: Duration,
@@ -1114,7 +1169,7 @@ mod tests {
         let (done_tx, mut done_rx) = oneshot::channel();
         tokio::spawn(async move {
             loop {
-                if shutdown.load(Ordering::Acquire) {
+                if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 tokio::select! {

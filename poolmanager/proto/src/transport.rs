@@ -39,7 +39,27 @@ pub fn shard_for_session(session_id: &str, num_shards: usize) -> usize {
     }
 }
 
-pub type PendingMap = DashMap<u64, oneshot::Sender<(u16, Bytes)>>;
+// This hand-off is local to the process. The RDMA wire header stays unchanged.
+pub struct PendingReply {
+    pub flags: u16,
+    pub body: Bytes,
+    #[cfg(feature = "otel")]
+    pub delivered: std::time::Instant,
+}
+
+impl PendingReply {
+    #[inline]
+    pub fn new(flags: u16, body: Bytes) -> Self {
+        Self {
+            flags,
+            body,
+            #[cfg(feature = "otel")]
+            delivered: std::time::Instant::now(),
+        }
+    }
+}
+
+pub type PendingMap = DashMap<u64, oneshot::Sender<PendingReply>>;
 
 pub fn make_codec() -> LengthDelimitedCodec {
     LengthDelimitedCodec::builder()
@@ -48,35 +68,66 @@ pub fn make_codec() -> LengthDelimitedCodec {
         .new_codec()
 }
 
+// Share a small backing allocation across consecutive frames on one thread.
+// A frozen prefix may outlive the thread or be held for UD retransmission.
+// Only reclaim when BytesMut confirms that no outstanding prefix aliases it.
+const FRAME_PAGE: usize = 8192;
+thread_local! {
+    static FRAME_SPARE: std::cell::Cell<BytesMut> = std::cell::Cell::new(BytesMut::new());
+    static FRAME_TAIL: std::cell::Cell<BytesMut> = std::cell::Cell::new(BytesMut::new());
+}
+
+#[inline]
+pub fn frame_buffer(needed: usize) -> BytesMut {
+    if needed > FRAME_PAGE / 4 {
+        return BytesMut::with_capacity(needed);
+    }
+    let mut tail = FRAME_TAIL.with(std::cell::Cell::take);
+    if !tail.try_reclaim(needed) {
+        // Alternate two pages when the last send still holds a slice.
+        tail = FRAME_SPARE.with(|spare| spare.replace(tail));
+        if !tail.try_reclaim(needed) {
+            tail = BytesMut::with_capacity(FRAME_PAGE);
+        }
+    }
+    tail
+}
+
+#[inline]
+pub fn freeze_frame(mut buf: BytesMut) -> Bytes {
+    if buf.capacity() > FRAME_PAGE || buf.len() > FRAME_PAGE / 4 {
+        return buf.freeze();
+    }
+    let frame = buf.split().freeze();
+    FRAME_TAIL.with(|tail| tail.set(buf));
+    frame
+}
+
+#[inline]
+pub(crate) fn copy_frame(payload: &[u8]) -> Bytes {
+    let mut buf = frame_buffer(payload.len());
+    buf.extend_from_slice(payload);
+    freeze_frame(buf)
+}
+
 /// Zero-intermediate-copy frame encoder: encodes 12B header + Protobuf message directly into one BytesMut.
 #[inline]
 pub fn encode_proto_frame<M: Message>(req_id: u64, op: u16, flags: u16, msg: &M) -> Bytes {
-    let mut buf = BytesMut::with_capacity(HDR_LEN + msg.encoded_len());
+    let mut buf = frame_buffer(HDR_LEN + msg.encoded_len());
     buf.put_u64(req_id);
     buf.put_u16(op);
     buf.put_u16(flags);
     let _ = msg.encode(&mut buf);
-    buf.freeze()
-}
-
-/// Encode 12B header + raw payload bytes (e.g., bincode Raft RPC frames).
-#[inline]
-pub fn encode_raw_frame(req_id: u64, op: u16, flags: u16, payload: &[u8]) -> Bytes {
-    let mut buf = BytesMut::with_capacity(HDR_LEN + payload.len());
-    buf.put_u64(req_id);
-    buf.put_u16(op);
-    buf.put_u16(flags);
-    buf.put_slice(payload);
-    buf.freeze()
+    freeze_frame(buf)
 }
 
 #[inline]
 pub fn encode_empty_frame(req_id: u64, op: u16, flags: u16) -> Bytes {
-    let mut buf = BytesMut::with_capacity(HDR_LEN);
+    let mut buf = frame_buffer(HDR_LEN);
     buf.put_u64(req_id);
     buf.put_u16(op);
     buf.put_u16(flags);
-    buf.freeze()
+    freeze_frame(buf)
 }
 
 #[inline]
@@ -142,5 +193,27 @@ impl Drop for InFlightGuard<'_> {
         if self.armed {
             self.map.remove(&self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn immutable_prefix_survives_reuse_and_retransmission() {
+        FRAME_TAIL.with(|tail| tail.set(BytesMut::new()));
+        let first = copy_frame(&[7; 80]);
+        let retry = first.clone();
+        let next = copy_frame(&[8; 32]);
+        assert_eq!(next.as_ptr(), first.as_ptr().wrapping_add(80));
+        drop(first);
+        for byte in 0..=255 {
+            let frame = copy_frame(&[byte; 128]);
+            assert_eq!(&frame[..], &[byte; 128]);
+        }
+        assert_eq!(&retry[..], &[7; 80]);
+        assert_eq!(&next[..], &[8; 32]);
+        assert_eq!(copy_frame(&[1; FRAME_PAGE * 2]).len(), FRAME_PAGE * 2);
     }
 }

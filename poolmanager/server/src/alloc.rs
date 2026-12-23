@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -184,6 +185,126 @@ impl RangeSet {
     }
 }
 
+/// Session ownership only grows until the whole session is released.
+/// Keep immutable prefixes shared when a snapshot and apply overlap. The
+/// allocator's general-purpose RangeSet still owns free-list subtraction.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OwnedRanges {
+    pages: Vec<Arc<RangeSet>>,
+}
+
+impl OwnedRanges {
+    const PAGE: usize = 512;
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.pages.iter().flat_map(|page| page.iter())
+    }
+
+    pub fn len(&self) -> u64 {
+        self.pages.iter().map(|p| p.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    pub fn pages(&self) -> impl Iterator<Item = &RangeSet> {
+        self.pages.iter().map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub fn insert_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if self.pages.is_empty() {
+            self.pages.push(Arc::default());
+        }
+        let last = self.pages.len() - 1;
+        let tail = &self.pages[last].intervals;
+        if tail.len() >= Self::PAGE && start > tail.last().unwrap().1 {
+            let mut next = RangeSet::new();
+            next.insert_range(start, end);
+            self.pages.push(Arc::new(next));
+            return;
+        }
+        if last == 0 || start >= tail[0].0 {
+            Arc::make_mut(&mut self.pages[last]).insert_range(start, end);
+            if self.pages[last].intervals.len() > Self::PAGE * 2 {
+                self.split(last);
+            }
+            return;
+        }
+        self.insert_earlier(start, end);
+    }
+
+    // An attach or recycled allocation can touch older pages. Merge all
+    // intervals it bridges, including adjacency at either page boundary.
+    fn insert_earlier(&mut self, start: u64, end: u64) {
+        let i = self
+            .pages
+            .partition_point(|p| p.intervals.last().unwrap().1 < start);
+        let after = self.pages.partition_point(|p| p.intervals[0].0 <= end);
+        if after > i + 1 {
+            // The new range subsumes every interior page. Only the
+            // right boundary may have a suffix that must be retained.
+            let right = self.pages[after - 1].clone();
+            self.pages.drain(i + 1..after);
+            Arc::make_mut(&mut self.pages[i]).merge_from(&right);
+        }
+        Arc::make_mut(&mut self.pages[i]).insert_range(start, end);
+        let mut page = i;
+        while self.pages[page].intervals.len() > Self::PAGE * 2 {
+            self.split(page);
+            page += 1;
+        }
+    }
+
+    fn split(&mut self, i: usize) {
+        let left = Arc::make_mut(&mut self.pages[i]);
+        let intervals = left.intervals.split_off(Self::PAGE);
+        let total = intervals.iter().map(|&(a, b)| b - a).sum();
+        left.total -= total;
+        self.pages
+            .insert(i + 1, Arc::new(RangeSet { intervals, total }));
+    }
+}
+
+#[test]
+fn owned_pages_match_flat_ranges_across_snapshot_and_reuse() {
+    let mut pages = OwnedRanges::default();
+    let mut flat = RangeSet::new();
+    for n in 0..4096 {
+        pages.insert_range(n * 8, n * 8 + 2);
+        flat.insert_range(n * 8, n * 8 + 2);
+    }
+    let frozen = pages.clone();
+    let initial = bincode::serialize(&pages).unwrap();
+    for n in 0..4096 {
+        let i = (n * 997 % 4096) * 8 + 4;
+        pages.insert_range(i, i + 1);
+        flat.insert_range(i, i + 1);
+    }
+    for (a, b) in [
+        (4090, 4100),
+        (3999, 15210),
+        (12, 12),
+        (1, 30000),
+        (0, 32768),
+    ] {
+        pages.insert_range(a, b);
+        flat.insert_range(a, b);
+        assert!(pages.iter().eq(flat.iter()));
+        assert_eq!(pages.len(), flat.len());
+        let saved = bincode::serialize(&pages).unwrap();
+        let decoded: OwnedRanges = bincode::deserialize(&saved).unwrap();
+        assert!(decoded.iter().eq(flat.iter()));
+    }
+    assert_eq!(initial, bincode::serialize(&frozen).unwrap());
+    let restored: OwnedRanges = bincode::deserialize(&initial).unwrap();
+    assert!(frozen.iter().eq(restored.iter()));
+}
+
 /// Result of a single group's `ReserveRanges` Raft command.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReservedGroupChunk {
@@ -206,6 +327,9 @@ impl PaddedAtomic {
         Self(AtomicU64::new(v))
     }
 }
+
+// A contiguous allocation, or a recycled range followed by a contiguous tail.
+type AllocRanges = smallvec::SmallVec<[(u64, u64); 2]>;
 
 /// Per-group lock-free fast-path allocator owned by a specific Raft leader term.
 #[repr(align(128))]
@@ -274,33 +398,39 @@ impl GroupLocalPool {
         // Do NOT jump `next_generation` forward: each reserved chunk of size N advances
         // state-machine `next_generation` by N, so monotonic +1 per allocated stripe
         // guarantees `local_gen < sm_next_generation` across all leader terms.
-        self.reserving.store(false, Ordering::Release);
-        self.reserve_notify.notify_waiters();
+        self.clear_reserving();
     }
 
     pub fn clear_reserving(&self) {
-        self.reserving.store(false, Ordering::Release);
+        self.reserving.store(false, Ordering::SeqCst);
         self.reserve_notify.notify_waiters();
     }
 
     pub fn try_claim_reserve(&self) -> bool {
-        !self.reserving.swap(true, Ordering::AcqRel)
+        !self.reserving.swap(true, Ordering::SeqCst)
     }
 
     pub async fn wait_reserve(&self) {
-        self.reserve_notify.notified().await;
+        // Register before rechecking. Completion may have raced the failed
+        // claim even before this future was first polled.
+        let done = self.reserve_notify.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        if self.reserving.load(Ordering::SeqCst) {
+            done.await;
+        }
     }
 
     /// Try to allocate `count` stripes from this group's already-reserved pool.
     /// Returns `Some((ranges, gen_base, need_bg_reserve))` on success, or `None` if exhausted.
     #[inline]
-    pub fn try_alloc(&self, count: u64) -> Option<(Vec<(u64, u64)>, u64, bool)> {
+    pub fn try_alloc(&self, count: u64) -> Option<(AllocRanges, u64, bool)> {
         if count == 0 {
-            return Some((Vec::new(), 0, false));
+            return Some((AllocRanges::new(), 0, false));
         }
 
         let mut remaining = count;
-        let mut ranges = Vec::with_capacity(2);
+        let mut ranges = AllocRanges::new();
 
         // 1. Check recycled/extra ranges only if non-empty (zero mutex overhead on hot path).
         if self.extra_count.load(Ordering::Acquire) > 0 {
@@ -384,6 +514,7 @@ impl GroupLocalPool {
 /// Immutable per-term allocator bundle swapped atomically via `ArcSwap` on leader transitions.
 pub struct TermAllocState {
     pub term: u64,
+    activated: Instant,
     pub groups: Vec<Arc<GroupLocalPool>>,
 }
 
@@ -391,6 +522,7 @@ impl TermAllocState {
     pub fn inactive() -> Self {
         Self {
             term: 0,
+            activated: Instant::now(),
             groups: Vec::new(),
         }
     }
@@ -402,7 +534,17 @@ impl TermAllocState {
             .into_iter()
             .map(|c| Arc::new(GroupLocalPool::new(c, low_watermark)))
             .collect();
-        Self { term, groups }
+        Self {
+            term,
+            activated: Instant::now(),
+            groups,
+        }
+    }
+
+    // Keep the local grace interval and its term in the same ArcSwap snapshot.
+    pub fn leader_uptime_ms(&self) -> Option<u64> {
+        self.is_active()
+            .then(|| self.activated.elapsed().as_millis() as u64)
     }
 
     #[inline]
@@ -443,6 +585,45 @@ mod tests {
         assert_eq!(rs.len(), 8);
     }
 
+    #[tokio::test]
+    async fn reserve_completion_before_wait_or_while_waiting() {
+        let pool = GroupLocalPool::new(
+            &ReservedGroupChunk {
+                group_id: 0,
+                free_ranges: vec![],
+                hi_start: 0,
+                hi_end: 0,
+                gen_start: 0,
+            },
+            0,
+        );
+        assert!(pool.try_claim_reserve());
+        assert!(!pool.try_claim_reserve());
+        pool.clear_reserving();
+        assert!(futures::poll!(Box::pin(pool.wait_reserve())).is_ready());
+
+        assert!(pool.try_claim_reserve());
+        let mut waiting = Box::pin(pool.wait_reserve());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        pool.clear_reserving();
+        assert!(futures::poll!(&mut waiting).is_ready());
+    }
+
+    #[test]
+    fn leadership_grace_is_local_to_the_active_term() {
+        assert_eq!(TermAllocState::inactive().leader_uptime_ms(), None);
+        let chunk = ReservedGroupChunk {
+            group_id: 0,
+            free_ranges: vec![],
+            hi_start: 0,
+            hi_end: 1,
+            gen_start: 1,
+        };
+        let mut state = TermAllocState::from_chunks(2, &[chunk], 0);
+        state.activated -= std::time::Duration::from_secs(5);
+        assert!(state.leader_uptime_ms().unwrap() >= 5000);
+    }
+
     #[test]
     fn group_local_pool_alloc_and_extend() {
         let chunk = ReservedGroupChunk {
@@ -456,14 +637,16 @@ mod tests {
 
         // First alloc consumes free_ranges (2..4) + 1 from hi (100..101).
         let (r1, g1, bg1) = pool.try_alloc(3).unwrap();
-        assert_eq!(r1, vec![(2, 4), (100, 101)]);
+        assert!(!r1.spilled());
+        assert_eq!(r1.as_slice(), &[(2, 4), (100, 101)]);
         assert_eq!(g1, 1000);
         assert!(!bg1);
         assert_eq!(pool.available(), 9);
 
         // Drain below watermark (4).
         let (r2, g2, bg2) = pool.try_alloc(7).unwrap();
-        assert_eq!(r2, vec![(101, 108)]);
+        assert!(!r2.spilled());
+        assert_eq!(r2.as_slice(), &[(101, 108)]);
         assert_eq!(g2, 1003);
         assert!(bg2);
 
@@ -479,7 +662,8 @@ mod tests {
             gen_start: 2000,
         });
         let (r3, g3, bg3) = pool.try_alloc(5).unwrap();
-        assert_eq!(r3, vec![(108, 113)]);
+        assert!(!r3.spilled());
+        assert_eq!(r3.as_slice(), &[(108, 113)]);
         assert_eq!(g3, 1010);
         assert!(!bg3);
     }
