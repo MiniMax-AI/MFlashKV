@@ -26,9 +26,9 @@ use pm_proto::{
         ExtentAllocResult, OpCode, PingReq, PingResp, ReleaseSessionReq, ReleaseSessionResp,
         Status,
     },
-    rdma::{parse_client_target, PmRdmaContext, RdmaChannel, RdmaError, RdmaUdReactorPool},
     transport::*,
 };
+use pm_rdma::{parse_client_target, PmRdmaContext, RdmaChannel, RdmaError, RdmaUdReactorPool};
 
 static CLI_PPROF_STARTED: AtomicBool = AtomicBool::new(false);
 

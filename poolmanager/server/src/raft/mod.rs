@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 use log_store::{PmLogStore, WalSyncMode};
 use network::{serve_raft_rpc, PmNetworkFactory, RaftConnPool};
-use pm_proto::rdma::PmRdmaContext;
+use pm_rdma::PmRdmaContext;
 use state_machine::{PmCommand, PmResponse, PmStateMachineStore, SmSharedView};
 
 /// Node descriptor stored in Raft membership so every follower knows the leader's

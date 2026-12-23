@@ -28,12 +28,12 @@ use pm_proto::{
         ConfigPushEvent, ExtentAllocResult, ExtentDescriptor, OpCode, PingReq, PingResp,
         ReleaseSessionReq, ReleaseSessionResp, Status,
     },
-    rdma::{PmRdmaContext, RdmaConfig, RdmaUdReactorPool, TransportKind},
     transport::{
         encode_empty_frame, encode_proto_frame, fnv1a_64, shard_for_session, FLAG_ERR,
         STATUS_NOT_LEADER, STATUS_OK, STATUS_RETRY_LATER,
     },
 };
+use pm_rdma::{PmRdmaContext, RdmaConfig, RdmaUdReactorPool, TransportKind};
 use raft::{
     batcher::{
         map_raft_write_err, BatchCommitError, CommitBatcher, PendingAllocEntry, PendingAllocItem,

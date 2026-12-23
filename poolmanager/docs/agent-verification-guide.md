@@ -63,7 +63,7 @@ done
 cd poolmanager
 cargo test --workspace --offline
 ```
-**通过标准**：全部 6 个单测通过且 **0 warnings**（`pm-proto` 2 个 + `pm-server` 4 个）。
+**通过标准**：工作区单元测试全部通过且无编译警告。
 
 ### 2.2 Linux 构建与分发（含 `--features rdma`）
 将 `poolmanager/` 同步到编译机（如 `NODE1_MGMT:/tmp/pm-verify-src/poolmanager`）后编译。
@@ -74,8 +74,8 @@ cargo test --workspace --offline
 cd /tmp/pm-verify-src/poolmanager
 
 # 1) RDMA 模式（若无 RDMA 硬件则去掉 --features ... 以及 g++ 中的 -libverbs）
-cargo test --offline -p pm-proto -p kvcache-pm -p pm-server \
-  --features pm-proto/rdma,kvcache-pm/rdma,pm-server/rdma
+cargo test --offline -p pm-proto -p pm-rdma -p kvcache-pm -p pm-server \
+  --features pm-rdma/rdma,kvcache-pm/rdma,pm-server/rdma
 
 cargo build --release --offline -p pm-server -p kvcache-pm \
   --features pm-server/rdma,kvcache-pm/rdma

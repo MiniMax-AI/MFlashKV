@@ -28,13 +28,10 @@ use tokio::{
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use crate::raft::{PmNode, PmRaft, TypeConfig};
-use pm_proto::{
-    proto::OpCode,
-    rdma::{
-        accept_rdma_channel, connect_rdma_channel, PmRdmaContext, RdmaChannel, RdmaError,
-        RDMA_HANDSHAKE_LEN, RDMA_HANDSHAKE_MAGIC, RDMA_RAFT_SLOT_SIZE,
-    },
-    transport::*,
+use pm_proto::{proto::OpCode, transport::*};
+use pm_rdma::{
+    accept_rdma_channel, connect_rdma_channel, PmRdmaContext, RdmaChannel, RdmaError,
+    RDMA_HANDSHAKE_LEN, RDMA_HANDSHAKE_MAGIC, RDMA_RAFT_SLOT_SIZE,
 };
 
 #[derive(Debug, Error)]

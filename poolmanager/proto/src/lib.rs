@@ -6,7 +6,6 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/kvcache.pm.v1.rs"));
 }
 
-pub mod rdma;
 pub mod transport;
 
 #[cfg(feature = "otel")]

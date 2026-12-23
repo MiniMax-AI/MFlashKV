@@ -39,7 +39,7 @@ pub fn shard_for_session(session_id: &str, num_shards: usize) -> usize {
     }
 }
 
-// This hand-off is local to the process. The RDMA wire header stays unchanged.
+// This hand-off is local to the process. The wire header stays unchanged.
 pub struct PendingReply {
     pub flags: u16,
     pub body: Bytes,
@@ -104,7 +104,7 @@ pub fn freeze_frame(mut buf: BytesMut) -> Bytes {
 }
 
 #[inline]
-pub(crate) fn copy_frame(payload: &[u8]) -> Bytes {
+pub fn copy_frame(payload: &[u8]) -> Bytes {
     let mut buf = frame_buffer(payload.len());
     buf.extend_from_slice(payload);
     freeze_frame(buf)

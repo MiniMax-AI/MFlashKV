@@ -12,12 +12,13 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 default = []
 otel = ["pm-proto/otel"]
-rdma = ["pm-proto/rdma"]
-rdma-ibverbs = ["pm-proto/rdma-ibverbs"]
+rdma = ["pm-rdma/rdma"]
+rdma-ibverbs = ["pm-rdma/rdma-ibverbs"]
 jemalloc-global = []
 
 [dependencies]
 pm-proto = { workspace = true }
+pm-rdma = { workspace = true }
 pm-pprof = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

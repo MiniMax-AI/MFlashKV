@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["proto", "pprof", "server", "client"]
+members = ["proto", "rdma", "pprof", "server", "client"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license-file = "LICENSE"
 
 [workspace.dependencies]
 pm-proto = { path = "proto" }
+pm-rdma = { path = "rdma" }
 pm-pprof = { path = "pprof" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["codec"] }

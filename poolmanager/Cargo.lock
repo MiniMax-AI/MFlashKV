@@ -978,6 +978,7 @@ dependencies = [
  "futures",
  "pm-pprof",
  "pm-proto",
+ "pm-rdma",
  "prost 0.13.5",
  "thiserror 1.0.69",
  "tokio",
@@ -1388,17 +1389,26 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
- "ibverbs",
- "nix",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "prost 0.13.5",
  "prost-build",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "pm-rdma"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ibverbs",
+ "nix",
+ "pm-proto",
  "smallvec",
  "thiserror 1.0.69",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -1415,6 +1425,7 @@ dependencies = [
  "openraft",
  "pm-pprof",
  "pm-proto",
+ "pm-rdma",
  "prost 0.13.5",
  "rustc-hash",
  "serde",

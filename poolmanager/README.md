@@ -29,6 +29,8 @@ g++ -O3 -std=c++17 -pthread -I client/include client/bench/bench_ffi.cc \
 
 ## RDMA 同步延迟与吞吐测试
 
+[pm-rdma](rdma/) 提供 RC 和 UD 传输，包含 [Rust verbs 后端](rdma/src/verbs.rs)、[C 后端](rdma/csrc/)及[硬件测试](rdma/tests/rdma_ibverbs.rs)。客户端和服务端直接依赖 pm-rdma。两种后端复用 [pm-proto](proto/) 的帧大小限制和缓冲区。
+
 Rust verbs 构建使用 `--features pm-server/rdma-ibverbs,kvcache-pm/rdma-ibverbs`，C verbs 构建使用上面的 `rdma` 特性。分别构建并重新链接 bench_ffi，避免复用另一后端的静态库。
 
 - Raft 使用 RDMA 时，提交任务在独立的 Raft 运行时执行。该运行时最多使用 6 个工作线程，每 7 次调度检查一次全局队列，以处理 CQ 线程提交的任务。每个节点默认对每个对端建立一条出向 RC 连接，分片共享连接。可以用 `--raft-rdma-stripes 2` 将分片分散到两条连接。每增加一条连接，两端各增加一个 CQ 轮询线程。大消息和小消息相互阻塞时应实测更多连接。
@@ -53,7 +55,7 @@ Rust verbs 构建使用 `--features pm-server/rdma-ibverbs,kvcache-pm/rdma-ibver
 cargo test --release --locked --workspace --lib --bins \
   --features pm-server/rdma-ibverbs,kvcache-pm/rdma-ibverbs
 PM_RDMA_DEV=mlx5_bond_0 PM_RDMA_GID_IDX=3 \
-  cargo test --release --locked -p pm-proto --features rdma-ibverbs,otel \
+  cargo test --release --locked -p pm-rdma --features rdma-ibverbs \
   --test rdma_ibverbs -- --ignored --nocapture
 ```
 

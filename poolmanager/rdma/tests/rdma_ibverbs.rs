@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "linux", feature = "rdma-ibverbs", not(feature = "rdma")))]
 
 use bytes::Bytes;
-use pm_proto::rdma::{
+use pm_rdma::{
     accept_rdma_channel, connect_rdma_channel, PmRdmaContext, RdmaConfig, RdmaUdReactorPool,
     RDMA_HANDSHAKE_LEN, RDMA_RAFT_SLOT_SIZE, RDMA_UD_HANDSHAKE_LEN,
 };

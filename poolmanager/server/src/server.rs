@@ -19,10 +19,8 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-use pm_proto::{
-    rdma::{RdmaChannel, RdmaUdReactorPool, RDMA_UD_HANDSHAKE_LEN, RDMA_UD_HANDSHAKE_MAGIC},
-    transport::*,
-};
+use pm_proto::transport::*;
+use pm_rdma::{RdmaChannel, RdmaUdReactorPool, RDMA_UD_HANDSHAKE_LEN, RDMA_UD_HANDSHAKE_MAGIC};
 
 #[derive(Clone)]
 pub enum ClientSink {
