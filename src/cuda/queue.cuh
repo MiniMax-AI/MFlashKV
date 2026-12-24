@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace mflashkv::cuda::detail {
-// Each CTA dedicates a warp to one link; its leader updates the queue doorbells.
+// A link is owned by a warp or the whole block. Only its leader updates the doorbells.
 struct Lanes {
     unsigned mask;
     uint32_t rank, size, leader;
@@ -16,7 +16,10 @@ __device__ __forceinline__ Lanes group() {
     return {size == 32 ? 0xffffffffu : (1u << size) - 1u, lane, size, 0u};
 }
 __device__ __forceinline__ void sync(const Lanes& L) {
-    __syncwarp(L.mask);
+    if (L.size > 32)
+        __syncthreads();
+    else
+        __syncwarp(L.mask);
 }
 // A broadcast is also a memory barrier among the lanes: the leader's queue
 // updates that precede it are visible to the others afterwards (a shuffle

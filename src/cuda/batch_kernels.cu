@@ -7,6 +7,13 @@
 
 namespace mflashkv::cuda {
 namespace {
+// Only local queues support block-wide submission. RoCE uses warp collectives.
+#ifdef MFLASHKV_CUDA_LOCAL_ONLY
+constexpr unsigned kIssueThreads = 256;
+#else
+constexpr unsigned kIssueThreads = 32;
+#endif
+
 template <auto Post>
 __device__ bool submit_wave(DeviceLink* q, const detail::Lanes& lanes, Operation op, const IoRequest* items,
                             uint32_t n, IoStatus* results) {
@@ -30,7 +37,7 @@ __device__ bool submit_wave(DeviceLink* q, const detail::Lanes& lanes, Operation
 }
 
 template <auto Post> __device__ void issue_link(const IoBatch& b, Operation op) {
-    const auto lanes = detail::group();
+    const detail::Lanes lanes{0xffffffffu, threadIdx.x, blockDim.x, 0};
     auto* q = static_cast<DeviceLink*>(b.link);
     const uint32_t count = *b.requests.count;
     const uint32_t wave = nvme::wave_size(count, q->remote.nvme.depth);
@@ -137,7 +144,7 @@ int submit_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Oper
         return 0;
     if (!batches || (op != Operation::Read && op != Operation::Write))
         return -EINVAL;
-    issue<<<n, 32, 0, stream>>>(batches, op);
+    issue<<<n, kIssueThreads, 0, stream>>>(batches, op);
     return launch_status(cudaGetLastError());
 }
 
