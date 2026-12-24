@@ -5,6 +5,7 @@
 相关文档：
 - 架构设计：[docs/raft-design.md](docs/raft-design.md)
 - 性能与高可用实测数据：[docs/benchmark-and-ha-report.md](docs/benchmark-and-ha-report.md)
+- [Rust 与 C RDMA 后端的三机性能及可用性对比（英文）](docs/rdma-backends.md)
 - Agent 自动化验证手册：[docs/agent-verification-guide.md](docs/agent-verification-guide.md)
 
 ## 编译
