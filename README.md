@@ -48,6 +48,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | Component | Requirements | Command |
 |---|---|---|
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
+| [HIP PureLRU](#hip-purelru) | C++17, ROCm with `hipcc`, AMD GPU with cooperative launch (CDNA or RDNA) | `make -j lru-hip ARCH=gfx942` |
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
@@ -70,6 +71,17 @@ Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru
 2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.
 3. Use the returned slots, miss flags and optional evicted keys to move data. The directory reflects reservations immediately. Order the corresponding fills before consuming the data. Device code can query `lru_view` without updating recency.
 4. Finish outstanding work and retire graphs that reference the pool before calling `destroy_lru`.
+
+## HIP PureLRU
+
+[The HIP port](include/mflashkv/lru/hip.hpp) has the same API as the CUDA library, in `mflashkv::hip`, with `hipError_t` and `hipStream_t`. It runs on wave32 and wave64 GPUs: the CUDA 32-lane warp algorithm is kept and each wave64 holds two such groups. HIP has no named barriers, so the pair-merge stage uses block barriers.
+
+```sh
+make lru-hip ARCH=gfx942     # or gfx950, gfx1201, ...
+build/lru/hip/gfx942/test_lru [--full | --bench]
+```
+
+Link `build/lru/hip/<arch>/libmflashkv_lru_hip.a`. `test_lru` replays random batches against a host model and checks hits, victims, evicted keys, recency and the directory. HIP Graphs are not covered by the test.
 
 ## Examples
 
