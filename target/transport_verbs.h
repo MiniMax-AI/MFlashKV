@@ -247,7 +247,7 @@ static int transport_connect(struct kt_target *t,const struct mflashkv_endpoint 
     if(target_state(t)!=MFLASHKV_PREPARED)return -EIO;
     if(peer->abi!=MFLASHKV_ABI || peer->qid!=t->ep.qid || !peer->qpn || peer->qpn>0xffffff)return -EINVAL;
     if(!mflashkv_valid_path_mtu(peer->path_mtu) || peer->path_mtu>t->ep.path_mtu)return -EINVAL;
-    if(!t->ep.lid!=!peer->lid || peer->lid>0xffff)return -EINVAL;
+    if((t->ep.lid==0)!=(peer->lid==0))return -EINVAL;
     memcpy(gid.raw,peer->gid,16);
     a.qp_state=IB_QPS_RTR;a.path_mtu=ib_mtu_int_to_enum(peer->path_mtu);a.dest_qp_num=peer->qpn;
     a.max_dest_rd_atomic=rd_atomic<1?1:rd_atomic>16?16:rd_atomic;a.min_rnr_timer=12;

@@ -34,9 +34,8 @@ struct mflashkv_endpoint {
     __u64 data_dma[MFLASHKV_DEPTH], ns_blocks;
     __u32 lba_bytes, db_stride;
     __u32 qid, depth, buffer_slots, nsid;
-    __u32 buffer_kind, path_mtu;
-    /* Port LID on InfiniBand, where peers are addressed by LID; zero on RoCE. */
-    __u32 lid, reserved;
+    __u16 buffer_kind, lid; /* InfiniBand port LID, zero on RoCE. */
+    __u32 path_mtu;
 };
 struct mflashkv_hbm_request {
     __u32 index, qid;
