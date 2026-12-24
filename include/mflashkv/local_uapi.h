@@ -11,11 +11,16 @@ struct mflashkv_shared_queue {
     __u32 sq_tail, cq_head, cq_phase, flags;
     __u64 partition_start; /* CLAIM only, in 4 KiB blocks from the start of the namespace */
 };
+/* QUERY: entries of a fragmented scratch allocation, zero for a linear
+ * range. CLAIM_MAPPED: supply a userspace array of that many u64 bases in
+ * namespace 4 KiB units. Each entry covers the same power-of-two run. */
+struct mflashkv_block_map { __u64 entries, address; };
 struct mflashkv_local_claim {
     struct mflashkv_request target;
     union {
         struct mflashkv_local_ipc ipc;
         struct mflashkv_shared_queue shared;
+        struct mflashkv_block_map map;
     };
 };
 
@@ -26,6 +31,7 @@ struct mflashkv_local_claim {
 #define MFLASHKV_LOCAL_QUERY   _IOC(_IOC_READ | _IOC_WRITE, 'G', 9, 0)
 #define MFLASHKV_LOCAL_RETURN  _IOW('G', 10, struct mflashkv_shared_queue)
 #define MFLASHKV_LOCAL_CANCEL  _IO('G', 11) /* setup failed before publishing the link */
+#define MFLASHKV_LOCAL_CLAIM_MAPPED _IOC(_IOC_READ | _IOC_WRITE, 'G', 12, 0)
 /* File offsets for the claimed QID. sqdb/cqdb.addr are offsets into the
  * doorbell mapping and sqdb.bytes is its length. DATA maps the whole DRAM slot pool. */
 #define MFLASHKV_LOCAL_DB_OFFSET    0U

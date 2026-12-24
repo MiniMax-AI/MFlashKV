@@ -44,6 +44,59 @@ This experimental option supports CUDA Local with DRAM slots on one PCIe NVMe co
 
 Finish every batch and close each link before `target_ctl stop 0`. STOP restores the original polling flags and releases the block device. If a client exits without returning the queue, STOP retains DMA memory and reports `EIO`. Avoid suspend, controller reset and device removal during a session. There is no automatic recovery. After a reset or lost queue, stop using the device and reboot the test host before reuse.
 
+### Experimental ext4 scratch file
+
+CUDA Local can use a directory on a **disposable test SSD** instead of reserving a raw partition. The module creates an anonymous 0600 file, writes zeros to the entire allocation and releases it on clean STOP. Block IDs start at zero within the file. Existing files cannot be opened this way.
+
+- Keep the Shared build, hardware and trusted-client requirements above. Use a writable ext4 mount with 4 KiB blocks directly on a single-namespace PCIe NVMe device or aligned partition. No LVM, device mapper, RAID, DAX or encryption. Rebuild the module and all CUDA callers together.
+- Leave the Linux driver loaded. Existing poll queues take precedence. With no poll queues, the target can create one private pair only if the controller already granted more pairs than Linux uses. It returns `ENOSPC` if all are in use. No boot setting, controller reset or IRQ queue reassignment is requested.
+- **Risk of data loss.** Use an isolated host with no valuable data on the controller, including other partitions. Confirm the serial independently. The root check cannot identify every backing device in a layered setup. The module holds a filesystem writer and tracks outstanding direct I/O, but ext4 provides no general guarantee that raw block mappings remain valid. Avoid freeze, resize, defragmentation, CPU hotplug, suspend, reset and device removal. A freeze can block until STOP.
+- CPU work includes setup, file initialization, mapping and teardown. The GPU issues commands and polls completions using the existing DRAM slots. A contiguous allocation uses one offset. Fragmented allocations add a lookup table copied to the GPU once per link.
+
+#### Hardware smoke test
+
+Use a fresh checkout and an unloaded target. Set `CACHE_DIR` to an existing directory, `SERIAL` to the expected test SSD serial and `GPU` to the CUDA device index. Check the mount, all users of the controller and free space first. Record a neighboring test file's checksum and stop other polling clients.
+
+```sh
+findmnt -T "${CACHE_DIR:?}"
+lsblk -o NAME,TYPE,MODEL,SERIAL,LOG-SEC,MOUNTPOINTS
+df -h "$CACHE_DIR"
+cat /sys/module/nvme/parameters/poll_queues
+```
+
+Run this block as a unit after checking the device. It writes two 4 KiB blocks in a 16 MiB scratch file.
+
+```sh
+export CACHE_DIR SERIAL GPU
+sh -eu <<'SH'
+: "${CACHE_DIR:?}" "${SERIAL:?}" "${GPU:?}"
+ARCH=sm_80  # sm_120 for RTX 5090
+make cuda-local ARCH="$ARCH" DEPTH=2048
+make target TRANSPORT=local SHARED=1
+bin="build/cuda-local/$ARCH/d2048"
+sudo insmod target/mflashkv_target.ko shared="$CACHE_DIR" scratch_mib=16 serials="$SERIAL"
+trap 'sudo target/target_ctl stop 0 && sudo rmmod mflashkv_target || exit 1' EXIT
+info=$(sudo target/target_ctl query 0 1)
+printf '%s\n' "$info" | grep '^scratch_mib=16 shared '
+tmp=$(mktemp -d)
+head -c 4096 /dev/zero > "$tmp/zero"
+for block in 0 4095; do
+    sudo "$bin/read" --local "$GPU" 0 1 "$block" "$tmp/before"
+    sudo cmp "$tmp/zero" "$tmp/before"
+    head -c 4096 /dev/urandom > "$tmp/in-$block"
+    sudo "$bin/write" --local "$GPU" 0 1 "$block" "$tmp/in-$block"
+done
+for block in 0 4095; do
+    sudo "$bin/read" --local "$GPU" 0 1 "$block" "$tmp/after"
+    sudo cmp "$tmp/in-$block" "$tmp/after"
+done
+rm "$tmp"/zero "$tmp"/in-* "$tmp"/before "$tmp"/after
+rmdir "$tmp"
+SH
+```
+
+Check that STOP and unload succeeded, free space returned and a neighboring test file kept its checksum. If STOP fails, leave the module and DMA buffers in place. Never force unload. A lost queue can require rebooting the isolated host. Report the GPU, SSD model, kernel, LBA size, poll queue count, query output and any error, with serials redacted.
+
 ## CUDA, HIP and MUSA / verbs
 
 The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. On the initiator, CUDA and MUSA callers select the HCA and GID index. HIP callers select the HCA and rocm-xio chooses the GID on port 1.

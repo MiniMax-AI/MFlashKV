@@ -198,8 +198,23 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
             if (gpu.major >= 9 && gpu.gpuDirectRDMAWritesOrdering < cudaGPUDirectRDMAWritesOrderingOwner)
                 throw -ENOTSUP;
         }
+        const uint64_t entries = e.buffer_kind == MFLASHKV_BUFFER_SHARED ? claim.map.entries : 0;
+        std::unique_ptr<uint64_t[]> map;
+        if (entries) {
+            const uint64_t blocks = e.ns_blocks / (kBlockBytes / e.lba_bytes);
+            const uint64_t chunk = blocks / entries;
+            if (!chunk || (chunk & (chunk - 1)) || blocks % entries ||
+                entries > (SIZE_MAX - sizeof(initial)) / sizeof(uint64_t))
+                throw -EINVAL;
+            initial.map_shift = __builtin_ctzll(chunk);
+            map.reset(new (std::nothrow) uint64_t[entries]);
+            if (!map)
+                throw -ENOMEM;
+            claim.map.address = uintptr_t(map.get());
+        }
         // A claim consumes the QID. Only the successful claim owns the current slot addresses.
-        if (ioctl(r->target_fd, MFLASHKV_LOCAL_CLAIM, &claim))
+        const auto cmd = entries ? MFLASHKV_LOCAL_CLAIM_MAPPED : MFLASHKV_LOCAL_CLAIM;
+        if (ioctl(r->target_fd, cmd, &claim))
             throw -errno;
         link->remote.memory.buffer_kind = e.buffer_kind;
         if (int rc = detail::import_slots(initial.remote, e))
@@ -211,7 +226,13 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
             initial.remote.nvme.first_block += s.partition_start;
             initial.state.nvme = {s.sq_tail, s.cq_head, s.cq_phase, MFLASHKV_SHARED_CID_BASE};
         }
-        detail::checked(cudaMalloc(&r->device, sizeof(initial)));
+        const size_t map_bytes = entries * sizeof(uint64_t);
+        detail::checked(cudaMalloc(&r->device, sizeof(initial) + map_bytes));
+        if (map_bytes) {
+            auto* bases = reinterpret_cast<uint64_t*>(r->device + 1);
+            detail::checked(cudaMemcpy(bases, map.get(), map_bytes, cudaMemcpyHostToDevice));
+            initial.block_map = bases;
+        }
         detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         detail::checked(cudaStreamSynchronize(nullptr));
         link->device = r->device;

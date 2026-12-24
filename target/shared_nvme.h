@@ -1,10 +1,10 @@
-/* Optional CUDA Local path. The native PCI driver owns the controller,
- * SQ/CQ allocations and doorbells for the entire session. */
+/* Optional CUDA Local path. The native PCI driver retains the controller. */
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/nvme_ioctl.h>
 #include <linux/version.h>
 #include "nvme_queue.generated.h"
+#include "shared_scratch.h"
 
 #if !defined(CONFIG_X86_64) || \
     (!(LINUX_VERSION_MAJOR == 5 && LINUX_VERSION_PATCHLEVEL == 15) && \
@@ -28,6 +28,23 @@ static int check_shared_format(struct nvme_ctrl *ctrl, u32 nsid)
     if (!ns)
         return -ENOMEM;
     cmd.identify.opcode = nvme_admin_identify;
+    if (scratch_mib) {
+        struct nvme_id_ctrl *id = (void *)ns;
+        char serial[sizeof(id->sn) + 1] = {};
+
+        BUILD_BUG_ON(sizeof(*id) != sizeof(*ns));
+        cmd.identify.cns = NVME_ID_CNS_CTRL;
+        ret = nvme_submit_sync_cmd(ctrl->admin_q, &cmd, id, sizeof(*id));
+        if (!ret) {
+            memcpy(serial, id->sn, sizeof(id->sn));
+            if (strcmp(strim(serial), serials[0]))
+                ret = -ENODEV;
+        }
+        if (ret) {
+            kfree(ns);
+            return ret > 0 ? -EIO : ret;
+        }
+    }
     cmd.identify.cns = NVME_ID_CNS_NS;
     cmd.identify.nsid = cpu_to_le32(nsid);
     ret = nvme_submit_sync_cmd(ctrl->admin_q, &cmd, ns, sizeof(*ns));
@@ -47,28 +64,54 @@ enum { NVMEQ_ENABLED = 0, NVMEQ_SQ_CMB = 1, NVMEQ_POLLED = 3 };
 #define SHARED_MODE (BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL)
 static struct bdev_handle *shared_handle;
 
-static struct block_device *open_shared_disk(void)
+static struct block_device *open_partition(void)
 {
     shared_handle = bdev_open_by_path(shared, SHARED_MODE, &shared_disk, NULL);
     return IS_ERR(shared_handle) ? ERR_CAST(shared_handle) : shared_handle->bdev;
 }
 
-static void close_shared_disk(void)
+static void close_partition(void)
 {
     bdev_release(shared_handle);
 }
 #else
 #define SHARED_MODE (FMODE_READ | FMODE_WRITE | FMODE_EXCL)
-static struct block_device *open_shared_disk(void)
+static struct block_device *open_partition(void)
 {
     return blkdev_get_by_path(shared, SHARED_MODE, &shared_disk);
 }
 
-static void close_shared_disk(void)
+static void close_partition(void)
 {
     blkdev_put(shared_disk, SHARED_MODE);
 }
 #endif
+
+static void close_shared_disk(void)
+{
+    if (scratch_file)
+        close_scratch();
+    else
+        close_partition();
+    shared_disk = NULL;
+}
+
+static void init_shared_endpoint(struct kt_target *q, struct nvme_queue *n,
+                                 struct pci_dev *ssd, unsigned int nsid, unsigned int stride)
+{
+    q->native = n;
+    q->ssd = ssd;
+    q->ep.abi = MFLASHKV_ABI;
+    q->ep.qid = n->qid;
+    q->ep.depth = q->ep.buffer_slots = n->q_depth;
+    q->ep.buffer_kind = MFLASHKV_BUFFER_SHARED;
+    q->ep.nsid = nsid;
+    q->ep.db_stride = stride;
+    q->ep.lba_bytes = bdev_logical_block_size(shared_disk);
+    q->ep.ns_blocks = i_size_read(shared_disk->bd_inode) / q->ep.lba_bytes;
+}
+
+#include "shared_spare.h"
 
 /* Poll hctxs in every namespace of this tag set point to the same NVMe
  * queues. Drain before clearing POLL, as in Linux 5.15 queue_poll_store().
@@ -86,6 +129,8 @@ static int reserve_poll_queues(struct request_queue *queue, struct pci_dev *ssd,
     if (set->queue_depth > MFLASHKV_SHARED_CID_BASE)
         return -EOPNOTSUPP;
     mutex_lock(&set->tag_list_lock);
+    if (scratch_mib && !list_is_singular(&set->tag_list))
+        goto out;
     queue_for_each_hw_ctx(queue, hctx, idx) {
         struct nvme_queue *n = hctx->driver_data;
         struct kt_target *q;
@@ -107,19 +152,13 @@ static int reserve_poll_queues(struct request_queue *queue, struct pci_dev *ssd,
             goto out;
         }
         q = &targets[0][polls++];
-        q->native = n;
-        q->ssd = ssd;
-        q->ep.abi = MFLASHKV_ABI;
-        q->ep.qid = n->qid;
-        q->ep.depth = q->ep.buffer_slots = n->q_depth;
-        q->ep.buffer_kind = MFLASHKV_BUFFER_SHARED;
-        q->ep.nsid = nsid;
-        q->ep.db_stride = stride;
-        q->ep.lba_bytes = bdev_logical_block_size(shared_disk);
-        q->ep.ns_blocks = i_size_read(shared_disk->bd_inode) / q->ep.lba_bytes;
+        init_shared_endpoint(q, n, ssd, nsid, stride);
     }
     if (!polls) {
-        pr_err("mflashkv_target: Shared requires nvme.poll_queues at controller initialization\n");
+        if (scratch_mib)
+            ret = prepare_spare(queue, ssd, nsid, stride);
+        else
+            pr_err("mflashkv_target: Shared requires nvme.poll_queues at controller initialization\n");
         goto out;
     }
     list_for_each_entry(ns, &set->tag_list, tag_set_list)
@@ -165,8 +204,9 @@ static void shared_detach(void)
         blk_put_queue(poll_enabled[i]);
     }
     kfree(poll_enabled);
+    if (spare_ctrl)
+        free_spare(targets[0][0].ssd);
     close_shared_disk();
-    shared_disk = NULL;
     created[0] = 0;
 }
 
@@ -180,12 +220,12 @@ static int shared_start(void)
     unsigned int i, stride;
     int nsid, ret = -EINVAL;
 
-    shared_disk = open_shared_disk();
+    shared_disk = scratch_mib ? open_scratch_dir() : open_partition();
     if (IS_ERR(shared_disk))
         return PTR_ERR(shared_disk);
     start = get_start_sect(shared_disk);
-    if (!bdev_is_partition(shared_disk) || !start || !IS_ALIGNED(start, 8)) {
-        pr_err("mflashkv_target: Shared requires a 4 KiB-aligned NVMe partition, got %pg\n",
+    if ((!scratch_mib && (!bdev_is_partition(shared_disk) || !start)) || !IS_ALIGNED(start, 8)) {
+        pr_err("mflashkv_target: Shared requires a 4 KiB-aligned NVMe range, got %pg\n",
                shared_disk);
         goto put_disk;
     }
@@ -197,6 +237,8 @@ static int shared_start(void)
         goto put_disk;
     ssd = to_pci_dev(ctrl->parent);
     if (!ssd->driver || strcmp(ssd->driver->name, "nvme"))
+        goto put_disk;
+    if (scratch_mib && !vendor_allowed(ssd->vendor))
         goto put_disk;
     nsid = shared_disk->bd_disk->fops->ioctl(shared_disk, SHARED_MODE, NVME_IOCTL_ID, 0);
     if (nsid <= 0)
@@ -214,6 +256,19 @@ static int shared_start(void)
     ret = reserve_poll_queues(queue, ssd, nsid, stride);
     if (ret)
         goto put_disk;
+    if (scratch_mib) {
+        loff_t bytes = (loff_t)scratch_mib << 20;
+
+        ret = pin_scratch(bytes);
+        if (ret) {
+            pr_err("mflashkv_target: could not reserve %u MiB of scratch space on %pg (%d)\n",
+                   scratch_mib, shared_disk, ret);
+            shared_detach();
+            return ret;
+        }
+        for (i = 0; i < queue_count; i++)
+            targets[0][i].ep.ns_blocks = bytes / targets[0][i].ep.lba_bytes;
+    }
     for (i = 0; i < queue_count; i++) {
         ret = alloc_slots(&targets[0][i]);
         if (ret) {
@@ -223,7 +278,7 @@ static int shared_start(void)
     }
     created[0] = queue_count;
     __module_get(THIS_MODULE);
-    pr_info("mflashkv_target: shared %pg, NSID %d, %u poll queues starting at QID %u, depth %u\n",
+    pr_info("mflashkv_target: shared %pg, NSID %d, %u queues starting at QID %u, depth %u\n",
             shared_disk, nsid, queue_count, targets[0][0].ep.qid, queue_depth);
     return 0;
 put_disk:
@@ -236,10 +291,14 @@ static int shared_stop(void)
     unsigned int i;
     if (!shared_disk)
         return 0;
-    /* A crashed client may have left SSD DMA in flight. Retain its slots. */
+    /* A crashed client may have left SSD DMA in flight. Retain its slots and file. */
     for (i = 0; i < queue_count; i++)
         if (targets[0][i].state == MFLASHKV_FAULTED)
             return -EIO;
+    if (spare_ctrl && stop_spare()) {
+        targets[0][0].state = MFLASHKV_FAULTED;
+        return -EIO;
+    }
     shared_detach();
     module_put(THIS_MODULE);
     return 0;
@@ -248,10 +307,29 @@ static int shared_stop(void)
 static int shared_claim(struct kt_target *q, struct mflashkv_local_claim __user *out)
 {
     struct nvme_queue *n = q->native;
-    struct mflashkv_shared_queue initial = {
+    struct mflashkv_shared_queue initial;
+    int ret;
+
+    if (scratch_map) {
+        struct mflashkv_block_map map;
+
+        if (copy_from_user(&map, &out->map, sizeof(map)))
+            return -EFAULT;
+        if (map.entries != scratch_entries)
+            return -EINVAL;
+        if (copy_to_user(u64_to_user_ptr(map.address), scratch_map,
+                         scratch_entries * sizeof(*scratch_map)))
+            return -EFAULT;
+    }
+    if (spare_ctrl) {
+        ret = start_spare(q);
+        if (ret)
+            return ret;
+    }
+    initial = (struct mflashkv_shared_queue) {
         .sq_tail = n->sq_tail, .cq_head = n->cq_head, .cq_phase = n->cq_phase,
         /* Linux partition offsets use 512-byte sectors for every NVMe LBA format. */
-        .partition_start = get_start_sect(shared_disk) >> 3,
+        .partition_start = scratch_map ? 0 : (get_start_sect(shared_disk) >> 3) + scratch_first,
         /* x86 dma_mmap_coherent exports direct allocations as PFNs and
          * IOMMU-remapped page arrays as ordinary user pages. */
         .flags = (is_vmalloc_addr(n->sq_cmds) ? 0 : MFLASHKV_SHARED_SQ_IO) |
@@ -276,6 +354,9 @@ static int shared_return(struct file *file, unsigned int cmd, unsigned long arg)
     if (cmd == MFLASHKV_LOCAL_RETURN) {
         struct nvme_queue *n = q->native;
         if (final.sq_tail >= n->q_depth || final.cq_head >= n->q_depth || final.cq_phase > 1)
+            goto out;
+        if (scratch_file && (final.sq_tail != final.cq_head ||
+            (le16_to_cpu(READ_ONCE(n->cqes[final.cq_head].status)) & 1) == final.cq_phase))
             goto out;
         n->sq_tail = n->last_sq_tail = final.sq_tail;
         n->cq_head = final.cq_head;

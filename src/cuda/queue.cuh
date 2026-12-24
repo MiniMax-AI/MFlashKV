@@ -35,13 +35,19 @@ __device__ inline uint64_t now_ns() {
     return v;
 }
 
+template <LinkTransport transport = LinkTransport::Local>
 __device__ inline nvme::Command block_command(const DeviceLink* q, Operation op, uint32_t slot,
                                               uint64_t block) {
     const auto& nv = q->remote.nvme;
+    block += nv.first_block;
+    if (transport == LinkTransport::Local && q->block_map) {
+        const auto shift = q->map_shift;
+        block = q->block_map[block >> shift] + (block & ((1ULL << shift) - 1));
+    }
     nvme::Command cmd{};
     nvme::fill_rw(cmd, op == Operation::Write ? nvme::kWrite : nvme::kRead,
                   nvme::advance_cid(q->state.nvme.next_cid, slot), nv.nsid, q->remote.memory.data_dma[slot],
-                  nv.first_block + block, kBlockBytes / nv.lba_bytes);
+                  block, kBlockBytes / nv.lba_bytes);
     return cmd;
 }
 

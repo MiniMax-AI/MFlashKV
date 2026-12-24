@@ -133,6 +133,8 @@ For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Sl
 
 #### Shared local SSD
 
+For a disposable SSD with a mounted ext4 filesystem, try the [experimental scratch file](target/README.md#experimental-ext4-scratch-file). It needs no dedicated partition and can run without a boot parameter when the controller has an unused queue pair. The following instructions cover partition mode.
+
 Use x86-64 Linux 5.15 or 6.8 with matching kernel headers, `bpftool` and `/sys/kernel/btf/nvme`. Set `nvme.poll_queues=1` at boot for one link per controller, or request more queues for concurrent links. This setting applies to all controllers using the driver. Leave `nvme.io_queue_depth` at its default of 1024. See [Shared requirements](target/README.md#shared-mode) before setup.
 
 Set `CACHE_DEVICE` to an existing, unused NVMe partition such as `/dev/nvme0n1p2` with a 4 KiB-aligned start. The target rejects whole devices and leaves the partition table unchanged. Keep `nvme` loaded and stop other polling clients on the controller.

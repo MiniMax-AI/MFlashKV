@@ -53,7 +53,8 @@ __device__ inline bool post_roce(DeviceLink* q, const Lanes& L, Operation op, co
     else if (write)
         scatter_pages(q, L, req, 0, n, true);
     for (uint32_t i = L.rank; i < n; i += L.size) {
-        q->local.storage->nvme_sq_staging[i] = block_command(q, op, i, req[i].block_id);
+        q->local.storage->nvme_sq_staging[i] =
+            block_command<LinkTransport::RoCE>(q, op, i, req[i].block_id);
         results[i] = {IoCode::Pending};
     }
     if (!L.rank)

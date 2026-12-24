@@ -62,7 +62,10 @@ module_param(hbm,bool,0400);
 static char *shared;
 #ifdef MFLASHKV_SHARED
 module_param(shared,charp,0400);
-MODULE_PARM_DESC(shared,"Borrow Linux poll queues for a dedicated NVMe partition");
+MODULE_PARM_DESC(shared,"Borrow Linux poll queues for a partition or a scratch directory");
+static unsigned int scratch_mib;
+module_param(scratch_mib,uint,0400);
+MODULE_PARM_DESC(scratch_mib,"Private ext4 scratch size in MiB. Requires shared=<directory> and serials=<test SSD serial>");
 #endif
 #if defined(MFLASHKV_TARGET_VERBS) || defined(MFLASHKV_TARGET_URMA)
 static char *hca;
@@ -297,21 +300,32 @@ static int admin_submit(struct kt_target *t,struct nvme_command *cmd)
     writel(t->ahead,t->bar+NVME_REG_DBS+t->ep.db_stride);
     return (status>>1)?-EIO:0;
 }
-static int create_io_queues(struct kt_target *controller,struct kt_target *q)
+static struct nvme_command create_cq_command(const struct kt_target *q)
 {
     struct nvme_command cmd={};
-    int ret;
     cmd.create_cq.opcode=nvme_admin_create_cq;
     cmd.create_cq.prp1=cpu_to_le64(q->cq_dma);cmd.create_cq.cqid=cpu_to_le16(q->ep.qid);
     cmd.create_cq.qsize=cpu_to_le16(q->ep.depth-1);
     cmd.create_cq.cq_flags=cpu_to_le16(NVME_QUEUE_PHYS_CONTIG);
-    ret=admin_submit(controller,&cmd);if(ret)return ret;
-    memset(&cmd,0,sizeof(cmd));cmd.create_sq.opcode=nvme_admin_create_sq;
+    return cmd;
+}
+static struct nvme_command create_sq_command(const struct kt_target *q)
+{
+    struct nvme_command cmd={};
+    cmd.create_sq.opcode=nvme_admin_create_sq;
     cmd.create_sq.prp1=cpu_to_le64(q->sq_dma);
     cmd.create_sq.sqid=cpu_to_le16(q->ep.qid);cmd.create_sq.cqid=cpu_to_le16(q->ep.qid);
     cmd.create_sq.qsize=cpu_to_le16(q->ep.depth-1);
     cmd.create_sq.sq_flags=cpu_to_le16(mflashkv_qos_sq_flags(use_wrr,
         use_wrr?queue_priorities[q->ep.qid-1]:0));
+    return cmd;
+}
+static int create_io_queues(struct kt_target *controller,struct kt_target *q)
+{
+    struct nvme_command cmd=create_cq_command(q);
+    int ret=admin_submit(controller,&cmd);
+    if(ret)return ret;
+    cmd=create_sq_command(q);
     /* On failure the controller may still own the CQ: STOP must precede unmap. */
     return admin_submit(controller,&cmd);
 }
@@ -594,9 +608,13 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
     struct mflashkv_request *r;
     struct kt_target *t;
     unsigned int nr_targets=shared?1:nbdfs;
+#ifdef MFLASHKV_SHARED
+    bool mapped=cmd==MFLASHKV_LOCAL_CLAIM_MAPPED;
+#endif
     int ret=0;
     if(!capable(CAP_SYS_RAWIO))return -EPERM;
 #ifdef MFLASHKV_SHARED
+    if(mapped)cmd=MFLASHKV_LOCAL_CLAIM;
     if(shared && (cmd==MFLASHKV_LOCAL_RETURN || cmd==MFLASHKV_LOCAL_CANCEL))
         return shared_return(f,cmd,arg);
 #endif
@@ -626,10 +644,17 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
     t=&targets[r->index][r->qid-1];
     if(!t->ssd || created[r->index]!=queue_count){ret=-ENODEV;goto out;}
     switch(cmd) {
-    case MFLASHKV_QUERY: break;
+    case MFLASHKV_QUERY:
+#ifdef MFLASHKV_SHARED
+        if(shared)r->reserved=scratch_mib;
+#endif
+        break;
 #ifdef MFLASHKV_TARGET_LOCAL
     case MFLASHKV_LOCAL_QUERY: {
         struct mflashkv_local_claim __user *query=(void __user *)arg;
+#ifdef MFLASHKV_SHARED
+        if(shared && put_user(scratch_entries,&query->map.entries))ret=-EFAULT;
+#endif
         if(hbm) {
             if(!t->hbm_owner || !t->has_ipc){ret=-ENODATA;break;}
             if(copy_to_user(query->ipc.gpu_uuid,t->ipc.gpu_uuid,sizeof(t->ipc.gpu_uuid)))ret=-EFAULT;
@@ -637,6 +662,10 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
         break;
     }
     case MFLASHKV_LOCAL_CLAIM:
+#ifdef MFLASHKV_SHARED
+        /* Old clients must never mistake fragmented storage for one LBA range. */
+        if(mapped!=!!scratch_map){ret=-EOPNOTSUPP;break;}
+#endif
         ret=local_claim(f,t,r->index,(void __user *)arg);
         break;
 #endif
@@ -722,8 +751,10 @@ static int __init target_init(void)
     int ret,stop_error=0;
     unsigned int i,j;
 #ifdef MFLASHKV_SHARED
+    if(scratch_mib && (!shared || nserials!=1 || !serials[0] || !*serials[0] ||
+                       strlen(serials[0])>20))return -EINVAL;
     if(shared) {
-        if(nbdfs || nserials || hbm || nqueue_depths || strcmp(arbitration,"rr"))return -EINVAL;
+        if(nbdfs || (!scratch_mib && nserials) || hbm || nqueue_depths || strcmp(arbitration,"rr"))return -EINVAL;
 #ifdef MFLASHKV_TARGET_VERBS
         if(hca || nssd_hcas)return -EINVAL;
 #endif

@@ -96,8 +96,11 @@ int main(int argc,char **argv)
     const char *path = (cmd == MFLASHKV_QUERY || cmd == MFLASHKV_PREPARE) && argc == 5 ? argv[4] : NULL;
     target_ioctl(cmd, &r, path, &r.endpoint, sizeof(r.endpoint));
     if (r.endpoint.buffer_kind == MFLASHKV_BUFFER_SHARED) {
-        printf("shared nsid=%u native_qid=%u poll_queues=%u index=%u qid=%u state=%u depth=%u buffer_slots=%u\n",
-               r.endpoint.nsid, r.endpoint.qid, r.initialized_qps, r.index, r.qid, r.state,
+        if (r.reserved)
+            printf("scratch_mib=%u ", r.reserved);
+        printf("shared nsid=%u native_qid=%u %s=%u index=%u qid=%u state=%u depth=%u buffer_slots=%u\n",
+               r.endpoint.nsid, r.endpoint.qid, r.reserved ? "scratch_queues" : "poll_queues",
+               r.initialized_qps, r.index, r.qid, r.state,
                r.endpoint.depth, r.endpoint.buffer_slots);
         return 0;
     }

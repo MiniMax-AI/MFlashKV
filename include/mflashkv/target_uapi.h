@@ -42,7 +42,7 @@ struct mflashkv_hbm_request {
 };
 struct mflashkv_request {
     __u32 index, qid, state, registered_mrs;
-    __u32 setup_wrs, created_qps, initialized_qps, reserved;
+    __u32 setup_wrs, created_qps, initialized_qps, reserved; /* Shared QUERY: scratch MiB, or 0 */
     struct mflashkv_endpoint endpoint;
 };
 /* struct mflashkv_request exceeds the 14-bit ioctl size field: the numbers carry

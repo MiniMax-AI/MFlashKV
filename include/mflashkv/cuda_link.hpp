@@ -110,6 +110,8 @@ struct DeviceLink : IoLinkDevice {
     LinkStateDevice state{};
     LinkStatistics statistics{};
     LinkTransport transport = LinkTransport::RoCE;
+    uint32_t map_shift = 0;
+    const uint64_t* block_map = nullptr; // optional absolute bases of scratch chunks
 };
 
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };
