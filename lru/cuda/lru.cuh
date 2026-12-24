@@ -10,6 +10,20 @@ constexpr int kBlockSize = 256;
 constexpr int kThreads = 512;
 constexpr int kMaxCtas = 48;
 constexpr unsigned kWarpMask = 0xffffffffu;
+
+// Sum one unsigned value across a full, converged warp. __reduce_add_sync maps
+// to redux.sync.add, which SM80 and newer implement in hardware. On older GPUs
+// a butterfly of shuffles gives every lane the same total.
+__device__ __forceinline__ unsigned warp_reduce_add(unsigned value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(FORCE_EMULATED_REDUCE)
+    return __reduce_add_sync(kWarpMask, value);
+#else
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value += __shfl_xor_sync(kWarpMask, value, offset);
+    return value;
+#endif
+}
 constexpr int kHeaderSize = 64;
 constexpr int kShortPrefix = 4;
 // Per-access workspace header, followed by the merge queue and fallback miss indices.
@@ -88,7 +102,7 @@ __device__ __forceinline__ int reserve_single_key_misses(bool miss, Shared& s, i
     total = __syncthreads_count(miss);
     if (threadIdx.x == 0)
         s.base = total ? atomicAdd(global_misses, total) : 0;
-    const int before_warp = __reduce_add_sync(kWarpMask, lane < warp ? s.partial[lane] : 0);
+    const int before_warp = warp_reduce_add(lane < warp ? s.partial[lane] : 0);
     return before_warp + __popc(mask & ((1u << lane) - 1u));
 }
 
@@ -526,8 +540,8 @@ __device__ __forceinline__ void access_batch(Pool p, const int* keys, int* out, 
     // contiguous old-order interval while returning retired IDs to the pool.
     const int lower = lane < nw ? p.scratch[kRetiredByCta + lane] : 0;
     const int upper = lane + 32 < nw ? p.scratch[kRetiredByCta + lane + 32] : 0;
-    const int total_removed = __reduce_add_sync(kWarpMask, lower + upper);
-    int prefix = __reduce_add_sync(kWarpMask, (lane < w ? lower : 0) + (lane + 32 < w ? upper : 0));
+    const int total_removed = warp_reduce_add(lower + upper);
+    int prefix = warp_reduce_add((lane < w ? lower : 0) + (lane + 32 < w ? upper : 0));
     if (total_removed && total_removed == empty_prefix) {
         for (int i = w * kThreads + t; i < total; i += nw * kThreads) {
             int id = order[i];

@@ -1,4 +1,5 @@
 #include <mflashkv/lru/cuda.hpp>
+#include <cuda_runtime.h>
 #include "lru.cuh"
 
 #include <algorithm>
@@ -143,6 +144,6 @@ cudaError_t access_lru(PureLRU* lru, const int* keys, const int* count, int capa
     const int ctas = std::min(lru->max_ctas,
                               std::max((limit + kThreads - 1) / kThreads, (p.num_descriptors + 4095) / 4096));
     void* args[] = {&p, &keys, &slots, &misses, &limit, &count};
-    return cudaLaunchCooperativeKernel(counted_access_kernel, ctas, kThreads, args, 0, stream);
+    return cudaLaunchCooperativeKernel((const void*)counted_access_kernel, ctas, kThreads, args, 0, stream);
 }
 } // namespace mflashkv::cuda
