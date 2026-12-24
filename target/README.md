@@ -19,7 +19,7 @@ All transports allocate DRAM data slots in physically contiguous chunks of up to
 | | CUDA, HIP and MUSA / verbs | Ascend / URMA |
 |---|---|---|
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
-| `hca` | `mlx5` RoCEv2 NIC on the SSD host | CPU URMA device that exports all target segments on the Ascend host |
+| `hca` | `mlx5` RoCEv2 or InfiniBand RDMA device on the SSD host, by RDMA name such as `mlx5_0` | CPU URMA device that exports all target segments on the Ascend host |
 | Endpoint selector | `gid_index` and `port` on that NIC | `urma_eid` on that CPU device |
 | Queues and data slots | DRAM or GPU HBM. Use DRAM for MUSA. | DRAM at queue depth 256 for the AIV initiator |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
@@ -46,7 +46,7 @@ Finish every batch and close each link before `target_ctl stop 0`. STOP restores
 
 ## CUDA, HIP and MUSA / verbs
 
-The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. On the initiator, CUDA and MUSA callers select the HCA and GID index. HIP callers select the HCA and rocm-xio chooses the GID on port 1.
+The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE or InfiniBand. On an InfiniBand port the target exports its LID and accepts only CUDA initiators on InfiniBand ports of the same subnet; HIP and MUSA initiators need RoCE. Local access also works with both parameters omitted. `port` defaults to 1. On the initiator, CUDA and MUSA callers select the HCA and GID index. HIP callers select the HCA and rocm-xio chooses the GID on port 1.
 
 | Parameter | Behavior |
 |---|---|

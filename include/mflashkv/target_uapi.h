@@ -1,7 +1,7 @@
 #pragma once
 #include <linux/types.h>
 #include <linux/ioctl.h>
-#define MFLASHKV_ABI 6
+#define MFLASHKV_ABI 7
 /* RoCE path MTU in bytes. PREPARE offers a maximum; CONNECT returns the selection. */
 static inline int mflashkv_valid_path_mtu(__u32 bytes)
 {
@@ -34,6 +34,8 @@ struct mflashkv_endpoint {
     __u32 lba_bytes, db_stride;
     __u32 qid, depth, buffer_slots, nsid;
     __u32 buffer_kind, path_mtu;
+    /* Port LID on InfiniBand, where peers are addressed by LID; zero on RoCE. */
+    __u32 lid, reserved;
 };
 struct mflashkv_hbm_request {
     __u32 index, qid;
