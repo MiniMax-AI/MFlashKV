@@ -1092,7 +1092,6 @@ impl PmClient {
             let sub_req = BatchAllocExtentsReq {
                 req_id: req.req_id,
                 items: sub_items,
-                client_id: req.client_id.clone(),
             };
             let cli = self.clone();
             futs.push(async move {

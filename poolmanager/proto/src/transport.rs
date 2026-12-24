@@ -16,9 +16,10 @@ pub const FLAG_ERR: u16 = 0x0001;
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_NOT_LEADER: i32 = 10;
 pub const STATUS_RETRY_LATER: i32 = 11;
+/// A grow's `target_total` does not extend its session's total on the server.
+pub const STATUS_SESSION_MISMATCH: i32 = 12;
 
-/// Deterministic 64-bit FNV-1a hash shared by server and client for Multi-Raft shard routing
-/// and per-client idempotency dedup keying.
+/// Deterministic 64-bit FNV-1a hash shared by server and client for Multi-Raft shard routing.
 #[inline]
 pub fn fnv1a_64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;

@@ -12,6 +12,7 @@ use pm_proto::proto::{
     AttachSessionReq, BatchAllocExtentsReq, BatchAllocExtentsResp, ConfigPushEvent,
     ExtentAllocItem, ExtentDescriptor, OpCode, PingReq, PingResp, ReleaseSessionReq,
 };
+use pm_proto::transport::STATUS_SESSION_MISMATCH;
 use crate::client::{ClientError, PmClient};
 
 pub const PM_OK: i32 = 0;
@@ -21,6 +22,7 @@ pub const PM_ERR_DISCONNECTED: i32 = -3;
 pub const PM_ERR_BUF_TOO_SMALL: i32 = -4;
 pub const PM_ERR_SERVER: i32 = -5;
 pub const PM_ERR_DECODE: i32 = -6;
+pub const PM_ERR_SESSION_MISMATCH: i32 = -7;
 pub const PM_ERR_INTERNAL: i32 = -99;
 
 #[repr(C, align(8))]
@@ -42,6 +44,7 @@ pub struct PmAllocItem {
     pub count: u32,
     pub preferred_group_id: u32,
     pub ttl_sec: u64,
+    pub target_total: u64,
 }
 
 pub type PmPushCallback = Option<
@@ -98,7 +101,6 @@ thread_local! {
 unsafe fn build_batch_req(
     mut req: BatchAllocExtentsReq,
     eff_req_id: u64,
-    client_id: &str,
     items_ptr: *const PmAllocItem,
     num_items: u32,
     out_buf: *mut PmExtentDesc,
@@ -123,11 +125,16 @@ unsafe fn build_batch_req(
         let Ok(sid) = CStr::from_ptr(it.session_id).to_str() else {
             return Err(PM_ERR_INVALID_ARG);
         };
+        // A session can only grow to a total that still covers this request.
+        if it.target_total < it.count as u64 {
+            return Err(PM_ERR_INVALID_ARG);
+        }
         total_need = total_need.saturating_add(it.count as usize);
         sid.clone_into(&mut item.session_id);
         item.count = it.count;
         item.preferred_group_id = it.preferred_group_id;
         item.ttl_sec = it.ttl_sec;
+        item.target_total = it.target_total;
     }
 
     if total_need > 0 && out_buf.is_null() {
@@ -138,7 +145,6 @@ unsafe fn build_batch_req(
     }
 
     req.req_id = eff_req_id;
-    client_id.clone_into(&mut req.client_id);
     Ok(req)
 }
 
@@ -149,6 +155,9 @@ fn unpack_batch_alloc_resp(
     out_cap: u32,
 ) -> Result<u32, i32> {
     if let Some(st) = resp.status {
+        if st.code == STATUS_SESSION_MISMATCH {
+            return Err(PM_ERR_SESSION_MISMATCH);
+        }
         if st.code != 0 {
             return Err(PM_ERR_SERVER);
         }
@@ -341,7 +350,6 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents(
                 Default::default()
             },
             eff_req_id,
-            h.client.node_id(),
             items,
             num_items,
             out_buf,
@@ -353,10 +361,7 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents(
 
         let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
         let result = h.rt.block_on(h.client.call_batch_alloc(&req, timeout));
-        if num_items == 1
-            && req.items[0].session_id.capacity() <= 4096
-            && req.client_id.capacity() <= 4096
-        {
+        if num_items == 1 && req.items[0].session_id.capacity() <= 4096 {
             SYNC_REQ.with(|slot| slot.set(req));
         }
         match result {
@@ -399,7 +404,6 @@ pub unsafe extern "C" fn pm_client_batch_alloc_extents_async(
         let req = match build_batch_req(
             Default::default(),
             eff_req_id,
-            h.client.node_id(),
             items,
             num_items,
             out_buf,

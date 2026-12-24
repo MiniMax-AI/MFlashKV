@@ -1,31 +1,27 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
+use dashmap::mapref::entry::Entry as DashEntry;
 use dashmap::DashMap;
 use openraft::{
     storage::{RaftSnapshotBuilder, RaftStateMachine},
     AnyError, Entry, EntryPayload, LogId, OptionalSend, Snapshot, SnapshotMeta, StorageError,
     StorageIOError, StoredMembership,
 };
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use tokio::sync::broadcast;
 
 use crate::alloc::{OwnedRanges, RangeSet, ReservedGroupChunk};
 use crate::raft::{PmNode, TypeConfig};
-#[cfg(test)]
-use pm_proto::transport::fnv1a_64;
 
-/// Shard-wide bounded dedup ring capacity (`32,768` per shard = `524,288` across 16 shards).
-/// Keeps dedup memory strictly bounded regardless of connected client count.
-pub const MAX_DEDUP_ENTRIES_PER_SHARD: usize = 32_768;
 pub const DEFAULT_GROUP_CAPACITY: u64 = 1u64 << 48;
-
-pub type FastDedupMap = DashMap<(u64, u64), DedupEntry, FxBuildHasher>;
 
 /// Compact wire-independent extent representation (used by `AttachSession`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,11 +33,18 @@ pub struct CompactExtent {
     pub rolling_hash: u64,
 }
 
-/// String-free per-item allocation descriptor stored in dedup windows and returned on dedup hits.
-/// Primary contiguous range `(range_start, range_end)` is stored inline so 99.99% of allocations
-/// perform ZERO heap allocations (`extra_ranges` stays empty).
+/// Extents in a grow held as a primary range followed by any further ranges.
+#[inline]
+fn grow_count(range_start: u64, range_end: u64, extra_ranges: &[(u64, u64)]) -> u64 {
+    let extra: u64 = extra_ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
+    range_end.saturating_sub(range_start) + extra
+}
+
+/// The extents granted by a session's latest grow. Kept with the session so a
+/// retried request is answered with the same descriptors instead of a second
+/// allocation. The primary range is inline, so a contiguous grow never heap-allocates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactDedupItem {
+pub struct LastAlloc {
     pub group_id: u32,
     pub range_start: u64,
     pub range_end: u64,
@@ -49,7 +52,7 @@ pub struct CompactDedupItem {
     pub gen_start: u64,
 }
 
-impl CompactDedupItem {
+impl LastAlloc {
     #[inline]
     pub fn from_ranges(group_id: u32, ranges: &[(u64, u64)], gen_start: u64) -> Self {
         match ranges {
@@ -77,28 +80,35 @@ impl CompactDedupItem {
         }
     }
 
+    /// Extents in this grow.
     #[inline]
-    pub fn total_extents(&self) -> u64 {
-        let primary = self.range_end.saturating_sub(self.range_start);
-        let extra: u64 = self.extra_ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
-        primary + extra
+    pub fn count(&self) -> u64 {
+        grow_count(self.range_start, self.range_end, &self.extra_ranges)
     }
 }
 
-/// Inline single-item fast path for dedup cache (avoids `Vec` heap alloc for 1-item RPCs).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DedupEntry {
-    One(CompactDedupItem),
-    // Shared by the dedup ring, the lookup cache and any in-progress snapshot.
-    Many(Arc<Vec<CompactDedupItem>>),
+impl From<Vec<LastAlloc>> for AllocReplay {
+    fn from(mut records: Vec<LastAlloc>) -> Self {
+        match records.len() {
+            1 => AllocReplay::One(records.pop().unwrap()),
+            _ => AllocReplay::Many(Arc::new(records)),
+        }
+    }
 }
 
-impl DedupEntry {
+/// A whole request replayed from its sessions: the grow of each item, in request order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AllocReplay {
+    One(LastAlloc),
+    Many(Arc<Vec<LastAlloc>>),
+}
+
+impl AllocReplay {
     #[inline]
-    pub fn as_slice(&self) -> &[CompactDedupItem] {
+    pub fn as_slice(&self) -> &[LastAlloc] {
         match self {
-            DedupEntry::One(item) => std::slice::from_ref(item),
-            DedupEntry::Many(v) => v.as_slice(),
+            AllocReplay::One(item) => std::slice::from_ref(item),
+            AllocReplay::Many(v) => v.as_slice(),
         }
     }
 }
@@ -114,12 +124,20 @@ pub struct CompactBatchItem {
     pub extra_ranges: Vec<(u64, u64)>,
     pub gen_start: u64,
     pub ttl_ms: u64,
+    /// Session total this grow ends at; it is what makes the request idempotent.
+    pub target_total: u64,
 }
 
 impl CompactBatchItem {
+    /// Extents in this grow.
     #[inline]
-    pub fn to_dedup_item(&self) -> CompactDedupItem {
-        CompactDedupItem {
+    pub fn count(&self) -> u64 {
+        grow_count(self.range_start, self.range_end, &self.extra_ranges)
+    }
+
+    #[inline]
+    pub fn to_last_alloc(&self) -> LastAlloc {
+        LastAlloc {
             group_id: self.group_id,
             range_start: self.range_start,
             range_end: self.range_end,
@@ -143,24 +161,40 @@ impl BatchItems {
             BatchItems::Many(v) => v.as_slice(),
         }
     }
+}
 
-    #[inline]
-    pub fn to_dedup_entry(&self) -> DedupEntry {
-        match self {
-            BatchItems::One(item) => DedupEntry::One(item.to_dedup_item()),
-            BatchItems::Many(v) => {
-                DedupEntry::Many(Arc::new(v.iter().map(|it| it.to_dedup_item()).collect()))
-            }
-        }
+/// One client request stored inside `PmCommand::CommitAllocs`. Sessions name
+/// distinct writers, and each item's `target_total` identifies its grow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactCommitEntry {
+    pub items: BatchItems,
+}
+
+/// A grow's target does not extend its session's total on this replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMismatch {
+    pub session: String,
+    pub server_total: u64,
+    pub target_total: u64,
+}
+
+impl fmt::Display for SessionMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session {:?}: server total {}, request targets {}",
+            self.session, self.server_total, self.target_total
+        )
     }
 }
 
-/// Single client batch-allocation entry stored inside `PmCommand::CommitAllocs`.
+/// Result of a request whose items were not all newly applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactCommitEntry {
-    pub client_hash: u64,
-    pub req_id: u64,
-    pub items: BatchItems,
+pub enum EntryOutcome {
+    /// Every item was applied before; these are the extents of that grow.
+    Replayed(AllocReplay),
+    /// Refused without changing any session.
+    Rejected(SessionMismatch),
 }
 
 /// Deterministic Raft state-machine commands (§3 of raft-design.md).
@@ -209,10 +243,10 @@ pub enum PmCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PmResponse {
     Reserved(Vec<ReservedGroupChunk>),
-    /// Returns only entries that hit the dedup window `(entry_idx, cached_result)` — empty in the
-    /// common non-retry path so zero response cloning occurs during `apply()`.
+    /// Lists only entries that were replayed or refused by index — empty in the
+    /// common path so zero response cloning occurs during `apply()`.
     Committed {
-        dedup_overrides: Vec<(u32, DedupEntry)>,
+        overrides: Vec<(u32, EntryOutcome)>,
     },
     Attached {
         attached_count: u32,
@@ -245,6 +279,11 @@ pub struct SessionState {
     // Snapshot capture shares each group. Only a writer racing the encoder
     // copies its own group's intervals, outside the snapshot read section.
     pub owned: Vec<Arc<OwnedRanges>>,
+    /// Extents granted since the session was created or attached. Ownership
+    /// only grows until the whole session is released.
+    pub total: u64,
+    /// The latest grow, replayed when the request that produced it is retried.
+    pub last: Option<LastAlloc>,
 }
 
 impl SessionState {
@@ -254,6 +293,8 @@ impl SessionState {
             lease_expire_ms: expire_ms,
             ttl_ms,
             owned: vec![Arc::new(OwnedRanges::default()); num_groups],
+            total: 0,
+            last: None,
         }
     }
 
@@ -264,88 +305,199 @@ impl SessionState {
         }
         Arc::make_mut(&mut self.owned[gidx])
     }
-}
 
-// A snapshot only has to pin the pages. Appending to the live ring copies
-// the page being overwritten, not all 32K entries under the state read lock.
-type DedupKey = (u64, u64);
-const DEDUP_PAGE: usize = 128;
-type DedupPage = Vec<(DedupKey, DedupEntry)>;
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct DedupRing {
-    pages: Vec<Arc<DedupPage>>,
-    head: usize,
-    len: usize,
-    // A read-only snapshot never needs the lookup index.
-    #[serde(skip)]
-    index: std::sync::OnceLock<FxHashMap<DedupKey, usize>>,
-}
-
-impl Clone for DedupRing {
-    fn clone(&self) -> Self {
-        Self {
-            pages: self.pages.clone(),
-            head: self.head,
-            len: self.len,
-            index: Default::default(),
+    /// Extend the lease to `expire` if that is later and remember `ttl_ms`.
+    fn renew(&mut self, expire: u64, ttl_ms: u64) {
+        if expire > self.lease_expire_ms {
+            self.lease_expire_ms = expire;
         }
+        self.ttl_ms = ttl_ms;
     }
 }
 
-impl DedupRing {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            pages: Vec::with_capacity(cap.div_ceil(DEDUP_PAGE)),
-            index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher).into(),
-            ..Default::default()
-        }
-    }
-
-    #[inline]
-    fn slot(&self, i: usize) -> &(DedupKey, DedupEntry) {
-        &self.pages[i / DEDUP_PAGE][i % DEDUP_PAGE]
-    }
-
-    fn iter(&self) -> impl ExactSizeIterator<Item = &(DedupKey, DedupEntry)> {
-        (0..self.len).map(|n| self.slot((self.head + n) % MAX_DEDUP_ENTRIES_PER_SHARD))
-    }
-
-    #[inline]
-    fn positions(&self) -> &FxHashMap<DedupKey, usize> {
-        self.index
-            .get_or_init(|| (0..self.len).map(|i| (self.slot(i).0, i)).collect())
-    }
-
-    #[inline]
-    fn get(&self, key: &DedupKey) -> Option<&DedupEntry> {
-        self.positions().get(key).map(|&i| &self.slot(i).1)
-    }
-
-    #[inline]
-    fn insert(&mut self, key: DedupKey, entry: DedupEntry) -> Option<DedupKey> {
-        let i = (self.head + self.len) % MAX_DEDUP_ENTRIES_PER_SHARD;
-        self.positions();
-        let index = self.index.get_mut().unwrap();
-        match index.entry(key) {
-            std::collections::hash_map::Entry::Occupied(_) => return None,
-            std::collections::hash_map::Entry::Vacant(v) => v.insert(i),
+/// Decide a whole request from the replicated totals of its sessions.
+/// Each item carries `(session, replicated state, count, target_total)`.
+/// `Ok(None)`: every item is a new grow. `Ok(Some(records))`: every item was applied
+/// before, in request order. `Err`: an item disagrees with its session or the request
+/// is half applied, so nothing may change. A session has one writer, so the target
+/// alone tells a retried request from the next one; the count confirms it is the same.
+pub fn classify_grows<'a>(
+    grows: impl ExactSizeIterator<Item = (&'a str, Option<&'a SessionState>, u64, u64)>,
+) -> Result<Option<Vec<LastAlloc>>, SessionMismatch> {
+    let mut records = Vec::new();
+    let mut fresh = false;
+    for (session, state, count, target) in grows {
+        let total = state.map_or(0, |s| s.total);
+        let mismatch = || SessionMismatch {
+            session: session.to_owned(),
+            server_total: total,
+            target_total: target,
         };
-        if i / DEDUP_PAGE == self.pages.len() {
-            self.pages.push(Arc::new(Vec::with_capacity(DEDUP_PAGE)));
+        if Some(target) == total.checked_add(count) {
+            if !records.is_empty() {
+                return Err(mismatch());
+            }
+            fresh = true;
+        } else if target == total && !fresh {
+            let Some(last) = state.and_then(|s| s.last.as_ref()) else {
+                return Err(mismatch());
+            };
+            if last.count() != count {
+                return Err(mismatch());
+            }
+            records.push(last.clone());
+        } else {
+            return Err(mismatch());
         }
-        let page = Arc::make_mut(&mut self.pages[i / DEDUP_PAGE]);
-        if self.len < MAX_DEDUP_ENTRIES_PER_SHARD {
-            page.push((key, entry));
-            self.len += 1;
-            return None;
+    }
+    Ok(if fresh || records.is_empty() {
+        None
+    } else {
+        Some(records)
+    })
+}
+
+/// What a leader learns about one item before drawing from its local pool.
+#[derive(Debug)]
+pub enum Claim {
+    /// The target extends what this node has granted: allocate and submit.
+    Granted(Arc<SessionProgress>),
+    /// The same target is granted but not applied yet. The writer must retry.
+    InFlight,
+    /// Only the replicated state can tell whether the target was applied.
+    CheckState,
+}
+
+/// Node-local view of one session's total. Every replica mirrors `applied`. A
+/// leader also counts the targets it has granted that Raft has not applied yet,
+/// which keeps a retransmission from allocating twice and lets pipelined grows
+/// extend each other.
+#[derive(Debug, Default)]
+pub struct SessionProgress {
+    state: Mutex<Progress>,
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    applied: u64,
+    /// Highest target this node granted and has not given up.
+    reserved: u64,
+    /// Grants between `applied` and `reserved` still in flight.
+    inflight: u32,
+}
+
+impl SessionProgress {
+    fn new(applied: u64) -> Self {
+        Self {
+            state: Mutex::new(Progress {
+                applied,
+                reserved: applied,
+                inflight: 0,
+            }),
         }
-        let slot = &mut page[i % DEDUP_PAGE];
-        let old = slot.0;
-        *slot = (key, entry);
-        self.head = (self.head + 1) % MAX_DEDUP_ENTRIES_PER_SHARD;
-        index.remove(&old);
-        Some(old)
+    }
+
+    fn claim(self: &Arc<Self>, count: u64, target: u64) -> Claim {
+        let mut p = self.state.lock().unwrap();
+        if target <= p.applied {
+            Claim::CheckState
+        } else if target <= p.reserved {
+            Claim::InFlight
+        } else if Some(target) == p.reserved.checked_add(count) {
+            p.reserved = target;
+            p.inflight += 1;
+            Claim::Granted(self.clone())
+        } else {
+            Claim::CheckState
+        }
+    }
+
+    /// The grant was submitted, refused or given up on this node. Once no grant
+    /// is left, what the leader may extend is what Raft has applied.
+    fn release(&self) {
+        let mut p = self.state.lock().unwrap();
+        p.inflight = p.inflight.saturating_sub(1);
+        if p.inflight == 0 {
+            p.reserved = p.applied;
+        }
+    }
+
+    fn set_applied(&self, total: u64) {
+        let mut p = self.state.lock().unwrap();
+        p.applied = total;
+        p.reserved = p.reserved.max(total);
+    }
+}
+
+/// Grants one request holds until its commit is answered. Releasing is the
+/// default: a request that is given up on merely gets dropped.
+#[derive(Debug, Default)]
+pub struct Claims(SmallVec<[Arc<SessionProgress>; 4]>);
+
+impl Claims {
+    pub fn push(&mut self, progress: Arc<SessionProgress>) {
+        self.0.push(progress);
+    }
+
+    pub fn release_all(&mut self) {
+        for progress in self.0.drain(..) {
+            progress.release();
+        }
+    }
+}
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// Totals of every live session on this node. The request path reads them
+/// without taking the state-machine lock.
+#[derive(Debug, Default)]
+pub struct SessionTotals {
+    sessions: DashMap<String, Arc<SessionProgress>, FxBuildHasher>,
+}
+
+impl SessionTotals {
+    pub fn claim(&self, session: &str, count: u64, target: u64) -> Claim {
+        if let Some(progress) = self.sessions.get(session) {
+            return progress.value().claim(count, target);
+        }
+        // A session this node has not seen holds nothing, so its first grow starts from zero.
+        if target != count {
+            return Claim::CheckState;
+        }
+        match self.sessions.entry(session.to_owned()) {
+            DashEntry::Occupied(e) => e.get().claim(count, target),
+            DashEntry::Vacant(v) => v
+                .insert(Arc::new(SessionProgress::new(0)))
+                .claim(count, target),
+        }
+    }
+
+    /// Mirror a total that Raft has just applied.
+    pub fn applied(&self, session: &str, total: u64) {
+        if let Some(progress) = self.sessions.get(session) {
+            return progress.set_applied(total);
+        }
+        self.sessions
+            .entry(session.to_owned())
+            .or_insert_with(|| Arc::new(SessionProgress::new(total)));
+    }
+
+    pub fn forget(&self, session: &str) {
+        self.sessions.remove(session);
+    }
+
+    pub fn rebuild(&self, data: &PmStateData) {
+        self.sessions.clear();
+        for sess in data.sessions.iter().flatten() {
+            self.sessions.insert(
+                sess.name.clone(),
+                Arc::new(SessionProgress::new(sess.total)),
+            );
+        }
     }
 }
 
@@ -362,7 +514,6 @@ pub struct PmStateData {
     pub sessions: Vec<Option<SessionState>>,
     pub free_session_slots: Vec<u32>,
     pub active_sessions: usize,
-    pub dedup: DedupRing,
 }
 
 impl PmStateData {
@@ -391,7 +542,6 @@ impl PmStateData {
             sessions: Vec::with_capacity(256),
             free_session_slots: Vec::new(),
             active_sessions: 0,
-            dedup: DedupRing::with_capacity(1024),
         }
     }
 
@@ -415,10 +565,70 @@ impl PmStateData {
         id
     }
 
+    /// The replicated state of one live session.
+    pub fn session(&self, name: &str) -> Option<&SessionState> {
+        self.session_name_to_id
+            .get(name)
+            .and_then(|&id| self.sessions[id as usize].as_ref())
+    }
+
+    /// Take ownership of every item of a request already classified as new.
+    fn grow_sessions(
+        &mut self,
+        items: &[CompactBatchItem],
+        session_table: &[String],
+        sid_map: &[u32],
+        now_ms: u64,
+        totals: &SessionTotals,
+    ) {
+        let n_groups = self.groups.len();
+        // Zero-String, O(1) array-indexed application loop.
+        for item in items {
+            // Use 0 for initial expire/ttl so the exact per-item TTL (including
+            // short TTLs < 600s) is set rather than clamping to the 600s default.
+            let ttl_ms = if item.ttl_ms == 0 { 600_000 } else { item.ttl_ms };
+            let slot = sid_map[item.session_idx as usize] as usize;
+            let gidx = item.group_id as usize;
+            let name = &session_table[item.session_idx as usize];
+
+            if let Some(sess) = self.sessions[slot].as_mut() {
+                sess.renew(now_ms.saturating_add(ttl_ms), ttl_ms);
+                let owned_rs = sess.owned_group_mut(gidx);
+                owned_rs.insert_range(item.range_start, item.range_end);
+                for &(s, e) in &item.extra_ranges {
+                    owned_rs.insert_range(s, e);
+                }
+                if item.count() > 0 {
+                    sess.total = item.target_total;
+                    sess.last = Some(item.to_last_alloc());
+                }
+            }
+
+            // Recycled stripes may still be listed as free or abandoned.
+            if gidx < n_groups {
+                let grp = &mut self.groups[gidx];
+                if !grp.free_list.is_empty() {
+                    grp.free_list.remove_range(item.range_start, item.range_end);
+                    for &(s, e) in &item.extra_ranges {
+                        grp.free_list.remove_range(s, e);
+                    }
+                }
+                if !grp.abandoned_ranges.is_empty() {
+                    grp.abandoned_ranges
+                        .remove_range(item.range_start, item.range_end);
+                    for &(s, e) in &item.extra_ranges {
+                        grp.abandoned_ranges.remove_range(s, e);
+                    }
+                }
+            }
+            totals.applied(name, item.target_total);
+        }
+    }
+
     pub fn apply_command(
         &mut self,
         cmd: PmCommand,
-        dedup_cache: &FastDedupMap,
+        totals: &SessionTotals,
         layout_tx: Option<&broadcast::Sender<(u64, String)>>,
     ) -> PmResponse {
         match cmd {
@@ -478,84 +688,50 @@ impl PmStateData {
                 entries,
                 now_ms,
             } => {
-                // Step 1: Intern all unique session names ONCE per batch instead of per entry!
-                // Use 0 for initial expire/ttl so Step 2 sets the exact per-item TTL (including
-                // short TTLs < 600s) rather than clamping to the 600s default.
+                // Intern every name once so each item finds its session by index.
                 let mut sid_map = Vec::with_capacity(session_table.len());
                 for name in session_table.iter() {
                     let id = self.get_or_intern_session(name, 0, 0);
                     sid_map.push(id);
                 }
 
-                let mut dedup_overrides = Vec::new();
-                let n_groups = self.groups.len();
-
-                // Step 2: Zero-String, O(1) array-indexed application loop.
+                let mut overrides = Vec::new();
                 for (idx, entry) in entries.iter().enumerate() {
-                    let ch = entry.client_hash;
-                    let req_id = entry.req_id;
-
-                    if req_id != 0 {
-                        if let Some(cached) = self.dedup.get(&(ch, req_id)) {
-                            dedup_overrides.push((idx as u32, cached.clone()));
-                            continue;
+                    let items = entry.items.as_slice();
+                    let grows = items.iter().map(|item| {
+                        let sess =
+                            self.sessions[sid_map[item.session_idx as usize] as usize].as_ref();
+                        (
+                            session_table[item.session_idx as usize].as_str(),
+                            sess,
+                            item.count(),
+                            item.target_total,
+                        )
+                    });
+                    let outcome = match classify_grows(grows) {
+                        Ok(None) => {
+                            self.grow_sessions(items, &session_table, &sid_map, now_ms, totals);
+                            None
                         }
-                    }
-
-                    for item in entry.items.as_slice() {
-                        let ttl_ms = if item.ttl_ms == 0 { 600_000 } else { item.ttl_ms };
-                        let expire = now_ms.saturating_add(ttl_ms);
-                        let slot = sid_map[item.session_idx as usize] as usize;
-                        let gidx = item.group_id as usize;
-
-                        if let Some(sess) = self.sessions[slot].as_mut() {
-                            if expire > sess.lease_expire_ms {
-                                sess.lease_expire_ms = expire;
-                            }
-                            sess.ttl_ms = ttl_ms;
-                            let owned_rs = sess.owned_group_mut(gidx);
-                            if item.range_start < item.range_end {
-                                owned_rs.insert_range(item.range_start, item.range_end);
-                            }
-                            for &(s, e) in &item.extra_ranges {
-                                owned_rs.insert_range(s, e);
-                            }
-                        }
-
-                        if gidx < n_groups {
-                            let grp = &mut self.groups[gidx];
-                            if !grp.free_list.is_empty() {
-                                if item.range_start < item.range_end {
-                                    grp.free_list.remove_range(item.range_start, item.range_end);
-                                }
-                                for &(s, e) in &item.extra_ranges {
-                                    grp.free_list.remove_range(s, e);
+                        Ok(Some(records)) => {
+                            // The extents are those of the first apply; only the lease moves.
+                            for item in items {
+                                let ttl_ms = if item.ttl_ms == 0 { 600_000 } else { item.ttl_ms };
+                                let slot = sid_map[item.session_idx as usize] as usize;
+                                if let Some(sess) = self.sessions[slot].as_mut() {
+                                    sess.renew(now_ms.saturating_add(ttl_ms), ttl_ms);
                                 }
                             }
-                            if !grp.abandoned_ranges.is_empty() {
-                                if item.range_start < item.range_end {
-                                    grp.abandoned_ranges
-                                        .remove_range(item.range_start, item.range_end);
-                                }
-                                for &(s, e) in &item.extra_ranges {
-                                    grp.abandoned_ranges.remove_range(s, e);
-                                }
-                            }
+                            Some(EntryOutcome::Replayed(AllocReplay::from(records)))
                         }
-                    }
-
-                    if req_id != 0 {
-                        let key = (ch, req_id);
-                        let dedup_val = entry.items.to_dedup_entry();
-                        let evicted = self.dedup.insert(key, dedup_val.clone());
-                        dedup_cache.insert(key, dedup_val);
-                        if let Some(old_key) = evicted {
-                            dedup_cache.remove(&old_key);
-                        }
+                        Err(mismatch) => Some(EntryOutcome::Rejected(mismatch)),
+                    };
+                    if let Some(outcome) = outcome {
+                        overrides.push((idx as u32, outcome));
                     }
                 }
 
-                PmResponse::Committed { dedup_overrides }
+                PmResponse::Committed { overrides }
             }
 
             PmCommand::AttachSession {
@@ -608,6 +784,17 @@ impl PmStateData {
                     }
                     attached += 1;
                 }
+                // An attached session starts a new sequence of grows: its total is
+                // what it holds now, and no earlier grow can be replayed.
+                let total = self.sessions[sid]
+                    .as_mut()
+                    .map(|sess| {
+                        sess.total = sess.owned.iter().map(|rs| rs.len()).sum();
+                        sess.last = None;
+                        sess.total
+                    })
+                    .unwrap_or(0);
+                totals.applied(&session_id, total);
                 PmResponse::Attached {
                     attached_count: attached,
                     rejected: false,
@@ -630,6 +817,7 @@ impl PmStateData {
                     return PmResponse::Released(0);
                 }
                 self.session_name_to_id.remove(&session_id);
+                totals.forget(&session_id);
                 let Some(sess) = self.sessions[slot as usize].take() else {
                     return PmResponse::Released(0);
                 };
@@ -745,7 +933,7 @@ pub struct SmSharedView {
     shard_id: usize,
     pub layout_version: AtomicU64,
     pub num_groups: AtomicU64,
-    pub dedup_cache: FastDedupMap,
+    pub totals: SessionTotals,
     pub state: RwLock<PmStateData>,
     pub layout_tx: broadcast::Sender<(u64, String)>,
 }
@@ -759,20 +947,10 @@ impl SmSharedView {
             shard_id,
             layout_version: AtomicU64::new(data.layout_version),
             num_groups: AtomicU64::new(data.groups.len() as u64),
-            dedup_cache: DashMap::with_capacity_and_hasher(1024, FxBuildHasher),
+            totals: SessionTotals::default(),
             state: RwLock::new(data),
             layout_tx,
         }
-    }
-
-    #[inline]
-    pub fn lookup_dedup(&self, client_hash: u64, req_id: u64) -> Option<DedupEntry> {
-        if req_id == 0 {
-            return None;
-        }
-        self.dedup_cache
-            .get(&(client_hash, req_id))
-            .map(|r| r.value().clone())
     }
 
     /// Snapshot of sessions whose `lease_expire_ms <= now_ms` and past leader election grace period.
@@ -817,15 +995,6 @@ impl SmSharedView {
 
     pub fn num_sessions(&self) -> usize {
         self.state.read().unwrap().active_sessions
-    }
-
-    pub fn rebuild_dedup_cache(&self, data: &PmStateData) {
-        // Rebuild the transient index before the first live apply.
-        data.dedup.positions();
-        self.dedup_cache.clear();
-        for (key, entry) in data.dedup.iter() {
-            self.dedup_cache.insert(*key, entry.clone());
-        }
     }
 }
 
@@ -880,7 +1049,7 @@ impl PmStateMachineStore {
                 })?;
                 sm_data.last_applied_log = snap.meta.last_log_id;
                 sm_data.last_membership = snap.meta.last_membership.clone();
-                shared.rebuild_dedup_cache(&sm_data);
+                shared.totals.rebuild(&sm_data);
                 shared
                     .layout_version
                     .store(sm_data.layout_version, Ordering::Release);
@@ -1015,11 +1184,9 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
             guard.last_applied_log = Some(entry.log_id);
             let resp = match entry.payload {
                 EntryPayload::Blank => PmResponse::Empty,
-                EntryPayload::Normal(cmd) => guard.apply_command(
-                    cmd,
-                    &self.shared.dedup_cache,
-                    Some(&self.shared.layout_tx),
-                ),
+                EntryPayload::Normal(cmd) => {
+                    guard.apply_command(cmd, &self.shared.totals, Some(&self.shared.layout_tx))
+                }
                 EntryPayload::Membership(mem) => {
                     guard.last_membership = StoredMembership::new(Some(entry.log_id), mem);
                     PmResponse::Empty
@@ -1080,7 +1247,7 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
             })?;
         }
 
-        self.shared.rebuild_dedup_cache(&new_data);
+        self.shared.totals.rebuild(&new_data);
         self.shared
             .layout_version
             .store(new_data.layout_version, Ordering::Release);
@@ -1126,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_commit_and_dedup_roundtrip() {
+    fn commit_entry_roundtrip() {
         let item = CompactBatchItem {
             session_idx: 0,
             group_id: 0,
@@ -1135,10 +1302,10 @@ mod tests {
             extra_ranges: vec![(9, 12)],
             gen_start: 11,
             ttl_ms: 5000,
+            target_total: 17,
         };
+        assert_eq!(item.count(), 6);
         let entry = CompactCommitEntry {
-            client_hash: 10,
-            req_id: 7,
             items: BatchItems::Many(vec![item.clone()]),
         };
         let cmd = PmCommand::CommitAllocs {
@@ -1149,9 +1316,10 @@ mod tests {
         let bytes = bincode::serialize(&cmd).unwrap();
         let decoded: PmCommand = bincode::deserialize(&bytes).unwrap();
         assert_eq!(bincode::serialize(&decoded).unwrap(), bytes);
-        let bytes = bincode::serialize(&entry.items.to_dedup_entry()).unwrap();
-        let decoded: DedupEntry = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(decoded, entry.items.to_dedup_entry());
+        let replay = AllocReplay::One(item.to_last_alloc());
+        let bytes = bincode::serialize(&replay).unwrap();
+        let decoded: AllocReplay = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded, replay);
     }
 
     #[tokio::test]
@@ -1207,151 +1375,264 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dedup_snapshot_fifo_wrap_and_restore() {
-        let mut ring = DedupRing::with_capacity(1);
-        let value = |i| DedupEntry::One(CompactDedupItem::from_ranges(0, &[(i, i + 1)], i));
-        let cap = MAX_DEDUP_ENTRIES_PER_SHARD as u64;
-        for i in 0..cap {
-            assert_eq!(ring.insert((7, i), value(i)), None);
-        }
-        let frozen = ring.clone();
-        assert!(Arc::ptr_eq(&ring.pages[0], &frozen.pages[0]));
-        for i in cap..cap + 257 {
-            assert_eq!(ring.insert((7, i), value(i)), Some((7, i - cap)));
-        }
-        assert_eq!(frozen.get(&(7, 0)), Some(&value(0)));
-        assert_eq!(ring.get(&(7, 0)), None);
-        assert!(Arc::ptr_eq(&ring.pages[3], &frozen.pages[3]));
-        assert!(!Arc::ptr_eq(&ring.pages[0], &frozen.pages[0]));
-        assert_eq!(ring.insert((7, 257), value(0)), None);
-        let bytes = bincode::serialize(&ring).unwrap();
-        let mut restored: DedupRing = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(restored.iter().next().unwrap().0, (7, 257));
-        assert_eq!(restored.get(&(7, 257)), Some(&value(257)));
-        assert!(restored.iter().eq(ring.iter()));
-        assert_eq!(restored.insert((7, 0), value(0)), Some((7, 257)));
-        let mut copy = ring.clone();
-        assert_eq!(copy.insert((7, 0), value(0)), Some((7, 257)));
-        assert_eq!(ring.get(&(7, 257)), Some(&value(257)));
+    fn classified(
+        held: Option<&SessionState>,
+        count: u64,
+        target: u64,
+    ) -> Result<Option<Vec<LastAlloc>>, SessionMismatch> {
+        classify_grows(std::iter::once(("s", held, count, target)))
     }
 
     #[test]
-    fn sm_reserve_commit_dedup_release_recycle() {
+    fn target_total_tells_a_retry_from_the_next_grow() {
+        // A session nobody holds starts from zero.
+        assert_eq!(classified(None, 4, 4), Ok(None));
+        assert_eq!(
+            classified(None, 4, 9),
+            Err(SessionMismatch {
+                session: "s".into(),
+                server_total: 0,
+                target_total: 9,
+            })
+        );
+
+        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000);
+        let mut held = SessionState {
+            total: 4,
+            last: Some(first.clone()),
+            ..Default::default()
+        };
+        // The same target is the grow already applied; the next one extends it.
+        assert_eq!(classified(Some(&held), 4, 4), Ok(Some(vec![first.clone()])));
+        assert_eq!(classified(Some(&held), 3, 7), Ok(None));
+        // Older, skipped and oversized targets are refused.
+        for target in [3, 5, 20] {
+            assert!(classified(Some(&held), 4, target).is_err());
+        }
+        // A zero grow only renews the lease and leaves the replayable grow alone.
+        assert_eq!(classified(Some(&held), 0, 4), Ok(None));
+        // After an attach the total is known but no grow can be replayed.
+        held.last = None;
+        assert!(classified(Some(&held), 4, 4).is_err());
+    }
+
+    #[test]
+    fn a_request_is_replayed_or_refused_as_a_whole() {
+        let a = SessionState {
+            name: "a".into(),
+            total: 2,
+            last: Some(LastAlloc::from_ranges(0, &[(0, 2)], 1)),
+            ..Default::default()
+        };
+        let b = SessionState {
+            name: "b".into(),
+            total: 1,
+            last: Some(LastAlloc::from_ranges(1, &[(0, 1)], 2)),
+            ..Default::default()
+        };
+        let replay = vec![a.last.clone().unwrap(), b.last.clone().unwrap()];
+        let both = [("a", Some(&a), 2, 2), ("b", Some(&b), 1, 1)];
+        assert_eq!(classify_grows(both.into_iter()), Ok(Some(replay)));
+        let next = [("a", Some(&a), 3, 5), ("b", Some(&b), 1, 2)];
+        assert_eq!(classify_grows(next.into_iter()), Ok(None));
+        // Half applied requests change nothing.
+        let replayed_then_new = [("a", Some(&a), 2, 2), ("b", Some(&b), 1, 2)];
+        assert!(classify_grows(replayed_then_new.into_iter()).is_err());
+        let new_then_replayed = [("a", Some(&a), 3, 5), ("b", Some(&b), 1, 1)];
+        assert!(classify_grows(new_then_replayed.into_iter()).is_err());
+    }
+
+    fn claim_kind(claim: Claim) -> &'static str {
+        match claim {
+            Claim::Granted(_) => "granted",
+            Claim::InFlight => "in flight",
+            Claim::CheckState => "check state",
+        }
+    }
+
+    #[test]
+    fn a_grant_is_held_until_its_commit_is_answered() {
+        let totals = SessionTotals::default();
+        // A session this node has not seen can only be grown from zero.
+        assert_eq!(claim_kind(totals.claim("s", 3, 8)), "check state");
+        let mut first = Claims::default();
+        if let Claim::Granted(grant) = totals.claim("s", 3, 3) {
+            first.push(grant);
+        }
+        // A retransmission is in flight; the next grow may extend it.
+        assert_eq!(claim_kind(totals.claim("s", 3, 3)), "in flight");
+        let mut second = Claims::default();
+        if let Claim::Granted(grant) = totals.claim("s", 2, 5) {
+            second.push(grant);
+        }
+        assert_eq!(claim_kind(totals.claim("s", 2, 9)), "check state");
+
+        // Raft applies the first grow; the leader then answers its request.
+        totals.applied("s", 3);
+        drop(first);
+        assert_eq!(claim_kind(totals.claim("s", 3, 3)), "check state");
+        // The second never committed. Once it is given up, only what Raft holds may be extended.
+        drop(second);
+        assert_eq!(claim_kind(totals.claim("s", 2, 5)), "granted");
+
+        totals.forget("s");
+        assert_eq!(claim_kind(totals.claim("s", 2, 5)), "check state");
+        assert_eq!(claim_kind(totals.claim("s", 1, 1)), "granted");
+    }
+
+    #[test]
+    fn sm_reserve_grow_replay_release_recycle() {
         let shared = SmSharedView::new_for_shard(0, 1, 2);
+        let totals = &shared.totals;
         let mut data = PmStateData::new_for_shard(0, 1, 2);
 
+        let reserve = |data: &mut PmStateData, term: u64, want: u64| match data.apply_command(
+            PmCommand::ReserveRanges {
+                term,
+                requests: vec![(0, want)],
+            },
+            totals,
+            None,
+        ) {
+            PmResponse::Reserved(chunks) => chunks,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        // A grow carries the session total it ends at.
+        let grow = |data: &mut PmStateData, count: u64, target: u64, now_ms: u64| {
+            let entry = CompactCommitEntry {
+                items: BatchItems::One(CompactBatchItem {
+                    session_idx: 0,
+                    group_id: 0,
+                    range_start: target - count,
+                    range_end: target,
+                    extra_ranges: Vec::new(),
+                    gen_start: 1000 + target - count,
+                    ttl_ms: 5000,
+                    target_total: target,
+                }),
+            };
+            match data.apply_command(
+                PmCommand::CommitAllocs {
+                    session_table: Arc::new(vec!["sess-1".into()]),
+                    entries: Arc::new(vec![entry]),
+                    now_ms,
+                },
+                totals,
+                None,
+            ) {
+                PmResponse::Committed { overrides } => match overrides.as_slice() {
+                    [] => Ok(None),
+                    [(0, EntryOutcome::Replayed(replay))] => Ok(Some(replay.clone())),
+                    [(0, EntryOutcome::Rejected(mismatch))] => Err(mismatch.clone()),
+                    other => panic!("unexpected overrides {other:?}"),
+                },
+                other => panic!("expected Committed, got {other:?}"),
+            }
+        };
+
         // 1. Reserve 10 stripes on group 0 for term 1.
-        let r = data.apply_command(
-            PmCommand::ReserveRanges {
-                term: 1,
-                requests: vec![(0, 10)],
-            },
-            &shared.dedup_cache,
-            None,
-        );
-        let PmResponse::Reserved(chunks) = r else {
-            panic!("expected Reserved");
-        };
-        assert_eq!(chunks[0].hi_start, 0);
-        assert_eq!(chunks[0].hi_end, 10);
+        let chunks = reserve(&mut data, 1, 10);
+        assert_eq!((chunks[0].hi_start, chunks[0].hi_end), (0, 10));
 
-        // 2. Commit 4 stripes to session-1 with req_id=42 using batch interning.
-        let ch = fnv1a_64("c1");
-        let entry = CompactCommitEntry {
-            client_hash: ch,
-            req_id: 42,
-            items: BatchItems::One(CompactBatchItem {
-                session_idx: 0,
-                group_id: 0,
-                range_start: 0,
-                range_end: 4,
-                extra_ranges: Vec::new(),
-                gen_start: 1000,
+        // 2. Grow session-1 to 4. The exact short TTL is kept (1000 + 5000, not the 600s default).
+        assert_eq!(grow(&mut data, 4, 4, 1000), Ok(None));
+        let sess = data.session("sess-1").unwrap();
+        assert_eq!(
+            (sess.total, sess.lease_expire_ms, sess.ttl_ms),
+            (4, 6000, 5000)
+        );
+        assert_eq!(claim_kind(totals.claim("sess-1", 1, 1)), "check state");
+
+        // 3. The same grow is retried: the original extents come back and nothing is taken twice.
+        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000);
+        assert_eq!(
+            grow(&mut data, 4, 4, 1100),
+            Ok(Some(AllocReplay::One(first.clone())))
+        );
+        let sess = data.session("sess-1").unwrap();
+        assert_eq!(
+            (sess.total, sess.owned[0].len(), sess.lease_expire_ms),
+            (4, 4, 6100)
+        );
+        // 3b. The same target with another count is not the request that was applied.
+        assert_eq!(
+            grow(&mut data, 2, 4, 1150),
+            Err(SessionMismatch {
+                session: "sess-1".into(),
+                server_total: 4,
+                target_total: 4,
+            })
+        );
+        assert_eq!(data.session("sess-1").unwrap().lease_expire_ms, 6100);
+
+        // 4. The next grow extends the total; the one before can no longer be replayed.
+        assert_eq!(grow(&mut data, 3, 7, 1200), Ok(None));
+        assert_eq!(
+            grow(&mut data, 4, 4, 1300),
+            Err(SessionMismatch {
+                session: "sess-1".into(),
+                server_total: 7,
+                target_total: 4,
+            })
+        );
+
+        // 5. Attaching keeps what the session holds but starts a new sequence of grows.
+        let extents = [0, 1]
+            .map(|idx| CompactExtent {
+                stripe_group_id: 0,
+                base_stripe_idx: idx,
+                valid_subblocks: 0,
+                generation: 1000 + idx,
+                rolling_hash: 0,
+            })
+            .to_vec();
+        let attached = data.apply_command(
+            PmCommand::AttachSession {
+                client_id: "c1".into(),
+                req_id: 1,
+                session_id: "sess-1".into(),
                 ttl_ms: 5000,
-            }),
-        };
-        let r = data.apply_command(
-            PmCommand::CommitAllocs {
-                session_table: Arc::new(vec!["sess-1".into()]),
-                entries: Arc::new(vec![entry.clone()]),
-                now_ms: 1000,
+                now_ms: 1400,
+                extents,
             },
-            &shared.dedup_cache,
+            totals,
             None,
         );
-        let PmResponse::Committed { dedup_overrides } = r else {
-            panic!("expected Committed");
+        let PmResponse::Attached {
+            attached_count: 2,
+            rejected: false,
+        } = attached
+        else {
+            panic!("expected Attached, got {attached:?}")
         };
-        assert!(dedup_overrides.is_empty());
-        // Verify exact short TTL was preserved (1000 + 5000 = 6000, not clamped to 600s default).
-        let sid = data.session_name_to_id["sess-1"] as usize;
-        let sess = data.sessions[sid].as_ref().unwrap();
-        assert_eq!(sess.lease_expire_ms, 6000);
-        assert_eq!(sess.ttl_ms, 5000);
+        let sess = data.session("sess-1").unwrap();
+        assert_eq!((sess.total, sess.owned[0].len()), (7, 7));
+        assert!(sess.last.is_none());
+        assert!(grow(&mut data, 3, 7, 1500).is_err());
+        assert_eq!(grow(&mut data, 3, 10, 1500), Ok(None));
 
-        // 3. Retry same (c1, 42) -> deduplicated!
-        let r2 = data.apply_command(
-            PmCommand::CommitAllocs {
-                session_table: Arc::new(vec!["sess-1".into()]),
-                entries: Arc::new(vec![entry]),
-                now_ms: 1100,
-            },
-            &shared.dedup_cache,
-            None,
-        );
-        let PmResponse::Committed { dedup_overrides } = r2 else {
-            panic!("expected Committed");
-        };
-        assert_eq!(dedup_overrides.len(), 1);
-        assert_eq!(dedup_overrides[0].0, 0);
-        assert_eq!(dedup_overrides[0].1.as_slice()[0].range_start, 0);
-        assert_eq!(dedup_overrides[0].1.as_slice()[0].range_end, 4);
+        // 6. Term 2 starts: reserve starts at 10.
+        let chunks = reserve(&mut data, 2, 10);
+        assert_eq!((chunks[0].hi_start, chunks[0].hi_end), (10, 20));
 
-        // 4. Term 2 starts: reserve starts at 10.
-        let r3 = data.apply_command(
-            PmCommand::ReserveRanges {
-                term: 2,
-                requests: vec![(0, 10)],
-            },
-            &shared.dedup_cache,
-            None,
-        );
-        let PmResponse::Reserved(c2) = r3 else {
-            panic!("expected Reserved");
-        };
-        assert_eq!(c2[0].hi_start, 10);
-        assert_eq!(c2[0].hi_end, 20);
-
-        // 5. Release session-1 -> [0, 4) returns to free_list.
-        let rel = data.apply_command(
+        // 7. Release session-1 -> [0, 10) returns to free_list and the session is forgotten.
+        let released = data.apply_command(
             PmCommand::ReleaseSession {
                 session_id: "sess-1".into(),
                 now_ms: 2000,
                 force: true,
             },
-            &shared.dedup_cache,
+            totals,
             None,
         );
-        let PmResponse::Released(n) = rel else {
-            panic!("expected Released");
+        let PmResponse::Released(10) = released else {
+            panic!("expected Released(10), got {released:?}")
         };
-        assert_eq!(n, 4);
+        assert!(matches!(totals.claim("sess-1", 1, 1), Claim::Granted(_)));
 
-        // 6. Next reserve of 6 stripes pops [0, 4) from free_list + [20, 22) from hi!
-        let r4 = data.apply_command(
-            PmCommand::ReserveRanges {
-                term: 2,
-                requests: vec![(0, 6)],
-            },
-            &shared.dedup_cache,
-            None,
-        );
-        let PmResponse::Reserved(c3) = r4 else {
-            panic!("expected Reserved");
-        };
-        assert_eq!(c3[0].free_ranges, vec![(0, 4)]);
-        assert_eq!(c3[0].hi_start, 20);
-        assert_eq!(c3[0].hi_end, 22);
+        // 8. The next reserve pops [0, 6) from free_list.
+        let chunks = reserve(&mut data, 2, 6);
+        assert_eq!(chunks[0].free_ranges, vec![(0, 6)]);
+        assert_eq!((chunks[0].hi_start, chunks[0].hi_end), (20, 20));
     }
 }

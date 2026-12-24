@@ -16,7 +16,7 @@ enum OpCode {
 }
 
 message Status {
-  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER
+  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER, 12 = SESSION_MISMATCH
   string message = 2;
   string leader_hint = 3; // Leader service address (host:port) when the status is NOT_LEADER
 }
@@ -46,9 +46,13 @@ message ExtentDescriptor {
 
 message ExtentAllocItem {
   string session_id = 1;
-  uint32 count = 2;              // Number of large extents requested by this item
+  uint32 count = 2;              // Number of large extents to add to this session (1..1024)
   uint32 preferred_group_id = 3; // Preferred stripe group for affinity
   uint64 ttl_sec = 4;            // Idle session lease TTL
+  // Session's total extent count once this item is applied; must equal the server's current
+  // total + count. A session has one writer, so a retry resends the same count and target_total
+  // and is answered with the extents of that grow instead of allocating again.
+  uint64 target_total = 5;
 }
 
 message ExtentAllocResult {
@@ -58,8 +62,7 @@ message ExtentAllocResult {
 
 message BatchAllocExtentsReq {
   uint64 req_id = 1;                   // Request ID for debugging and auditing
-  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N)
-  string client_id = 3;                // Client identifier for idempotent deduplication by (client_id, req_id)
+  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N); each names a distinct session
 }
 
 message BatchAllocExtentsResp {

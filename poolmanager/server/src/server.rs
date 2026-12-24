@@ -1,5 +1,4 @@
 use std::{
-    future::Future,
     io,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -9,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 use prost::Message;
 use tokio::{
     io::AsyncReadExt,
@@ -58,12 +57,13 @@ impl ClientSink {
 
 /// Outcome of attempting to handle a request synchronously on the I/O thread without `tokio::spawn`.
 pub enum DispatchOutcome {
-    /// Response is ready immediately (Mode B alloc, Ping, dedup hit, NOT_LEADER).
+    /// Response is ready immediately (Mode B alloc, Ping, replayed retry, NOT_LEADER).
     Immediate(Bytes),
     /// Submitted asynchronously via zero-spawn direct callback (Mode A CommitBatcher).
     Dispatched,
-    /// Rare slow path requiring an async Tokio task (e.g. reserve chunk exhaustion, Attach/Release).
-    FallbackSlowPath,
+    /// Resume the original operation under the connection limit. None means
+    /// the commit callback owns the response.
+    Deferred(BoxFuture<'static, Option<Bytes>>),
 }
 
 #[derive(Clone, Default)]
@@ -108,30 +108,25 @@ impl BroadcastHub {
 
 /// Async handler variant supporting plain TCP and `"RMUD"` (standard cross-vendor
 /// `IBV_QPT_UD`, O(1) hardware QPs) simultaneously on the same port.
-/// Hot-path requests (`fast_handler`) execute inline without `tokio::spawn` or `Semaphore`.
-pub async fn serve_async<Fast, Slow, Fut>(
+/// Ready requests execute inline. Only deferred work takes a connection permit.
+pub async fn serve_async<F>(
     listener: TcpListener,
     max_inflight_per_conn: usize,
     hub: BroadcastHub,
     rdma_ud_pool: Option<Arc<RdmaUdReactorPool>>,
-    fast_handler: Fast,
-    slow_handler: Slow,
+    dispatch: F,
 ) -> io::Result<()>
 where
-    Fast: Fn(u64, u16, &Bytes, &ClientSink, &Handle) -> DispatchOutcome + Send + Sync + 'static,
-    Slow: Fn(u64, u16, Bytes) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Bytes> + Send + 'static,
+    F: Fn(u64, u16, Bytes, &ClientSink, &Handle) -> DispatchOutcome + Send + Sync + 'static,
 {
-    let fast_handler = Arc::new(fast_handler);
-    let slow_handler = Arc::new(slow_handler);
+    let dispatch = Arc::new(dispatch);
     let rt_handle = Handle::current();
 
     loop {
         let (mut stream, _) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
-        let (fast_handler, slow_handler, hub, rdma_ud_pool, rt_handle) = (
-            fast_handler.clone(),
-            slow_handler.clone(),
+        let (dispatch, hub, rdma_ud_pool, rt_handle) = (
+            dispatch.clone(),
             hub.clone(),
             rdma_ud_pool.clone(),
             rt_handle.clone(),
@@ -179,20 +174,21 @@ where
                             bytes::Buf::advance(&mut frame, HDR_LEN);
                             let body = frame;
                             let sink = ClientSink::Rdma(ch.clone());
-                            match fast_handler(req_id, op, &body, &sink, &rt_handle) {
+                            match dispatch(req_id, op, body, &sink, &rt_handle) {
                                 DispatchOutcome::Immediate(resp) => {
                                     let _ = ch.send(resp);
                                 }
                                 DispatchOutcome::Dispatched => {}
-                                DispatchOutcome::FallbackSlowPath => {
-                                    let (h, ch_reply, sem_c) =
-                                        (slow_handler.clone(), ch.clone(), sem.clone());
+                                DispatchOutcome::Deferred(work) => {
+                                    let sem_c = sem.clone();
+                                    let ch = ch.clone();
                                     rt_handle.spawn(async move {
                                         let Ok(_permit) = sem_c.acquire_owned().await else {
                                             return;
                                         };
-                                        let resp_frame = h(req_id, op, body).await;
-                                        let _ = ch_reply.send(resp_frame);
+                                        if let Some(frame) = work.await {
+                                            let _ = ch.send(frame);
+                                        }
                                     });
                                 }
                             }
@@ -234,22 +230,23 @@ where
                     continue;
                 };
                 let body = frame.freeze();
-                match fast_handler(req_id, op, &body, &sink, &rt_handle) {
+                match dispatch(req_id, op, body, &sink, &rt_handle) {
                     DispatchOutcome::Immediate(resp) => {
                         if tx.send(resp).await.is_err() {
                             break;
                         }
                     }
                     DispatchOutcome::Dispatched => {}
-                    DispatchOutcome::FallbackSlowPath => {
+                    DispatchOutcome::Deferred(work) => {
                         let Ok(permit) = sem.clone().acquire_owned().await else {
                             break;
                         };
-                        let (h, tx) = (slow_handler.clone(), tx.clone());
+                        let tx = tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let resp_frame = h(req_id, op, body).await;
-                            let _ = tx.send(resp_frame).await;
+                            if let Some(frame) = work.await {
+                                let _ = tx.send(frame).await;
+                            }
                         });
                     }
                 }

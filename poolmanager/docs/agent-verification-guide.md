@@ -128,7 +128,7 @@ nohup taskset -c 0-31 /tmp/pm_server \
 启动集群时附加 `--push-interval-ms 200`，在 `NODE2` / `NODE3` 执行：
 
 ```bash
-# 1) TCP 冒烟（ping + 跨分片批量分配 + 幂等去重 + 缓冲区溢出保护 + 异步回调 + release/attach）
+# 1) TCP 冒烟（ping + 跨分片批量分配 + 按 target_total 幂等重试 + 缓冲区溢出保护 + 异步回调 + release/attach）
 /tmp/bench_ffi --addr "$TCP_ADDRS" --node-id smoke-tcp --smoke
 
 # 2) RDMA 冒烟（连同一端口 :19527）

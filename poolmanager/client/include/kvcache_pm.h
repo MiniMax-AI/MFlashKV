@@ -16,6 +16,9 @@ typedef enum PmStatus {
     PM_ERR_BUF_TOO_SMALL = -4,
     PM_ERR_SERVER        = -5,
     PM_ERR_DECODE        = -6,
+    /* The session does not hold the total that `target_total` was built on. Retrying the
+     * same request cannot help: re-attach the session or release it. */
+    PM_ERR_SESSION_MISMATCH = -7,
     PM_ERR_INTERNAL      = -99,
 } PmStatus;
 
@@ -35,12 +38,21 @@ typedef struct __attribute__((aligned(8))) PmExtentDesc {
 static_assert(sizeof(PmExtentDesc) == 32, "PmExtentDesc must be 32 bytes");
 #endif
 
-/* One allocation item inside a batch request */
+/*
+ * One allocation item inside a batch request.
+ *
+ * Allocation is idempotent per session. Each item adds `count` extents and states the
+ * session's total once it is applied (`target_total` = total the caller holds + `count`).
+ * A session has one writer with at most one unconfirmed request, and every retry resends
+ * the same `count` and `target_total`: the server then returns the extents of that grow
+ * instead of allocating again. After a timeout the caller may repeat the item unchanged.
+ */
 typedef struct PmAllocItem {
     const char* session_id;
     uint32_t count;
     uint32_t preferred_group_id;
     uint64_t ttl_sec;
+    uint64_t target_total;
 } PmAllocItem;
 
 /*
@@ -102,7 +114,8 @@ int32_t pm_client_ping(
 
 /*
  * Synchronous batch extent allocation interface:
- * Allocates extents for `num_items` items in a single RPC.
+ * Allocates extents for `num_items` items in a single RPC. See PmAllocItem for the
+ * per-session contract that makes a retry return the same extents.
  * Results are flattened in exact `items[0..num_items)` order into caller's `out_buf`
  * (`out_cap` must be >= sum of `items[i].count`), achieving zero cross-FFI malloc
  * and allowing one single `cudaMemcpyAsync` to upload the whole batch to GPU HBM.

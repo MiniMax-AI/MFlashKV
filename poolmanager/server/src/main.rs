@@ -1,6 +1,8 @@
 mod alloc;
 #[cfg(feature = "otel")]
 use pm_proto::otel;
+#[cfg(test)]
+mod allocation_tests;
 mod raft;
 mod server;
 
@@ -19,31 +21,33 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use openraft::ServerState;
 use prost::Message;
-use tokio::{net::TcpListener, runtime::Handle};
+use smallvec::SmallVec;
+use tokio::{net::TcpListener, runtime::Handle, sync::mpsc::error::TrySendError};
 
 use alloc::{PaddedAtomic, TermAllocState};
 use pm_proto::{
     proto::{
         AttachSessionReq, AttachSessionResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
-        ConfigPushEvent, ExtentAllocResult, ExtentDescriptor, OpCode, PingReq, PingResp,
-        ReleaseSessionReq, ReleaseSessionResp, Status,
+        ConfigPushEvent, ExtentAllocItem, ExtentAllocResult, ExtentDescriptor, OpCode, PingReq,
+        PingResp, ReleaseSessionReq, ReleaseSessionResp, Status,
     },
     transport::{
-        encode_empty_frame, encode_proto_frame, fnv1a_64, shard_for_session, FLAG_ERR,
-        STATUS_NOT_LEADER, STATUS_OK, STATUS_RETRY_LATER,
+        encode_empty_frame, encode_proto_frame, shard_for_session, FLAG_ERR, STATUS_NOT_LEADER,
+        STATUS_OK, STATUS_RETRY_LATER, STATUS_SESSION_MISMATCH,
     },
 };
 use pm_rdma::{PmRdmaContext, RdmaConfig, RdmaUdReactorPool, TransportKind};
 use raft::{
     batcher::{
-        map_raft_write_err, BatchCommitError, CommitBatcher, PendingAllocEntry, PendingAllocItem,
-        PendingItems,
+        map_raft_write_err, BatchCommitError, CommitBatcher, CommitSlot, PendingAllocEntry,
+        PendingAllocItem, PendingItems,
     },
     current_leader_client_addr, current_leader_term_if_self,
     log_store::{WalSyncMode, DEFAULT_WAL_SEGMENT_BYTES},
     start_multi_raft,
     state_machine::{
-        CompactDedupItem, CompactExtent, DedupEntry, PmCommand, PmResponse, SmSharedView,
+        classify_grows, AllocReplay, Claim, Claims, CompactExtent, LastAlloc, PmCommand,
+        PmResponse, SessionTotals, SmSharedView,
     },
     PmNode, PmRaft, RaftClusterConfig,
 };
@@ -94,15 +98,14 @@ fn to_global_group_id(local_group_id: u32, shard_id: usize, num_shards: usize) -
 }
 
 #[inline]
-fn expand_dedup_item(
+fn expand_last_alloc(
     session_id: String,
-    item: &CompactDedupItem,
+    item: &LastAlloc,
     shard_id: usize,
     num_shards: usize,
 ) -> ExtentAllocResult {
     let global_gid = to_global_group_id(item.group_id, shard_id, num_shards);
-    let total = item.total_extents() as usize;
-    let mut extents = Vec::with_capacity(total);
+    let mut extents = Vec::with_capacity(item.count() as usize);
     let mut gen_cursor = item.gen_start;
     for idx in item.range_start..item.range_end {
         extents.push(ExtentDescriptor {
@@ -132,20 +135,170 @@ fn expand_dedup_item(
     }
 }
 
+/// Expand a replayed request in item order; the descriptors equal the first response.
 #[inline]
-fn expand_from_dedup(
+fn expand_replay(
     session_ids: &[String],
-    dedup: &DedupEntry,
+    replay: &AllocReplay,
     shard_id: usize,
     num_shards: usize,
 ) -> Vec<ExtentAllocResult> {
-    let items = dedup.as_slice();
+    let items = replay.as_slice();
     let mut results = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let sid = session_ids.get(i).cloned().unwrap_or_default();
-        results.push(expand_dedup_item(sid, item, shard_id, num_shards));
+        results.push(expand_last_alloc(sid, item, shard_id, num_shards));
     }
     results
+}
+
+/// Reserve every item's target before the pool is touched. `Ok(true)`: a target may
+/// already be applied, so the replicated state must decide. `Err`: an identical
+/// request is in flight. Either way the request keeps no grant.
+fn claim(totals: &SessionTotals, batch: &mut AllocBatch) -> Result<bool, BatchCommitError> {
+    for item in batch.remaining.as_slice() {
+        match totals.claim(&item.session_id, item.count as u64, item.target_total) {
+            Claim::Granted(grant) => batch.claims.push(grant),
+            Claim::InFlight => {
+                batch.claims.release_all();
+                return Err(BatchCommitError::RetryLater(
+                    "identical request in flight".into(),
+                ));
+            }
+            Claim::CheckState => {
+                batch.claims.release_all();
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A reply to one allocation request. Errors carry no results.
+fn alloc_frame(
+    wire_id: u64,
+    op: u16,
+    req_id: u64,
+    status: Option<Status>,
+    results: Vec<ExtentAllocResult>,
+) -> Bytes {
+    encode_proto_frame(
+        wire_id,
+        op,
+        0,
+        &BatchAllocExtentsResp {
+            req_id,
+            status,
+            results,
+        },
+    )
+}
+
+/// One item never spans more than this, so a single request cannot hold an
+/// unbounded run of a group.
+const MAX_EXTENTS_PER_ITEM: u32 = 1024;
+
+/// Reject what the target rule cannot express, before any state is touched.
+fn invalid_items(items: &[ExtentAllocItem]) -> Option<&'static str> {
+    for (i, item) in items.iter().enumerate() {
+        if item.count == 0 {
+            return Some("count must be at least 1 extent");
+        }
+        if item.count > MAX_EXTENTS_PER_ITEM {
+            return Some("count must not exceed 1024 extents per item");
+        }
+        if items[..i]
+            .iter()
+            .any(|seen| seen.session_id == item.session_id)
+        {
+            return Some("items must name distinct sessions");
+        }
+    }
+    None
+}
+
+/// One request in flight. Only advance the iterator after the local pool has
+/// granted that item: a stalled request keeps its prefix and never draws twice.
+struct AllocBatch {
+    wire_id: u64,
+    op: u16,
+    req_id: u64,
+    remaining: std::vec::IntoIter<ExtentAllocItem>,
+    pending: SmallVec<[PendingAllocItem; 1]>,
+    results: Vec<ExtentAllocResult>,
+    total: u64,
+    /// The targets granted to this request. Dropped with the request unless its
+    /// commit takes them over.
+    claims: Claims,
+    #[cfg(feature = "otel")]
+    start: Instant,
+}
+
+impl AllocBatch {
+    fn new(
+        wire_id: u64,
+        op: u16,
+        req: BatchAllocExtentsReq,
+        #[cfg(feature = "otel")] start: Instant,
+    ) -> Self {
+        let n = req.items.len();
+        Self {
+            wire_id,
+            op,
+            req_id: req.req_id,
+            remaining: req.items.into_iter(),
+            pending: SmallVec::with_capacity(n),
+            results: Vec::with_capacity(n),
+            total: 0,
+            claims: Claims::default(),
+            #[cfg(feature = "otel")]
+            start,
+        }
+    }
+
+    /// Returns the group that needs a refill, or None when ready to submit.
+    fn fill(
+        &mut self,
+        state: &TermAllocState,
+        shard_id: usize,
+        num_shards: usize,
+        mut refill: impl FnMut(u32),
+    ) -> Option<u32> {
+        while let Some(item) = self.remaining.as_slice().first() {
+            let count = item.count as u64;
+            let local_gid = (item.preferred_group_id as usize % state.groups.len()) as u32;
+            let Some((ranges, gen_start, need_bg)) =
+                state.groups[local_gid as usize].try_alloc(count)
+            else {
+                return Some(local_gid);
+            };
+            if need_bg {
+                refill(local_gid);
+            }
+            let item = self.remaining.next().unwrap();
+            let global_gid = to_global_group_id(local_gid, shard_id, num_shards);
+            self.total += count;
+            let grow = LastAlloc::from_ranges(local_gid, &ranges, gen_start);
+            self.results.push(expand_pending_item(
+                item.session_id.clone(),
+                global_gid,
+                &ranges,
+                gen_start,
+            ));
+
+            self.pending.push(PendingAllocItem {
+                session_id: item.session_id,
+                group_id: local_gid,
+                range_start: grow.range_start,
+                range_end: grow.range_end,
+                extra_ranges: grow.extra_ranges,
+                gen_start,
+                ttl_ms: item.ttl_sec.saturating_mul(1000),
+                target_total: item.target_total,
+            });
+        }
+        None
+    }
 }
 
 #[inline]
@@ -237,101 +390,269 @@ impl ShardRuntime {
         }
     }
 
-    /// Synchronous zero-spawn hot path for `OP_BATCH_ALLOC_EXTENTS`.
-    /// Runs inline on the RDMA Reactor thread (or TCP reader task) with zero `tokio::spawn`,
-    /// zero `Semaphore`, and zero `oneshot` allocation. Falls back to `FallbackSlowPath`
-    /// only when a reserve chunk is exhausted (~1 in 2M stripes) or the 65K batcher queue is full.
-    fn try_handle_batch_alloc_fast(
+    /// The one path for every allocation. Until a queue slot is acquired, this
+    /// request owns its grants and no success response can leave the server.
+    fn dispatch_alloc(
         self: &Arc<Self>,
         wire_id: u64,
         op: u16,
         req: BatchAllocExtentsReq,
         sink: &ClientSink,
-        rt_handle: &Handle,
+        rt: &Handle,
     ) -> DispatchOutcome {
         #[cfg(feature = "otel")]
-        let start = std::time::Instant::now();
+        let start = Instant::now();
+        let req_id = req.req_id;
+        if let Some(msg) = invalid_items(&req.items) {
+            return DispatchOutcome::Immediate(alloc_frame(
+                wire_id,
+                op,
+                req_id,
+                err_status(-1, msg, None),
+                Vec::new(),
+            ));
+        }
         let alloc_state = self.term_alloc.load();
         if !alloc_state.is_active() {
             let is_leader = current_leader_term_if_self(&self.raft, self.node_id).is_some();
             let (code, msg) = if is_leader {
-                (STATUS_RETRY_LATER, "leader warming up initial range reserve")
+                (
+                    STATUS_RETRY_LATER,
+                    "leader warming up initial range reserve",
+                )
             } else {
                 (STATUS_NOT_LEADER, "not leader for shard")
             };
-            let resp = BatchAllocExtentsResp {
-                req_id: req.req_id,
-                status: err_status(code, msg, self.leader_hint()),
-                results: Vec::new(),
-            };
-            return DispatchOutcome::Immediate(encode_proto_frame(wire_id, op, 0, &resp));
+            return DispatchOutcome::Immediate(alloc_frame(
+                wire_id,
+                op,
+                req_id,
+                err_status(code, msg, self.leader_hint()),
+                Vec::new(),
+            ));
         }
 
-        let client_hash = fnv1a_64(&req.client_id);
-        if let Some(cached) = self.shared.lookup_dedup(client_hash, req.req_id) {
-            let sids: Vec<String> = req.items.into_iter().map(|it| it.session_id).collect();
-            let results = expand_from_dedup(&sids, &cached, self.shard_id, self.num_shards);
-            let resp = BatchAllocExtentsResp {
-                req_id: req.req_id,
-                status: ok_status(),
-                results,
-            };
-            return DispatchOutcome::Immediate(encode_proto_frame(wire_id, op, 0, &resp));
-        }
-
-        let n_local = alloc_state.groups.len();
-        let num_items = req.items.len();
-        let mut results = Vec::with_capacity(num_items);
-        let mut pending_vec = if num_items > 1 {
-            Vec::with_capacity(num_items)
-        } else {
-            Vec::new()
+        let mut batch = AllocBatch::new(
+            wire_id,
+            op,
+            req,
+            #[cfg(feature = "otel")]
+            start,
+        );
+        // Reserve every target before drawing from the pool: a retransmission must
+        // not allocate twice and a retry must not allocate at all.
+        let check_state = match claim(&self.shared.totals, &mut batch) {
+            Err(err) => {
+                return DispatchOutcome::Immediate(self.alloc_error(wire_id, op, req_id, err));
+            }
+            Ok(check_state) => check_state,
         };
-        let mut single_pending: Option<PendingAllocItem> = None;
-        let mut batch_total_extents = 0u64;
+        if !check_state && self.fill_ready(&mut batch, &alloc_state, rt).is_none() {
+            match self.batcher.try_slot() {
+                Ok(slot) => {
+                    return match self.submit_alloc(batch, slot, sink, rt) {
+                        Some(frame) => DispatchOutcome::Immediate(frame),
+                        None => DispatchOutcome::Dispatched,
+                    }
+                }
+                Err(TrySendError::Closed(())) => {
+                    return DispatchOutcome::Immediate(self.alloc_error(
+                        wire_id,
+                        op,
+                        req_id,
+                        BatchCommitError::RetryLater("batcher closed".into()),
+                    ));
+                }
+                Err(TrySendError::Full(())) => {}
+            }
+        }
 
-        for item in req.items {
-            let count = item.count.min(1024) as u64;
-            let local_gid = (item.preferred_group_id as usize % n_local) as u32;
-            let global_gid = to_global_group_id(local_gid, self.shard_id, self.num_shards);
-            let pool = &alloc_state.groups[local_gid as usize];
+        // Only a request that must wait, or that Raft may already hold, leaves this thread.
+        let state = arc_swap::Guard::into_inner(alloc_state);
+        DispatchOutcome::Deferred(Box::pin(self.clone().finish_alloc(
+            batch,
+            state,
+            sink.clone(),
+            rt.clone(),
+            check_state,
+        )))
+    }
 
-            let Some((ranges, gen_start, need_bg)) = pool.try_alloc(count) else {
-                return DispatchOutcome::FallbackSlowPath;
-            };
-            if need_bg && pool.try_claim_reserve() {
-                let st_bg = self.clone();
-                let alloc_bg = Arc::clone(&*alloc_state);
-                rt_handle.spawn(async move {
-                    let _ = st_bg.reserve_group_chunk(alloc_bg, local_gid).await;
+    /// Answer a request whose targets may already be applied. `Some(frame)`: every
+    /// item replays to the extents of its grow, or one of them is refused. `None`:
+    /// every item is new, so the request continues as if it had just arrived.
+    fn replayed(&self, batch: &AllocBatch) -> Option<Bytes> {
+        let state = self.shared.state.read().unwrap();
+        let items = batch.remaining.as_slice();
+        let grows = items.iter().map(|item| {
+            (
+                item.session_id.as_str(),
+                state.session(&item.session_id),
+                item.count as u64,
+                item.target_total,
+            )
+        });
+        match classify_grows(grows) {
+            Ok(None) => None,
+            Ok(Some(records)) => {
+                let sids: SmallVec<[String; 1]> =
+                    items.iter().map(|it| it.session_id.clone()).collect();
+                let results = expand_replay(
+                    &sids,
+                    &AllocReplay::from(records),
+                    self.shard_id,
+                    self.num_shards,
+                );
+                Some(alloc_frame(
+                    batch.wire_id,
+                    batch.op,
+                    batch.req_id,
+                    ok_status(),
+                    results,
+                ))
+            }
+            Err(mismatch) => Some(self.alloc_error(
+                batch.wire_id,
+                batch.op,
+                batch.req_id,
+                BatchCommitError::SessionMismatch(mismatch),
+            )),
+        }
+    }
+
+    /// What cannot finish on the request thread: answer a retry from the
+    /// replicated state, then wait for whatever the request still needs.
+    async fn finish_alloc(
+        self: Arc<Self>,
+        mut batch: AllocBatch,
+        state: Arc<TermAllocState>,
+        sink: ClientSink,
+        rt: Handle,
+        check_state: bool,
+    ) -> Option<Bytes> {
+        if check_state {
+            batch.claims.release_all();
+            if let Some(frame) = self.replayed(&batch) {
+                return Some(frame);
+            }
+            // Raft holds none of it: take the grants again before drawing.
+            match claim(&self.shared.totals, &mut batch) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Some(self.alloc_error(
+                        batch.wire_id,
+                        batch.op,
+                        batch.req_id,
+                        BatchCommitError::RetryLater("session total changed".into()),
+                    ));
+                }
+                Err(err) => {
+                    return Some(self.alloc_error(batch.wire_id, batch.op, batch.req_id, err))
+                }
+            }
+        }
+        match self.wait_for_slot(&mut batch, &state, &rt).await {
+            Ok(slot) => self.submit_alloc(batch, slot, &sink, &rt),
+            Err(err) => Some(self.alloc_error(batch.wire_id, batch.op, batch.req_id, err)),
+        }
+    }
+
+    #[inline]
+    fn fill_ready(
+        self: &Arc<Self>,
+        batch: &mut AllocBatch,
+        state: &Arc<TermAllocState>,
+        rt: &Handle,
+    ) -> Option<u32> {
+        batch.fill(state, self.shard_id, self.num_shards, |gid| {
+            if state.groups[gid as usize].try_claim_reserve() {
+                let shard = self.clone();
+                let state = state.clone();
+                rt.spawn(async move {
+                    let _ = shard.reserve_group_chunk(state, gid).await;
                 });
             }
+        })
+    }
 
-            batch_total_extents += count;
-            let dedup_shape = CompactDedupItem::from_ranges(local_gid, &ranges, gen_start);
-            results.push(expand_pending_item(
-                item.session_id.clone(),
-                global_gid,
-                &ranges,
-                gen_start,
-            ));
-
-            let pitem = PendingAllocItem {
-                session_id: item.session_id,
-                group_id: local_gid,
-                range_start: dedup_shape.range_start,
-                range_end: dedup_shape.range_end,
-                extra_ranges: dedup_shape.extra_ranges,
-                gen_start,
-                ttl_ms: item.ttl_sec.saturating_mul(1000),
-            };
-            if num_items == 1 {
-                single_pending = Some(pitem);
+    async fn wait_for_slot<'a>(
+        self: &'a Arc<Self>,
+        batch: &mut AllocBatch,
+        state: &Arc<TermAllocState>,
+        rt: &Handle,
+    ) -> Result<CommitSlot<'a>, BatchCommitError> {
+        let check_term = || {
+            if Arc::ptr_eq(&self.term_alloc.load(), state)
+                && current_leader_term_if_self(&self.raft, self.node_id) == Some(state.term)
+            {
+                Ok(())
             } else {
-                pending_vec.push(pitem);
+                Err(BatchCommitError::NotLeader(self.leader_hint()))
+            }
+        };
+        loop {
+            // A background refill may already have finished while we waited for
+            // the connection permit. A full batch has no remaining items.
+            check_term()?;
+            let Some(gid) = self.fill_ready(batch, state, rt) else {
+                break;
+            };
+            let pool = &state.groups[gid as usize];
+            if pool.try_claim_reserve() {
+                self.reserve_group_chunk(state.clone(), gid).await?;
+            } else {
+                let _ = tokio::time::timeout(Duration::from_millis(200), pool.wait_reserve()).await;
             }
         }
+        let slot = self.batcher.slot().await?;
+        check_term()?;
+        Ok(slot)
+    }
 
+    fn alloc_error(&self, wire_id: u64, op: u16, req_id: u64, err: BatchCommitError) -> Bytes {
+        let status = match err {
+            BatchCommitError::NotLeader(hint) => err_status(STATUS_NOT_LEADER, "not leader", hint),
+            BatchCommitError::RetryLater(msg) => {
+                err_status(STATUS_RETRY_LATER, msg, self.leader_hint())
+            }
+            // The session no longer holds what this request was built on, so
+            // retrying the same request cannot help.
+            BatchCommitError::SessionMismatch(mismatch) => {
+                err_status(STATUS_SESSION_MISMATCH, mismatch.to_string(), None)
+            }
+        };
+        alloc_frame(wire_id, op, req_id, status, Vec::new())
+    }
+
+    /// Failure of a control write. Such a request grows no session, so a
+    /// mismatch cannot happen and is reported like any other failure.
+    fn write_error(&self, err: BatchCommitError) -> Option<Status> {
+        match err {
+            BatchCommitError::NotLeader(hint) => err_status(STATUS_NOT_LEADER, "not leader", hint),
+            other => err_status(STATUS_RETRY_LATER, other.to_string(), self.leader_hint()),
+        }
+    }
+
+    fn submit_alloc(
+        self: &Arc<Self>,
+        batch: AllocBatch,
+        slot: CommitSlot<'_>,
+        sink: &ClientSink,
+        rt_handle: &Handle,
+    ) -> Option<Bytes> {
+        let AllocBatch {
+            wire_id,
+            op,
+            req_id,
+            results,
+            mut pending,
+            total: batch_total_extents,
+            claims,
+            #[cfg(feature = "otel")]
+            start,
+            ..
+        } = batch;
+        let num_items = results.len();
         let nth = self.batch_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
         if batch_total_extents > 0 {
             self.total_extents
@@ -342,50 +663,32 @@ impl ShardRuntime {
         if self.audit_every > 0 && (nth % self.audit_every == 0) {
             println!(
                 "[audit] shard={} req_id=0x{:016x} op=BATCH_ALLOC_EXTENTS mode={:?} items={} total_extents={}",
-                self.shard_id, req.req_id, self.mode, num_items, batch_total_extents
+                self.shard_id, req_id, self.mode, num_items, batch_total_extents
             );
         }
 
-        let pending_items = if let Some(one) = single_pending {
-            PendingItems::One(one)
-        } else {
-            PendingItems::Many(pending_vec)
-        };
         let commit_entry = PendingAllocEntry {
-            client_hash,
-            req_id: req.req_id,
-            items: pending_items,
+            items: if num_items == 1 {
+                PendingItems::One(pending.pop().unwrap())
+            } else {
+                PendingItems::Many(pending.into_vec())
+            },
+            claims,
         };
-
+        let resp = BatchAllocExtentsResp {
+            req_id,
+            status: ok_status(),
+            results,
+        };
         match self.mode {
             AllocMode::Fast => {
-                self.batcher.submit_async(commit_entry);
-                let resp = BatchAllocExtentsResp {
-                    req_id: req.req_id,
-                    status: ok_status(),
-                    results,
-                };
-                DispatchOutcome::Immediate(encode_proto_frame(wire_id, op, 0, &resp))
+                slot.submit(commit_entry, None);
+                Some(encode_proto_frame(wire_id, op, 0, &resp))
             }
             AllocMode::Strong => {
-                let req_id = req.req_id;
-                let resp = BatchAllocExtentsResp {
-                    req_id,
-                    status: ok_status(),
-                    results,
-                };
                 let ok_frame = encode_proto_frame(wire_id, op, 0, &resp);
-
-                enum SavedSids {
-                    Empty,
-                    One(String),
-                    Many(Vec<String>),
-                }
-                let saved_sids = match resp.results.len() {
-                    0 => SavedSids::Empty,
-                    1 => SavedSids::One(resp.results.into_iter().next().unwrap().session_id),
-                    _ => SavedSids::Many(resp.results.into_iter().map(|r| r.session_id).collect()),
-                };
+                let saved_sids: SmallVec<[String; 1]> =
+                    resp.results.into_iter().map(|r| r.session_id).collect();
 
                 let sink_c = sink.clone();
                 let rt_c = rt_handle.clone();
@@ -393,260 +696,35 @@ impl ShardRuntime {
 
                 #[cfg(feature = "otel")]
                 let submitted = std::time::Instant::now();
-                let submit_res = self.batcher.try_submit_direct(commit_entry, move |res| {
-                    #[cfg(feature = "otel")]
-                    let ready = std::time::Instant::now();
-                    let frame = match res {
-                        Ok(None) => ok_frame,
-                        Ok(Some(cached)) => {
-                            let sids: Vec<String> = match saved_sids {
-                                SavedSids::Empty => Vec::new(),
-                                SavedSids::One(s) => vec![s],
-                                SavedSids::Many(v) => v,
-                            };
-                            let dedup_results =
-                                expand_from_dedup(&sids, &cached, sh_c.shard_id, sh_c.num_shards);
-                            let dedup_resp = BatchAllocExtentsResp {
+                slot.submit(
+                    commit_entry,
+                    Some(Box::new(move |res| {
+                        #[cfg(feature = "otel")]
+                        let ready = std::time::Instant::now();
+                        let frame = match res {
+                            Ok(None) => ok_frame,
+                            // Raft already holds this request: return the extents of its grow.
+                            Ok(Some(replay)) => alloc_frame(
+                                wire_id,
+                                op,
                                 req_id,
-                                status: ok_status(),
-                                results: dedup_results,
-                            };
-                            encode_proto_frame(wire_id, op, 0, &dedup_resp)
-                        }
-                        Err(BatchCommitError::NotLeader(hint)) => {
-                            let err_resp = BatchAllocExtentsResp {
-                                req_id,
-                                status: err_status(STATUS_NOT_LEADER, "not leader", hint),
-                                results: Vec::new(),
-                            };
-                            encode_proto_frame(wire_id, op, 0, &err_resp)
-                        }
-                        Err(BatchCommitError::RetryLater(msg)) => {
-                            let err_resp = BatchAllocExtentsResp {
-                                req_id,
-                                status: err_status(STATUS_RETRY_LATER, msg, sh_c.leader_hint()),
-                                results: Vec::new(),
-                            };
-                            encode_proto_frame(wire_id, op, 0, &err_resp)
-                        }
-                    };
-                    sink_c.send_reply(frame, &rt_c);
-                    #[cfg(feature = "otel")]
-                    otel::record(
-                        "pm.server.alloc", sh_c.shard_id, num_items, start,
-                        &[("submitted", submitted), ("ready", ready)],
-                    );
-                });
-
-                if submit_res.is_ok() {
-                    DispatchOutcome::Dispatched
-                } else {
-                    DispatchOutcome::FallbackSlowPath
-                }
-            }
-        }
-    }
-
-    async fn handle_batch_alloc(
-        self: &Arc<Self>,
-        wire_id: u64,
-        op: u16,
-        req: BatchAllocExtentsReq,
-    ) -> Bytes {
-        let alloc_state = self.term_alloc.load_full();
-        if !alloc_state.is_active() {
-            let is_leader = current_leader_term_if_self(&self.raft, self.node_id).is_some();
-            let (code, msg) = if is_leader {
-                (STATUS_RETRY_LATER, "leader warming up initial range reserve")
-            } else {
-                (STATUS_NOT_LEADER, "not leader for shard")
-            };
-            let resp = BatchAllocExtentsResp {
-                req_id: req.req_id,
-                status: err_status(code, msg, self.leader_hint()),
-                results: Vec::new(),
-            };
-            return encode_proto_frame(wire_id, op, 0, &resp);
-        }
-
-        let client_hash = fnv1a_64(&req.client_id);
-
-        if let Some(cached) = self.shared.lookup_dedup(client_hash, req.req_id) {
-            let sids: Vec<String> = req.items.into_iter().map(|it| it.session_id).collect();
-            let results = expand_from_dedup(&sids, &cached, self.shard_id, self.num_shards);
-            let resp = BatchAllocExtentsResp {
-                req_id: req.req_id,
-                status: ok_status(),
-                results,
-            };
-            return encode_proto_frame(wire_id, op, 0, &resp);
-        }
-
-        let n_local = alloc_state.groups.len();
-        let nth = self.batch_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
-
-        let num_items = req.items.len();
-        let mut results = Vec::with_capacity(num_items);
-        let mut pending_vec = if num_items > 1 {
-            Vec::with_capacity(num_items)
-        } else {
-            Vec::new()
-        };
-        let mut single_pending: Option<PendingAllocItem> = None;
-        let mut batch_total_extents = 0u64;
-
-        for item in req.items {
-            let count = item.count.min(1024) as u64;
-            let local_gid = (item.preferred_group_id as usize % n_local) as u32;
-            let global_gid = to_global_group_id(local_gid, self.shard_id, self.num_shards);
-            let pool = &alloc_state.groups[local_gid as usize];
-
-            let (ranges, gen_start) = loop {
-                if let Some((ranges, gen_start, need_bg)) = pool.try_alloc(count) {
-                    if need_bg && pool.try_claim_reserve() {
-                        let st_bg = self.clone();
-                        let alloc_bg = alloc_state.clone();
-                        tokio::spawn(async move {
-                            let _ = st_bg.reserve_group_chunk(alloc_bg, local_gid).await;
-                        });
-                    }
-                    break (ranges, gen_start);
-                }
-
-                if current_leader_term_if_self(&self.raft, self.node_id) != Some(alloc_state.term) {
-                    let resp = BatchAllocExtentsResp {
-                        req_id: req.req_id,
-                        status: err_status(
-                            STATUS_NOT_LEADER,
-                            "leadership changed",
-                            self.leader_hint(),
-                        ),
-                        results: Vec::new(),
-                    };
-                    return encode_proto_frame(wire_id, op, 0, &resp);
-                }
-
-                if pool.try_claim_reserve() {
-                    if let Err(err) = self
-                        .reserve_group_chunk(alloc_state.clone(), local_gid)
-                        .await
-                    {
-                        let (code, msg, hint) = match err {
-                            BatchCommitError::NotLeader(h) => {
-                                (STATUS_NOT_LEADER, "not leader".into(), h)
-                            }
-                            BatchCommitError::RetryLater(m) => {
-                                (STATUS_RETRY_LATER, m, self.leader_hint())
-                            }
+                                ok_status(),
+                                expand_replay(&saved_sids, &replay, sh_c.shard_id, sh_c.num_shards),
+                            ),
+                            Err(err) => sh_c.alloc_error(wire_id, op, req_id, err),
                         };
-                        let resp = BatchAllocExtentsResp {
-                            req_id: req.req_id,
-                            status: err_status(code, msg, hint),
-                            results: Vec::new(),
-                        };
-                        return encode_proto_frame(wire_id, op, 0, &resp);
-                    }
-                } else {
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(200), pool.wait_reserve()).await;
-                }
-            };
-
-            batch_total_extents += count;
-            let dedup_shape = CompactDedupItem::from_ranges(local_gid, &ranges, gen_start);
-            results.push(expand_pending_item(
-                item.session_id.clone(),
-                global_gid,
-                &ranges,
-                gen_start,
-            ));
-
-            let pitem = PendingAllocItem {
-                session_id: item.session_id,
-                group_id: local_gid,
-                range_start: dedup_shape.range_start,
-                range_end: dedup_shape.range_end,
-                extra_ranges: dedup_shape.extra_ranges,
-                gen_start,
-                ttl_ms: item.ttl_sec.saturating_mul(1000),
-            };
-            if num_items == 1 {
-                single_pending = Some(pitem);
-            } else {
-                pending_vec.push(pitem);
-            }
-        }
-
-        if batch_total_extents > 0 {
-            self.total_extents
-                .0
-                .fetch_add(batch_total_extents, Ordering::Relaxed);
-        }
-
-        if self.audit_every > 0 && (nth % self.audit_every == 0) {
-            println!(
-                "[audit] shard={} req_id=0x{:016x} op=BATCH_ALLOC_EXTENTS mode={:?} items={} total_extents={}",
-                self.shard_id, req.req_id, self.mode, num_items, batch_total_extents
-            );
-        }
-
-        let pending_items = if let Some(one) = single_pending {
-            PendingItems::One(one)
-        } else {
-            PendingItems::Many(pending_vec)
-        };
-        let commit_entry = PendingAllocEntry {
-            client_hash,
-            req_id: req.req_id,
-            items: pending_items,
-        };
-
-        match self.mode {
-            AllocMode::Strong => match self.batcher.submit_sync(commit_entry).await {
-                Ok(None) => {
-                    let resp = BatchAllocExtentsResp {
-                        req_id: req.req_id,
-                        status: ok_status(),
-                        results,
-                    };
-                    encode_proto_frame(wire_id, op, 0, &resp)
-                }
-                Ok(Some(cached)) => {
-                    let sids: Vec<String> = results.into_iter().map(|r| r.session_id).collect();
-                    let dedup_results =
-                        expand_from_dedup(&sids, &cached, self.shard_id, self.num_shards);
-                    let resp = BatchAllocExtentsResp {
-                        req_id: req.req_id,
-                        status: ok_status(),
-                        results: dedup_results,
-                    };
-                    encode_proto_frame(wire_id, op, 0, &resp)
-                }
-                Err(BatchCommitError::NotLeader(hint)) => {
-                    let resp = BatchAllocExtentsResp {
-                        req_id: req.req_id,
-                        status: err_status(STATUS_NOT_LEADER, "not leader", hint),
-                        results: Vec::new(),
-                    };
-                    encode_proto_frame(wire_id, op, 0, &resp)
-                }
-                Err(BatchCommitError::RetryLater(msg)) => {
-                    let resp = BatchAllocExtentsResp {
-                        req_id: req.req_id,
-                        status: err_status(STATUS_RETRY_LATER, msg, self.leader_hint()),
-                        results: Vec::new(),
-                    };
-                    encode_proto_frame(wire_id, op, 0, &resp)
-                }
-            },
-            AllocMode::Fast => {
-                self.batcher.submit_async(commit_entry);
-                let resp = BatchAllocExtentsResp {
-                    req_id: req.req_id,
-                    status: ok_status(),
-                    results,
-                };
-                encode_proto_frame(wire_id, op, 0, &resp)
+                        sink_c.send_reply(frame, &rt_c);
+                        #[cfg(feature = "otel")]
+                        otel::record(
+                            "pm.server.alloc",
+                            sh_c.shard_id,
+                            num_items,
+                            start,
+                            &[("submitted", submitted), ("ready", ready)],
+                        );
+                    })),
+                );
+                None
             }
         }
     }
@@ -719,17 +797,10 @@ impl ShardRuntime {
                     attached_count: 0,
                 },
             },
-            Err(e) => match map_raft_write_err(e, &hint_fn) {
-                BatchCommitError::NotLeader(h) => AttachSessionResp {
-                    req_id: req.req_id,
-                    status: err_status(STATUS_NOT_LEADER, "not leader", h),
-                    attached_count: 0,
-                },
-                BatchCommitError::RetryLater(m) => AttachSessionResp {
-                    req_id: req.req_id,
-                    status: err_status(STATUS_RETRY_LATER, m, self.leader_hint()),
-                    attached_count: 0,
-                },
+            Err(e) => AttachSessionResp {
+                req_id: req.req_id,
+                status: self.write_error(map_raft_write_err(e, &hint_fn)),
+                attached_count: 0,
             },
         };
         encode_proto_frame(wire_id, op, 0, &resp)
@@ -772,17 +843,10 @@ impl ShardRuntime {
                     released_extents,
                 }
             }
-            Err(e) => match map_raft_write_err(e, &hint_fn) {
-                BatchCommitError::NotLeader(h) => ReleaseSessionResp {
-                    req_id: req.req_id,
-                    status: err_status(STATUS_NOT_LEADER, "not leader", h),
-                    released_extents: 0,
-                },
-                BatchCommitError::RetryLater(m) => ReleaseSessionResp {
-                    req_id: req.req_id,
-                    status: err_status(STATUS_RETRY_LATER, m, self.leader_hint()),
-                    released_extents: 0,
-                },
+            Err(e) => ReleaseSessionResp {
+                req_id: req.req_id,
+                status: self.write_error(map_raft_write_err(e, &hint_fn)),
+                released_extents: 0,
             },
         };
         encode_proto_frame(wire_id, op, 0, &resp)
@@ -835,12 +899,12 @@ impl PmServerState {
             .collect()
     }
 
-    /// Zero-spawn inline dispatcher invoked on the RDMA Reactor thread or TCP reader task.
-    fn try_handle_frame_fast(
+    /// Dispatch on the RDMA reactor or TCP reader. Only waiting operations leave this thread.
+    fn dispatch_frame(
         self: &Arc<Self>,
         wire_id: u64,
         op: u16,
-        body: &Bytes,
+        body: Bytes,
         sink: &ClientSink,
         rt_handle: &Handle,
     ) -> DispatchOutcome {
@@ -855,7 +919,7 @@ impl PmServerState {
             } else {
                 shard_for_session(&req.items[0].session_id, num_shards)
             };
-            self.shards[sid].try_handle_batch_alloc_fast(wire_id, op, req, sink, rt_handle)
+            self.shards[sid].dispatch_alloc(wire_id, op, req, sink, rt_handle)
         } else if op == OpCode::OpPing as u16 && num_shards > 1 {
             let nth = self.ping_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
             let Ok(req) = PingReq::decode(body.as_ref()) else {
@@ -886,25 +950,17 @@ impl PmServerState {
             };
             DispatchOutcome::Immediate(encode_proto_frame(wire_id, op, 0, &resp))
         } else {
-            DispatchOutcome::FallbackSlowPath
+            let state = self.clone();
+            DispatchOutcome::Deferred(Box::pin(async move {
+                Some(state.handle_control_frame(wire_id, op, body).await)
+            }))
         }
     }
 
-    async fn handle_frame(self: Arc<Self>, wire_id: u64, op: u16, body: Bytes) -> Bytes {
+    async fn handle_control_frame(self: Arc<Self>, wire_id: u64, op: u16, body: Bytes) -> Bytes {
         let num_shards = self.shards.len();
         if op == OpCode::OpPing as u16 {
             self.handle_ping(wire_id, op, body).await
-        } else if op == OpCode::OpBatchAllocExtents as u16 {
-            let Ok(req) = BatchAllocExtentsReq::decode(body) else {
-                eprintln!("[audit-err] wire_id={wire_id} op=BATCH_ALLOC_EXTENTS decode_failed");
-                return encode_empty_frame(wire_id, op, FLAG_ERR);
-            };
-            let sid = if num_shards <= 1 || req.items.is_empty() {
-                0
-            } else {
-                shard_for_session(&req.items[0].session_id, num_shards)
-            };
-            self.shards[sid].handle_batch_alloc(wire_id, op, req).await
         } else if op == OpCode::OpAttachSession as u16 {
             let Ok(req) = AttachSessionReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
@@ -1036,7 +1092,10 @@ fn parse_election_timeout(raw: &str) -> Result<(u64, u64)> {
     if let Some((a, b)) = raw.split_once('-') {
         let lo: u64 = a.parse().context("invalid --election-timeout-ms min")?;
         let hi: u64 = b.parse().context("invalid --election-timeout-ms max")?;
-        ensure!(lo > 0 && hi > lo, "election timeout must satisfy 0 < min < max");
+        ensure!(
+            lo > 0 && hi > lo,
+            "election timeout must satisfy 0 < min < max"
+        );
         Ok((lo, hi))
     } else {
         let lo: u64 = raw.parse().context("invalid --election-timeout-ms")?;
@@ -1203,9 +1262,7 @@ fn main() -> Result<()> {
                 i += 2;
             }
             "--raft-rdma-stripes" if i + 1 < args.len() => {
-                rdma_stripes = args[i + 1]
-                    .parse()
-                    .context("invalid --raft-rdma-stripes")?;
+                rdma_stripes = args[i + 1].parse().context("invalid --raft-rdma-stripes")?;
                 if rdma_stripes == 0 {
                     bail!("--raft-rdma-stripes must be positive");
                 }
@@ -1352,15 +1409,8 @@ fn main() -> Result<()> {
         let ctx = shared_rdma_ctx
             .clone()
             .context("missing shared RDMA context")?;
-        let pool = RdmaUdReactorPool::new(
-            ctx,
-            n_rx,
-            4096,
-            4096,
-            rdma_cfg.poll_us,
-            "pm-cli-ud",
-        )
-        .context("failed to start client RDMA UD reactor pool")?;
+        let pool = RdmaUdReactorPool::new(ctx, n_rx, 4096, 4096, rdma_cfg.poll_us, "pm-cli-ud")
+            .context("failed to start client RDMA UD reactor pool")?;
         Some(pool)
     } else {
         None
@@ -1713,17 +1763,14 @@ fn main() -> Result<()> {
             });
         }
 
-        let st_fast = state.clone();
-        let st_slow = state.clone();
         serve_async(
             listener,
             4096,
             hub,
             client_rdma_ud_pool,
             move |wire_id, op, body, sink, rt| {
-                st_fast.try_handle_frame_fast(wire_id, op, body, sink, rt)
+                state.dispatch_frame(wire_id, op, body, sink, rt)
             },
-            move |wire_id, op, body| st_slow.clone().handle_frame(wire_id, op, body),
         )
         .await
         .context("server terminated with error")?;

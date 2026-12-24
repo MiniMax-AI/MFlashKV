@@ -215,10 +215,17 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
                 static_cast<unsigned long long>(srv_ver));
 
     std::printf("[smoke] 2. Testing pm_client_batch_alloc_extents (sync, 3 items -> 6 extents)...\n");
+    // A grow starts a session or continues one by its total; it never adopts a session that an
+    // earlier run left on the server. Sessions are therefore named after this process.
+    const std::string run = std::to_string(static_cast<long>(getpid()));
+    const std::string sess_a = "smoke-sess-A-" + run;
+    const std::string sess_b = "smoke-sess-B-" + run;
+    const std::string sess_c = "smoke-sess-C-" + run;
+    // target_total is the session total once the item is applied: 0 + count here.
     PmAllocItem items[3] = {
-        {"smoke-sess-A", 2, 1, 600},
-        {"smoke-sess-B", 1, 2, 600},
-        {"smoke-sess-C", 3, 3, 600},
+        {sess_a.c_str(), 2, 1, 600, 2},
+        {sess_b.c_str(), 1, 2, 600, 1},
+        {sess_c.c_str(), 3, 3, 600, 3},
     };
     PmExtentDesc exts[6]{};
     uint32_t written = 0;
@@ -240,7 +247,7 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
         return 1;
     }
 
-    std::printf("[smoke] 3. Testing idempotent retry (re-sending same req_id=0x2002)...\n");
+    std::printf("[smoke] 3. Testing idempotent retry (same count and target_total)...\n");
     PmExtentDesc exts_retry[6]{};
     uint32_t written_retry = 0;
     rc = pm_client_batch_alloc_extents(cli, 0x2002ULL, items, 3, 2000, exts_retry, 6,
@@ -259,7 +266,18 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
             return 1;
         }
     }
-    std::printf("[smoke]    OK: retry returned identical 6 extents (dedup verified)\n");
+    std::printf("[smoke]    OK: retry returned identical 6 extents (replayed by target_total)\n");
+
+    std::printf("[smoke] 3b. Testing a target that does not extend the session...\n");
+    PmAllocItem skipped[1] = {{sess_a.c_str(), 2, 1, 600, 9}};
+    written_retry = 0;
+    rc = pm_client_batch_alloc_extents(cli, 0x2005ULL, skipped, 1, 2000, exts_retry, 6,
+                                       &written_retry);
+    if (rc != PM_ERR_SESSION_MISMATCH || written_retry != 0) {
+        std::fprintf(stderr, "[smoke] FAIL: expected PM_ERR_SESSION_MISMATCH (-7), got %d\n", rc);
+        return 1;
+    }
+    std::printf("[smoke]    OK: rejected with PM_ERR_SESSION_MISMATCH (-7)\n");
 
     std::printf("[smoke] 4. Testing buffer overflow protection (total=6 > cap=4)...\n");
     rc = pm_client_batch_alloc_extents(cli, 0x2003ULL, items, 3, 2000, exts, 4, &written);
@@ -280,8 +298,13 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     } aw;
 
     PmExtentDesc async_exts[6]{};
+    // A further grow of two sessions: totals go 2 -> 4 and 1 -> 2.
+    PmAllocItem grow[2] = {
+        {sess_a.c_str(), 2, 1, 600, 4},
+        {sess_b.c_str(), 1, 2, 600, 2},
+    };
     rc = pm_client_batch_alloc_extents_async(
-        cli, 0x3004ULL, items, 2, 2000, async_exts, 6,
+        cli, 0x3004ULL, grow, 2, 2000, async_exts, 6,
         [](void* ctx, uint64_t req_id, int32_t st, uint32_t wr) {
             auto* w = static_cast<AsyncWait*>(ctx);
             {
@@ -314,14 +337,14 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
 
     std::printf("[smoke] 6. Testing pm_client_release_session & pm_client_attach_session...\n");
     uint64_t released = 0;
-    rc = pm_client_release_session(cli, 0x4005ULL, "smoke-sess-C", 2000, &released);
+    rc = pm_client_release_session(cli, 0x4005ULL, sess_c.c_str(), 2000, &released);
     if (rc != PM_OK || released != 3) {
         std::fprintf(stderr, "[smoke] FAIL: release_session rc=%d released=%llu (expected 3)\n", rc,
                      static_cast<unsigned long long>(released));
         return 1;
     }
     uint32_t attached = 0;
-    rc = pm_client_attach_session(cli, 0x4006ULL, "smoke-sess-C", 600, &exts[3], 2, 2000,
+    rc = pm_client_attach_session(cli, 0x4006ULL, sess_c.c_str(), 600, &exts[3], 2, 2000,
                                   &attached);
     if (rc != PM_OK || attached != 2) {
         std::fprintf(stderr, "[smoke] FAIL: attach_session rc=%d attached=%u (expected 2)\n", rc,
@@ -350,15 +373,27 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     return 0;
 }
 
+// Sessions start with no extents, so the first target of every item is its count. Each process
+// works on its own sessions: one left behind by an earlier run has a total this run cannot know.
 static void build_thread_items(uint32_t owner_id, uint32_t batch_items, uint32_t count_per_item,
                                std::vector<std::string>& sids, std::vector<PmAllocItem>& items) {
     sids.resize(batch_items);
     items.resize(batch_items);
+    const std::string prefix =
+        "sess-" + std::to_string(static_cast<long>(getpid())) + "-" + std::to_string(owner_id) + "-";
     for (uint32_t b = 0; b < batch_items; ++b) {
-        sids[b] = "sess-" + std::to_string(owner_id) + "-" + std::to_string(b);
+        sids[b] = prefix + std::to_string(b);
     }
     for (uint32_t b = 0; b < batch_items; ++b) {
-        items[b] = PmAllocItem{sids[b].c_str(), count_per_item, owner_id + b, 600};
+        items[b] = PmAllocItem{sids[b].c_str(), count_per_item, owner_id + b, 600, count_per_item};
+    }
+}
+
+// Only a granted grow moves a session's total. A failed call is resent with the same
+// target, which the server answers with the extents of that grow instead of allocating.
+static void advance_targets(std::vector<PmAllocItem>& items, uint32_t count_per_item) {
+    for (auto& it : items) {
+        it.target_total += count_per_item;
     }
 }
 
@@ -370,19 +405,26 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
     const uint32_t cap = std::max<uint32_t>(batch_items * count_per_item, 1);
     const bool dump_enabled = !dump_path.empty();
 
+    // The warmup and the measurement grow the same sessions, so the targets carry over.
+    std::vector<std::vector<std::string>> thread_sids(threads);
+    std::vector<std::vector<PmAllocItem>> thread_items(threads);
+    for (uint32_t t = 0; t < threads; ++t) {
+        build_thread_items(t, batch_items, count_per_item, thread_sids[t], thread_items[t]);
+    }
+
     if (warmup_sec > 0) {
         std::atomic<bool> warm_run{true};
         std::vector<std::thread> wthreads;
         for (uint32_t t = 0; t < threads; ++t) {
             wthreads.emplace_back([&, t]() {
-                std::vector<std::string> sids;
-                std::vector<PmAllocItem> items;
-                build_thread_items(t, batch_items, count_per_item, sids, items);
+                auto& items = thread_items[t];
                 std::vector<PmExtentDesc> buf(cap);
                 uint32_t wr = 0;
                 while (warm_run.load(std::memory_order_relaxed)) {
-                    pm_client_batch_alloc_extents(cli, 0, items.data(), batch_items, timeout_ms,
-                                                  buf.data(), cap, &wr);
+                    if (pm_client_batch_alloc_extents(cli, 0, items.data(), batch_items, timeout_ms,
+                                                      buf.data(), cap, &wr) == PM_OK) {
+                        advance_targets(items, count_per_item);
+                    }
                 }
             });
         }
@@ -407,9 +449,7 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
     std::vector<std::thread> workers;
     for (uint32_t t = 0; t < threads; ++t) {
         workers.emplace_back([&, t]() {
-            std::vector<std::string> sids;
-            std::vector<PmAllocItem> items;
-            build_thread_items(t, batch_items, count_per_item, sids, items);
+            auto& items = thread_items[t];
             std::vector<PmExtentDesc> buf(cap);
             auto& lats = thread_lats[t];
             auto& exts_out = thread_exts[t];
@@ -427,6 +467,7 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
                     ++ok;
                     lats.push_back(e - s);
                     outage.record_ok(e);
+                    advance_targets(items, count_per_item);
                     if (dump_enabled) {
                         for (uint32_t k = 0; k < wr; ++k) {
                             exts_out.push_back(ExtentRecord{
@@ -476,6 +517,7 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
 struct AsyncBenchCtrl {
     PmClientHandle* cli = nullptr;
     uint32_t batch_items = 1;
+    uint32_t count_per_item = 1;
     uint32_t timeout_ms = 2000;
     uint64_t target_qps = 0;
     bool dump_enabled = false;
@@ -522,6 +564,7 @@ static void on_async_slot_done(void* cb_ctx, uint64_t /*req_id*/, int32_t status
             ++slot->ok;
             slot->lats.push_back(end_ns >= slot->req_start_ns ? (end_ns - slot->req_start_ns) : 0);
             ctrl->outage.record_ok(end_ns);
+            advance_targets(slot->items, ctrl->count_per_item);
             if (ctrl->dump_enabled) {
                 for (uint32_t k = 0; k < written; ++k) {
                     slot->exts.push_back(ExtentRecord{slot->buf[k].stripe_group_id,
@@ -581,6 +624,7 @@ static void run_async_bench(PmClientHandle* cli, const std::string& addr, uint32
     AsyncBenchCtrl ctrl;
     ctrl.cli = cli;
     ctrl.batch_items = batch_items;
+    ctrl.count_per_item = count_per_item;
     ctrl.timeout_ms = timeout_ms;
     ctrl.target_qps = target_qps;
     ctrl.dump_enabled = !dump_path.empty();
@@ -724,7 +768,7 @@ static void usage(const char* prog) {
         stderr,
         "Usage: %s [options]\n"
         "  --addr LIST           Server address(es), comma-separated (default: 127.0.0.1:9527)\n"
-        "  --node-id NAME        Client node/idempotency ID (default: bench-<pid>)\n"
+        "  --node-id NAME        Client node ID (default: bench-<pid>)\n"
         "  --smoke               Run functional smoke tests instead of benchmark\n"
         "  --wait-push-ms MS     In --smoke mode, wait MS to verify Server Push (default: 0)\n"
         "  --mode sync|async     Benchmark mode: sync OS threads or async pipelined (default: async)\n"
@@ -738,7 +782,8 @@ static void usage(const char* prog) {
         "  --warmup-sec S        Warmup duration in seconds (default: 1)\n"
         "  --duration-sec S      Measurement duration in seconds (default: 5)\n"
         "  --timeout-ms MS       Per-RPC timeout in milliseconds (default: 2000)\n"
-        "  --dump-extents FILE   Dump all allocated (group, base_stripe, gen) for dedup check\n"
+        "  --dump-extents FILE   Dump all granted (group, base_stripe, gen) for a double-allocation check.\n"
+        "                        A retried request is answered once, with the extents of its first grant.\n"
         "  --dump-hist FILE      Dump 1-us latency histogram for cross-process aggregation\n",
         prog);
 }
