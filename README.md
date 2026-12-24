@@ -71,6 +71,8 @@ Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru
 3. Use the returned slots, miss flags and optional evicted keys to move data. The directory reflects reservations immediately. Order the corresponding fills before consuming the data. Device code can query `lru_view` without updating recency.
 4. Finish outstanding work and retire graphs that reference the pool before calling `destroy_lru`.
 
+See [handling failed fills with IoLink](examples/cuda/lru_failed_fill.md) before consuming a reserved slot.
+
 ## Examples
 
 Run commands from the repository root. Each example uses target index 0, queue ID 1 and a zero-based 4 KiB block number. Confirm that `getconf PAGESIZE` reports 4096 on the SSD host. Run `target_ctl` with `CAP_SYS_RAWIO` and access to `/dev/mflashkv_target`. Use a fresh, private directory for endpoint files, which contain access keys.
