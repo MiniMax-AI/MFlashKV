@@ -39,7 +39,7 @@ __device__ inline void copy_page(const Lanes& lanes, uint8_t* dst, const uint8_t
     }
 }
 
-// Called by the leader after all SQ/data stores (or CQ reads) have joined the warp.
+// Called by the leader after all SQ/data stores or CQ reads have joined.
 __device__ inline void nvme_doorbell(uint64_t addr, uint32_t value) {
     asm volatile("fence.acq_rel.sys;\n\tst.global.mmio.relaxed.sys.u32 [%0], %1;" ::"l"(addr), "r"(value)
                  : "memory");
@@ -48,10 +48,14 @@ __device__ inline void nvme_doorbell(uint64_t addr, uint32_t value) {
 __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation op, const IoRequest* req,
                                   uint32_t n, IoStatus* results, uint32_t tail) {
     const auto& nv = q->remote.nvme;
-    bool bad = false;
-    for (uint32_t i = lanes.rank; i < n; i += lanes.size)
+    // Most waves fit in one pass. Keep the first checked ID in a register.
+    const uint64_t first_id = lanes.rank < n ? req[lanes.rank].block_id : 0;
+    bool bad = first_id >= nv.block_count;
+    for (uint32_t i = lanes.rank + lanes.size; i < n; i += lanes.size)
         bad |= req[i].block_id >= nv.block_count;
-    if (__any_sync(lanes.mask, bad) || q->state.fault)
+    // Finish reposts from one warp while the other warps handle page copies.
+    const bool invalid = lanes.size > 32 ? __syncthreads_or(bad) : __any_sync(lanes.mask, bad);
+    if (invalid || q->state.fault)
         return false;
     const bool write = op == Operation::Write;
     if (write)
@@ -59,8 +63,9 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
             copy_page(lanes, slot_address(q, i), req[i].address);
     auto* sq = reinterpret_cast<nvme::Command*>(q->remote.memory.sq.addr);
     for (uint32_t i = lanes.rank; i < n; i += lanes.size) {
+        const uint64_t id = i == lanes.rank ? first_id : req[i].block_id;
         const uint32_t pos = nvme::ring_advance(q->state.nvme.sq_tail, i, nv.depth);
-        sq[pos] = block_command(q, op, i, req[i].block_id);
+        sq[pos] = block_command(q, op, i, id);
         results[i] = {IoCode::Pending};
     }
     sync(lanes);
