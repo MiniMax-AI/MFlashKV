@@ -1,0 +1,45 @@
+#pragma once
+#include "mflashkv/nvme.hpp"
+#include <cstdint>
+#include <musa_runtime.h>
+
+// Architecture-isolated S5000 (mp_31) MMIO & coherence primitives.
+namespace mflashkv::musa::arch {
+
+__device__ __forceinline__ void system_fence() {
+    __threadfence_system();
+}
+
+// Readback last written SQ dword before ringing BAR0 doorbell to ensure PCIe write visibility.
+__device__ __forceinline__ uint32_t sq_readback_fence(const nvme::Command* sq_entry) {
+    system_fence();
+    const volatile uint32_t* p = reinterpret_cast<const volatile uint32_t*>(sq_entry);
+    return p[0];
+}
+
+// 32-bit PCIe MMIO NVMe Doorbell write (slc=byp forces non-cached atomic write to BAR0).
+__device__ __forceinline__ void nvme_doorbell_32(uint64_t addr, uint32_t val) {
+    system_fence();
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
+    asm volatile("LSU.ATOM_32.XCHG %0, %1, slc=byp;" : : "R"(addr), "R"(val) : "memory");
+#elif defined(__MUSA_ARCH__)
+#error "Native MUSA doorbell posting supports mp_31 (__MUSA_ARCH__ == 310) only"
+#else
+    *reinterpret_cast<volatile uint32_t*>(addr) = val;
+#endif
+    system_fence();
+}
+
+// Single atomic 64-bit load of NVMe CQE upper 8 bytes:
+//   bits [15:0]  = sq_head
+//   bits [31:16] = sq_id
+//   bits [47:32] = cid
+//   bits [63:48] = status (bit 0 = phase, bits 8:1 = SC, bits 11:9 = SCT)
+// Prevents PCIe DMA tearing between sq_id/cid and status.phase.
+__device__ __forceinline__ uint64_t cqe_load_hi64(const nvme::Completion* cqe) {
+    system_fence();
+    const volatile uint64_t* p = reinterpret_cast<const volatile uint64_t*>(cqe);
+    return p[1];
+}
+
+} // namespace mflashkv::musa::arch

@@ -5,17 +5,24 @@
 namespace mflashkv::musa {
 namespace {
 inline constexpr unsigned kLanes = 32;
+inline constexpr unsigned kWarpMask = 0xffffffffu;
 inline constexpr unsigned kFusedWindow = 64;
 struct Shared {
-    uint32_t word;  // leader to lanes
-    uint32_t extra; // NVMe error seen in the parsed prefix
     uint32_t start; // NIC block of the WQE being assembled
     uint32_t last;  // NIC block of the first segment of the chain's last WQE
-    uint32_t count; // leader to lanes: Fused pages of this snapshot
 };
 __shared__ Shared sh;
 __device__ bool leader() {
     return threadIdx.x == 0;
+}
+// RoCE runs strictly on warp 0 (32 lanes) so heterogeneous IoBatch arrays can launch
+// 256-thread CTAs for local NVMe without CTA-wide barriers on RoCE links.
+__device__ __forceinline__ void sync_lanes() {
+    __syncwarp(kWarpMask);
+}
+__device__ __forceinline__ uint32_t bcast(uint32_t value) {
+    sync_lanes();
+    return __shfl_sync(kWarpMask, value, 0);
 }
 __device__ uint32_t be(uint32_t v) {
     return __builtin_bswap32(v);
@@ -53,6 +60,7 @@ __device__ void put(DeviceLink& d, uint32_t pi, bool write, uint64_t remote, uin
 __device__ bool enqueue(DeviceLink& d, bool write, uint64_t remote, uint32_t rkey, uint8_t flags, uint32_t n,
                         uint32_t bytes, const IoRequest* req) {
     const uint32_t blocks = (2 + n + 3) / 4;
+    uint32_t ok_val = 0;
     if (leader()) {
         auto& q = d.nic;
         const uint32_t used = q.producer & (q.sq_size - 1);
@@ -73,18 +81,18 @@ __device__ bool enqueue(DeviceLink& d, bool write, uint64_t remote, uint32_t rke
             q.producer = sh.start + blocks;
             q.pending += pad + blocks;
             ++d.statistics.rdma_ops;
+            __threadfence_block();
         }
-        sh.word = ok;
+        ok_val = ok;
     }
-    __syncthreads();
-    if (!sh.word) {
+    if (!bcast(ok_val)) {
         if (leader())
             printf("mflashkv: NIC send ring full pending=%u need=%u size=%u\n", d.nic.pending, blocks, d.nic.sq_size);
         return false;
     }
     put(d, sh.start, write, remote, rkey, flags, n, bytes, req);
     __threadfence_system(); // every lane publishes its own WQE stores
-    __syncthreads();
+    sync_lanes();
     return true;
 }
 __device__ bool enqueue_one(DeviceLink& d, bool write, mflashkv_region r, uint32_t off, void* local, uint32_t key,
@@ -119,6 +127,7 @@ __device__ void ring(DeviceLink& d, bool signal) {
 // All lanes. Only the last WQE of a chain signals success. An earlier error
 // CQE must never retire the rest of the window.
 __device__ bool wait(DeviceLink& d) {
+    uint32_t ok_val = 0;
     if (leader()) {
         auto& q = d.nic;
         auto* c = q.cq + 64 * (q.consumer & (q.cq_size - 1));
@@ -143,10 +152,10 @@ __device__ bool wait(DeviceLink& d) {
             ok = true;
             break;
         }
-        sh.word = ok;
+        ok_val = ok;
+        __threadfence_block();
     }
-    __syncthreads();
-    return sh.word;
+    return bcast(ok_val) != 0;
 }
 __device__ bool flush(DeviceLink& d) {
     if (leader())

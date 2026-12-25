@@ -12,7 +12,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | `vendor_ids` | Optional filter for all selected controllers. Omit it to allow any NVMe vendor, or supply up to 16 comma-separated PCI vendor IDs at module load. For example, `vendor_ids=0x144d,0x1cc4` allows only those two vendors. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
+Each NVMe QID serves one initiator. The default verbs build supports local CUDA or MUSA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
 
 All transports allocate DRAM data slots in physically contiguous chunks of up to 1 MiB, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds up to 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
 
@@ -21,7 +21,7 @@ All transports allocate DRAM data slots in physically contiguous chunks of up to
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
 | `hca` | `mlx5` RoCEv2 NIC on the SSD host | CPU URMA device that exports all target segments on the Ascend host |
 | Endpoint selector | `gid_index` and `port` on that NIC | `urma_eid` on that CPU device |
-| Queues and data slots | DRAM or GPU HBM. Use DRAM for MUSA. | DRAM at queue depth 256 for the AIV initiator |
+| Queues and data slots | DRAM or GPU HBM. MUSA RoCE defaults to DRAM; HBM is experimental. | DRAM at queue depth 256 for the AIV initiator |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
 
 ## CUDA / local
@@ -62,7 +62,7 @@ For the verbs target, both `target_ctl prepare` and `target_ctl query` create en
 
 ### Verbs target with HBM
 
-For GPU-backed queues and slots, build with `make target-hbm` and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA IPC on that GPU. A DMA-BUF supplied without an IPC handle can serve a RoCE QID. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
+For GPU-backed queues and slots, build with `make target-hbm` (CUDA) or `make target-hbm-musa` (MUSA) and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` (or `target/target_hbm_musa "$TARGET_GPU" 0 1` for MUSA local HBM) for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA or MUSA IPC on that GPU. A DMA-BUF supplied without an IPC handle (e.g. `target/target_hbm_musa --verbs`) can serve a RoCE QID; for MUSA HBM targets, place the GPU and SSD on different PCIe root ports or switches (or enable `ACSCtl=0x001c` on the NVMe switch path). If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
 
 ## Ascend / URMA
 

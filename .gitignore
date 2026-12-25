@@ -8,6 +8,7 @@
 /target/modules.order
 /target/target_ctl
 /target/target_hbm
+/target/target_hbm_musa
 /target/nvme_queue.generated.h
 /runs/
 .DS_Store

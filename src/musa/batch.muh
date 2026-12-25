@@ -13,20 +13,17 @@ __device__ bool pages(DeviceLink& d, bool write, const IoRequest* req, uint32_t 
 __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, unsigned remaining) {
     const uint32_t lane = threadIdx.x;
     const unsigned n = nvme::wave_size(remaining, d.depth);
-    if (leader())
-        sh.word = 0;
-    __syncthreads();
+    bool bad = false;
     for (unsigned i = lane; i < n; i += kLanes)
-        if (req[i].block_id >= d.blocks)
-            sh.word = 1;
-    __syncthreads();
-    if (sh.word)
+        bad |= req[i].block_id >= d.blocks;
+    if (__any_sync(kWarpMask, bad))
         return false;
     if (leader()) {
         d.base = d.cid; // SQEs are staged at d.base's CID; SQ writes split at the NVMe ring wrap
         d.cid = nvme::advance_cid(d.cid, n);
+        __threadfence_block();
     }
-    __syncthreads();
+    sync_lanes();
     auto& s = *d.local;
     for (unsigned i = lane; i < n; i += kLanes) {
         out[i] = {IoCode::Pending};
@@ -35,13 +32,15 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
                       d.nsid, d.dma[i], d.first + req[i].block_id, d.lbas);
     }
     __threadfence_system();
-    __syncthreads();
+    sync_lanes();
     if (leader()) {
         d.polls = d.max_polls;
         d.count = n;
         d.statistics.batches++;
         d.statistics.nvme_submitted += n;
+        __threadfence_block();
     }
+    sync_lanes();
     if (d.op == Operation::Write)
         // Coalesce consecutive pages with one key; scattered pages become one multi-SGE WQE.
         for (unsigned g = 0; g < n;) {
@@ -63,7 +62,7 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
         s.sq_tail = d.tail;
         __threadfence_system();
     }
-    __syncthreads();
+    sync_lanes();
     // Ordering read of the last SQE, then the fenced remote SSD SQ-tail doorbell.
     if (!enqueue_one(d, false, d.sq, ((d.tail + d.depth - 1) % d.depth) * 64, &s.scratch, d.key, 4, 0))
         return false;
@@ -73,6 +72,7 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
         ring(d, false); // the first completion read retires this chain
         d.statistics.sq_doorbells++;
     }
+    sync_lanes();
     return true;
 }
 // All lanes. Signal the CQ-head acknowledgement at the end of the batch;
@@ -81,11 +81,12 @@ __device__ bool issue_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, u
 __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, PendingReads& pending,
                             bool& nvme_error, bool final) {
     auto& s = *d.local;
+    const unsigned wave_count = d.count;
     const bool read = d.op == Operation::Read, fused = d.policy == ReadPolicy::Fused && read;
     bool progress = true;
-    for (unsigned done = 0; done < d.count;) {
+    for (unsigned done = 0; done < wave_count;) {
         // One bounded snapshot of the live window, in at most two pieces at wrap.
-        const unsigned rem = d.count - done, a = d.depth - d.head < rem ? d.depth - d.head : rem, b = rem - a;
+        const unsigned rem = wave_count - done, a = d.depth - d.head < rem ? d.depth - d.head : rem, b = rem - a;
         unsigned speculated = 0;
         if (leader()) {
             d.statistics.cq_reads++;
@@ -96,10 +97,9 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
                 for (unsigned g = done; g < done + speculated; ++g)
                     s.seen[g] |= 2;
             }
-            sh.count = speculated;
+            __threadfence_block();
         }
-        __syncthreads();
-        speculated = sh.count; // every lane builds the WQEs
+        speculated = bcast(speculated); // every lane builds the WQEs
         // Fused: the candidate pages follow the snapshot in one submission. A
         // target publishes completions after it filled the slots, and the fence
         // on the first page WQE keeps it behind the snapshot read.
@@ -124,26 +124,25 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
             pending.settle(IoCode::Success);
         // Consume only the phase-valid prefix of the snapshot.
         unsigned prefix = 0;
+        uint32_t word_val = 0, extra_val = 0;
         if (leader()) {
             auto* status = reinterpret_cast<volatile uint16_t*>(&s.cqe) + 7; // status of each 16-byte CQE
             for (; prefix < rem; ++prefix)
                 // Entries of the second piece are on their next pass over the ring and carry the opposite phase.
                 if ((status[prefix * 8] & 1) != (d.phase ^ uint32_t(b && prefix >= a)))
                     break;
-            sh.extra = 0;
-            for (unsigned k = 0; k < prefix && sh.extra != 2; ++k) {
+            for (unsigned k = 0; k < prefix && extra_val != 2; ++k) {
                 const auto* c = reinterpret_cast<const volatile nvme::Completion*>(&s.cqe[k]);
                 const unsigned st = c->status, i = nvme::cid_slot(c->cid, d.base);
                 // A duplicate or foreign CID, another queue or a bad head poisons the link.
                 if (i >= d.count || c->sq_id != d.qid || c->sq_head >= d.depth || (s.seen[i] & 1) ||
                     out[i].code != IoCode::Pending) {
-                    if (leader())
-                        printf("mflashkv: invalid NVMe completion qid=%x cid=%x head=%x slot=%u depth=%u\n",
-                               unsigned(c->sq_id), unsigned(c->cid), unsigned(c->sq_head), i, d.depth);
-                    sh.extra = 2;
+                    printf("mflashkv: invalid NVMe completion qid=%x cid=%x head=%x slot=%u depth=%u\n",
+                           unsigned(c->sq_id), unsigned(c->cid), unsigned(c->sq_head), i, d.depth);
+                    extra_val = 2;
                 } else if (st >> 1) {
                     out[i] = {IoCode::NvmeError, uint8_t((st >> 9) & 7), uint8_t(st >> 1)};
-                    sh.extra = 1;
+                    extra_val = 1;
                 } else
                     s.seen[i] |= 1;
             }
@@ -151,41 +150,46 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
                 d.phase ^= 1;
             d.head = (d.head + prefix) % d.depth;
             progress = prefix != 0;
-            sh.word = sh.extra == 2 ? 0 : prefix + 1;
+            word_val = extra_val == 2 ? 0 : prefix + 1;
+            __threadfence_block();
         }
-        __syncthreads();
-        if (!sh.word)
+        const uint32_t word = bcast(word_val);
+        const uint32_t extra = bcast(extra_val);
+        if (!word)
             return false;
-        prefix = sh.word - 1;
-        nvme_error = nvme_error || sh.extra == 1;
+        prefix = word - 1;
+        nvme_error = nvme_error || extra == 1;
         if (!prefix) {
-            if (leader()) // a speculated page whose CQE has not arrived is fetched again later
+            if (leader()) { // a speculated page whose CQE has not arrived is fetched again later
                 for (unsigned g = done; g < done + speculated; ++g)
                     if (s.seen[g] == 2)
                         s.seen[g] = 0;
-            __syncthreads();
+                __threadfence_block();
+            }
+            sync_lanes();
             continue; // nothing published yet; take another snapshot
         }
         if (leader()) {
             // Fused reads were covered by the snapshot completion; writes
             // need only their successful NVMe CQE.
-            for (unsigned g = 0; g < d.count; ++g) {
+            for (unsigned g = 0; g < wave_count; ++g) {
                 if (s.seen[g] == 3 || (!read && s.seen[g] == 1)) {
                     out[g] = {IoCode::Success};
                     s.seen[g] = 0;
                 } else if (s.seen[g] == 2)
                     s.seen[g] = 0; // speculated, but its CQE has not arrived
             }
+            __threadfence_block();
         }
-        __syncthreads();
+        sync_lanes();
         // Fetch seen slots that Fused did not cover; consecutive slots share one WQE.
-        for (unsigned g = 0; read && g < d.count;) {
+        for (unsigned g = 0; read && g < wave_count;) {
             if ((s.seen[g] & 3) != 1) {
                 ++g;
                 continue;
             }
             uint32_t m = 1;
-            while (m < kMaxSge && g + m < d.count && (s.seen[g + m] & 3) == 1)
+            while (m < kMaxSge && g + m < wave_count && (s.seen[g + m] & 3) == 1)
                 ++m;
             if (!pages(d, false, req, g, m, 0))
                 return false;
@@ -196,16 +200,20 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
                     pending.slots[pending.count++] = g + t;
                 }
                 d.statistics.data_reads += m;
+                __threadfence_block();
             }
-            __syncthreads();
+            sync_lanes();
             g += m;
         }
         done += prefix;
-        __syncthreads();
+        sync_lanes();
     }
     final = final || nvme_error;
-    if (leader())
+    if (leader()) {
         s.cq_head = d.head;
+        __threadfence_system();
+    }
+    sync_lanes();
     // Fenced: the acknowledgement that frees the target's slots, and the
     // completion that publishes Success, both wait for every page read before them.
     if (!enqueue_one(d, true, d.cqdb, 0, &s.cq_head, d.key, 4, final ? uint8_t(0x88) : uint8_t(0x80)))
@@ -214,11 +222,13 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
         ring(d, final);
         ++d.statistics.cq_doorbells;
     }
+    sync_lanes();
     if (!final)
         return true; // the next wave's first completion confirms this wave
     const bool ok = wait(d);
     if (leader() && ok)
         pending.settle(IoCode::Success);
+    sync_lanes();
     return ok;
 }} // namespace
 } // namespace mflashkv::musa

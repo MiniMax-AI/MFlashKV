@@ -109,9 +109,28 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 
 ## MUSA
 
-`mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
+`mflashkv::musa` mirrors the unified CUDA `IoLink` API on `musaStream_t`, supporting both mlx5 RoCEv2 and local NVMe targets. Recompile MUSA callers when upgrading to local SSD or RoCE HBM support, as `LinkOptions`, `IoLink` and `DeviceLink` have grown.
 
-`LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
+### RoCE connection and memory
+
+The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key. When peer-memory is unavailable and registration falls back to DMA-BUF, both the GPU address and byte size must be 4 KiB aligned.
+
+`LinkOptions::target_buffer` selects the **SSD host's** memory type. It defaults to `MFLASHKV_BUFFER_DRAM`. Set `MFLASHKV_BUFFER_HBM` explicitly for an [HBM-backed endpoint](target/README.md#verbs-target-with-hbm). Rebuild users of `LinkOptions` with the library. `prepare_link` rejects a different or unknown type with `-ENOTSUP`. HBM uses fixed ABI-sized SQ/CQ/data MRs even at smaller queue depths. The RNIC addresses and rkeys identify these MRs; `data_dma` contains separate SSD-visible addresses. Neither is a local GPU pointer.
+
+### Local SSD
+
+Open a local target QID with `musa::open_local_link(options, &link)`, where `LocalLinkOptions` supplies the GPU, target device path, controller index, QID, block range and `max_polls`. Check `link.transport == musa::LinkTransport::Local` on the host. Both transports populate `link.remote.nvme` and `link.remote.memory.data_dma`. The SQ, CQ, data and doorbell regions in `link.remote.memory` hold MUSA device addresses on local links and RNIC addresses and keys on RoCE links. MUSA local links support Exclusive mode (`bdfs` / `serials`) and reject Shared-mode endpoints (`MFLASHKV_BUFFER_SHARED`) with `-ENOTSUP`.
+
+Submit `link.device` in the same `IoBatch` as usual, with a GPU destination/source address and `lkey = 0` for each local request. A full MUSA build accepts local and RoCE links in the same `submit_batches` / `finish_batches` call. Local links keep `link.context == nullptr`; the library manages their target mappings, BAR0 `musaHostRegisterIoMemory` registration and optional MUSA IPC HBM import during open and close. For local reads, both `Pipelined` and `Fused` confirm each NVMe CQE and copy the 4 KiB staging slot before publishing `IoCode::Success`; `Pipelined` copies ready slots incrementally while `Fused` copies confirmed slots after draining the wave.
+
+### Cleanup and diagnostics
+
+`LinkOptions::max_polls` and `LocalLinkOptions::max_polls` bound completion polls per wave. `query_link_state` reports the host lifecycle for both RoCE and local links. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire external MUSA Graphs before cleanup; free payload memory only after cleanup succeeds.
+
+- **Local:** call `musa::close_link(&link)`. If synchronization, unregistration, `munmap` or IPC handle closure fails, the library retains the mappings and target file descriptor, marks the link `RecoveryRequired`, and returns `musa::kProcessExitRequired` (`-EOWNERDEAD`); exit the process before stopping the target.
+- **RoCE:** call `musa::close_context(&context)` (or `musa::close_link(&link)` for a single RoCE link).
+
+For mixed local and RoCE batches, perform both cleanup steps.
 
 ## Ascend
 

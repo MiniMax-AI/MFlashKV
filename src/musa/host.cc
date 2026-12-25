@@ -1,4 +1,5 @@
 #include "host_internal.hpp"
+#include "roce_endpoint.hpp"
 #include <infiniband/mlx5dv.h>
 #include <musa.h>
 #include <algorithm>
@@ -20,6 +21,11 @@ ibv_mr* reg(IoContext* c, void* ptr, size_t bytes) {
         return mr;
     int fd = -1;
     uintptr_t va = reinterpret_cast<uintptr_t>(ptr);
+    if ((va & (kBlockBytes - 1)) || (bytes & (kBlockBytes - 1))) {
+        std::fprintf(stderr, "mflashkv: DMA-BUF registration requires 4 KiB aligned address/size (ptr=%p, bytes=%zu)\n",
+                     ptr, bytes);
+        return nullptr;
+    }
     if (muMemGetHandleForAddressRange(&fd, va, bytes, MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) != MUSA_SUCCESS)
         return nullptr;
     auto* mr = ibv_reg_dmabuf_mr(c->pd, 0, bytes, va, fd, IBV_ACCESS_LOCAL_WRITE);
@@ -63,35 +69,17 @@ template <class T> void unlink(T*& first, T* item) {
         p = &(*p)->next;
     *p = item->next;
 }
-bool region(mflashkv_region r, size_t bytes) {
-    return r.addr && r.rkey && r.bytes >= bytes && r.addr <= UINT64_MAX - r.bytes;
-}
 int import(const LinkOptions& o, DeviceLink& d) {
     const auto& e = o.endpoint;
-    // Supported targets are DRAM at depth 256, 512, 1024 or 2048.
-    if (e.buffer_kind != MFLASHKV_BUFFER_DRAM || !valid_queue_depth(e.depth))
-        return -ENOTSUP;
-    const uint32_t depth = e.depth;
-    if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
-        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.max_polls || e.lba_bytes < 512 ||
-        e.lba_bytes > 4096 || (e.lba_bytes & (e.lba_bytes - 1)) || !region(e.sq, depth * 64) ||
-        !region(e.cq, depth * 16) || !region(e.data, depth * kBlockBytes) || !region(e.sqdb, 4) ||
-        !region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
-        return -EINVAL;
-    uint8_t gid = 0; // the responder's GID is never all zero
-    for (uint8_t b : e.gid)
-        gid |= b;
-    if (!gid)
+    if (int rc = validate_roce_endpoint(e, o.target_buffer))
+        return rc;
+    if (!o.max_polls)
         return -EINVAL;
     d.lbas = kBlockBytes / e.lba_bytes;
     uint64_t blocks = e.ns_blocks / d.lbas;
     if (o.first_block >= blocks || o.block_count > blocks - o.first_block)
         return -EINVAL;
-    for (unsigned i = 0; i < depth; ++i) {
-        if (!e.data_dma[i] || (e.data_dma[i] & 4095))
-            return -EINVAL;
-    }
-    d.depth = depth;
+    d.depth = e.depth;
     d.ssd_id = o.ssd_id;
     d.first = o.first_block;
     d.blocks = o.block_count ? o.block_count : blocks - o.first_block;
@@ -104,6 +92,7 @@ int import(const LinkOptions& o, DeviceLink& d) {
     d.nsid = e.nsid;
     d.max_polls = o.max_polls;
     d.phase = 1;
+    d.transport = LinkTransport::RoCE;
     return 0;
 }
 int isolate(LinkResources* l) {
@@ -232,7 +221,7 @@ int unregister_buffer(IoBuffer* buffer) {
     return 0;
 }
 int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endpoint* peer) {
-    if (!c || !link || link->context || link->resources || !peer)
+    if (!c || !link || link->transport != LinkTransport::None || link->context || link->resources || !peer)
         return -EINVAL;
     if (c->closing || !c->pd)
         return -ESHUTDOWN;
@@ -354,6 +343,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         link->link_id = d.link_id;
         link->local = {l->local, l->mr};
         link->device = l->device;
+        link->transport = LinkTransport::RoCE;
         const auto& e = o.endpoint;
         auto& remote = link->remote;
         remote.connection.peer.qpn = e.qpn;
@@ -382,7 +372,8 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
     }
 }
 int activate_link(IoLink* link) {
-    if (!link || !link->context || !known(link->context->links, link->resources))
+    if (!link || link->transport != LinkTransport::RoCE || !link->context ||
+        !known(link->context->links, link->resources))
         return -EINVAL;
     if (link->context->closing)
         return -ESHUTDOWN;
@@ -391,9 +382,8 @@ int activate_link(IoLink* link) {
     link->resources->lifecycle = LinkLifecycle::Ready;
     return 0;
 }
-int query_link_state(const IoLink* link, LinkLifecycle* out) {
-    if (!link || !out)
-        return -EINVAL;
+namespace detail {
+int query_roce_link(const IoLink* link, LinkLifecycle* out) {
     if (!link->context && !link->resources) {
         *out = LinkLifecycle::Empty;
         return 0;
@@ -403,6 +393,7 @@ int query_link_state(const IoLink* link, LinkLifecycle* out) {
     *out = link->context->closing ? LinkLifecycle::RecoveryRequired : link->resources->lifecycle;
     return 0;
 }
+} // namespace detail
 static int release_link(LinkResources* l) {
     while (l->nmaps) {
         auto* m = l->mappings[l->nmaps - 1];
@@ -439,11 +430,12 @@ static int release_link(LinkResources* l) {
     delete l;
     return 0;
 }
-int close_link(IoLink* link) {
-    if (!link)
-        return -EINVAL;
-    if (!link->context && !link->resources)
+namespace detail {
+int close_roce_link(IoLink* link) {
+    if (!link->context && !link->resources) {
+        link->transport = LinkTransport::None;
         return 0;
+    }
     if (!link->context || !known(link->context->links, link->resources))
         return -EINVAL;
     if (link->context->process_exit_required)
@@ -460,8 +452,10 @@ int close_link(IoLink* link) {
     link->local = {};
     link->remote = {};
     link->link_id = 0;
+    link->transport = LinkTransport::None;
     return 0;
 }
+} // namespace detail
 int close_context(IoContext** holder) {
     if (!holder)
         return -EINVAL;

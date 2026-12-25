@@ -19,11 +19,19 @@ struct ContextOptions {
     uint32_t path_mtu = 0; // bytes; zero uses the port's active MTU
     uint32_t traffic_class = 0;
 };
+struct LocalLinkOptions {
+    int gpu = 0;
+    const char* target_device = "/dev/mflashkv_target";
+    uint32_t index = 0, qid = 1;
+    uint64_t first_block = 0, block_count = 0;
+    uint32_t max_polls = 20000000;
+};
 struct LinkOptions {
     uint32_t ssd_id = 0;
     mflashkv_endpoint endpoint{};
     uint64_t first_block = 0, block_count = 0;
     uint32_t max_polls = 10000000; // RNIC completion polls per wave
+    mflashkv_buffer_kind target_buffer = MFLASHKV_BUFFER_DRAM;
 };
 
 struct BufferView {
@@ -50,6 +58,8 @@ struct IoBuffer {
 [[nodiscard]] int register_buffer(IoContext*, void* gpu_address, size_t bytes, IoBuffer*);
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_endpoint* local_peer);
+// Claim a local target queue. Local requests use an application GPU address and lkey = 0.
+[[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
 // Activate only after the target acknowledges connection.
 [[nodiscard]] int activate_link(IoLink*);
 // Host lifecycle only. Check device->state.fault after stream synchronization.

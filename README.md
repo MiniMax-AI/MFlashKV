@@ -17,7 +17,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
-| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
+| [Moore Threads MUSA](#musa) | MUSA kernels drive local NVMe queues directly or drive an mlx5 RoCEv2 RC queue pair. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
 
 The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
@@ -51,10 +51,12 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
-| MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
+| MUSA local | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, GPU access to the SSD doorbell | `make -j musa-local DEPTH=256` |
+| MUSA with RoCE | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
+| MUSA HBM target | Verbs or local target requirements plus the MUSA Toolkit (for verbs, libibverbs with DMA-BUF and SSD/NIC peer DMA to the target GPU) | `make target-hbm-musa TRANSPORT=local` / `make target-hbm-musa TRANSPORT=verbs` |
 
 ## CUDA PureLRU
 
@@ -178,13 +180,15 @@ The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use
 
 ### MUSA
 
-The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples use an MTT S5000 (`mp_31`) and mlx5 RoCEv2 with the same DRAM-backed verbs target as CUDA.
+The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples support an MTT S5000 (`mp_31`) with either a remote mlx5 RoCEv2 target or a local SSD on the GPU host. The default verbs target uses DRAM; for GPU-backed remote target queues and slots, see [Verbs target with HBM](target/README.md#verbs-target-with-hbm) and append `--hbm` to the initiator command (a mismatch is rejected, not silently converted to DRAM). For an SSD on the GPU host, see [MUSA Local SSD](#musa-local-ssd).
 
 1. Build the library and examples. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`.
 
    ```sh
    make -j musa DEPTH=256
    ```
+
+   With `BUILD=DIR`, `make musa` writes its library and examples to `DIR`, and `make musa-local` writes them to `DIR/musa-local`.
 
 2. Prepare the target and copy `target.bin` as in step 2 of the CUDA RoCE example.
 
@@ -199,6 +203,19 @@ The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples u
    ```
 
 4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
+
+#### MUSA Local SSD
+
+Like CUDA, the full MUSA build (`make musa`) supports both local links (`musa::open_local_link`) and RoCE links (`musa::prepare_link`) in the same `IoBatch` array. For local access without RDMA dependencies, build `musa-local`:
+
+```sh
+make -j musa-local DEPTH=256
+make target TRANSPORT=local
+sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
+sudo build/musa-local/mp_31/d256/read --local "$GPU" 0 1 "$BLOCK" output.bin
+```
+
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM staging, ensure the GPU and SSD are on different PCIe root ports or switches (or enable `ACSCtl=0x001c` on the NVMe switch path), build with `make target-hbm-musa TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm_musa "$GPU" 0 1` and wait for `HBM READY`. Close local links with `musa::close_link` before stopping the target.
 
 ### Ascend
 

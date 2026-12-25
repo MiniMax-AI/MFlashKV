@@ -34,6 +34,7 @@ struct RemoteNvme {
     uint64_t first_block = 0, block_count = 0;
 };
 struct RemoteMemory {
+    // Queue, data and doorbell regions use MUSA addresses on local links and RNIC addresses on RoCE links.
     mflashkv_region sq{}, cq{}, data{}, sqdb{}, cqdb{};
     uint64_t data_dma[kQueueDepth]{};
     uint32_t buffer_kind = 0;
@@ -70,21 +71,23 @@ struct alignas(4096) LocalStorage {
 struct LinkStateDevice {
     uint32_t fault = 0;
 };
+enum class LinkTransport : uint32_t { None, RoCE, Local };
 struct DeviceLink : IoLinkDevice {
-    uint64_t link_id;
-    detail::Queue nic;
-    LocalStorage* local;
-    uint32_t key, qid, nsid, lbas, depth, ssd_id;
-    const uint64_t* dma;
-    mflashkv_region sq, cq, data, sqdb, cqdb;
-    uint64_t first, blocks;
-    uint32_t max_polls, polls;
-    uint32_t tail, head, phase, count;
-    uint16_t cid, base;
-    Operation op;
-    ReadPolicy policy;
+    uint64_t link_id = 0;
+    detail::Queue nic{};
+    LocalStorage* local = nullptr;
+    uint32_t key = 0, qid = 0, nsid = 0, lbas = 0, depth = 0, ssd_id = 0;
+    const uint64_t* dma = nullptr;
+    mflashkv_region sq{}, cq{}, data{}, sqdb{}, cqdb{};
+    uint64_t first = 0, blocks = 0;
+    uint32_t max_polls = 0, polls = 0;
+    uint32_t tail = 0, head = 0, phase = 0, count = 0;
+    uint16_t cid = 0, base = 0;
+    Operation op = Operation::Read;
+    ReadPolicy policy = ReadPolicy::Fused;
     LinkStateDevice state{};
     LinkStatistics statistics{};
+    LinkTransport transport = LinkTransport::RoCE;
 };
 
 struct LinkLocal {
@@ -100,7 +103,7 @@ struct LinkRemote {
     RemoteNvme nvme{};
     RemoteMemory memory{};
 };
-// Inspectable host descriptor. The context owns the underlying resources.
+// Inspectable host descriptor. The RoCE context owns its links. A local link owns its target mappings.
 struct IoLink {
     IoContext* context = nullptr;
     uint64_t link_id = 0;
@@ -108,6 +111,7 @@ struct IoLink {
     LinkRemote remote{};
     DeviceLink* device = nullptr;
     detail::LinkResources* resources = nullptr;
+    LinkTransport transport = LinkTransport::None;
     IoLink() = default;
     IoLink(const IoLink&) = delete;
     IoLink& operator=(const IoLink&) = delete;
