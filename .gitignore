@@ -11,3 +11,7 @@
 /target/nvme_queue.generated.h
 /runs/
 .DS_Store
+
+# poolmanager (Rust workspace + C++ bench) build outputs
+/poolmanager/target/
+/poolmanager/build/

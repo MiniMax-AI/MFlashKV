@@ -1,0 +1,10 @@
+_pm_client_create
+_pm_client_destroy
+_pm_client_ping
+_pm_client_quorum_ping
+_pm_client_batch_alloc_extents
+_pm_client_batch_alloc_extents_async
+_pm_client_batch_renew_owners
+_pm_client_release_owner
+_pm_client_attach_owner
+_pm_client_get_stats
