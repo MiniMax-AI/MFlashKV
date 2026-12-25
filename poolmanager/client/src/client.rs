@@ -22,9 +22,9 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use pm_proto::{
     proto::{
-        AttachSessionReq, AttachSessionResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
-        ExtentAllocResult, OpCode, PingReq, PingResp, ReleaseSessionReq, ReleaseSessionResp,
-        Status,
+        AttachOwnerReq, AttachOwnerResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
+        BatchRenewOwnersReq, BatchRenewOwnersResp, ExtentAllocResult, OpCode, OwnerRenewResult,
+        PingReq, PingResp, ReleaseOwnerReq, ReleaseOwnerResp, Status,
     },
     transport::*,
 };
@@ -62,13 +62,19 @@ impl HasStatus for BatchAllocExtentsResp {
     }
 }
 
-impl HasStatus for AttachSessionResp {
+impl HasStatus for AttachOwnerResp {
     fn status_ref(&self) -> Option<&Status> {
         self.status.as_ref()
     }
 }
 
-impl HasStatus for ReleaseSessionResp {
+impl HasStatus for ReleaseOwnerResp {
+    fn status_ref(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
+
+impl HasStatus for BatchRenewOwnersResp {
     fn status_ref(&self) -> Option<&Status> {
         self.status.as_ref()
     }
@@ -84,6 +90,8 @@ pub enum ClientError {
     ServerFlagErr,
     #[error("protobuf decode error: {0}")]
     Decode(#[from] prost::DecodeError),
+    #[error("malformed server response: {0}")]
+    Malformed(String),
     #[error("empty server address list")]
     EmptyAddressList,
     #[error("no PM Raft cluster reachable among {0:?}")]
@@ -367,7 +375,13 @@ struct DiscoveredTopology {
     probed_conn: Arc<RawConn>,
 }
 
-/// Probe cluster endpoints via `OP_PING` to discover single-Raft leader or full Multi-Raft topology.
+enum TopologyGoal {
+    AllLeaders,
+    ReachableNode,
+    AnotherLeader(usize),
+}
+
+/// Probe cluster endpoints for local routing hints, not proof of leadership.
 async fn discover_topology(
     endpoints: &[String],
     hint: Option<&str>,
@@ -375,7 +389,7 @@ async fn discover_topology(
     node_id: &str,
     local_ver: u64,
     push_tx: &mpsc::Sender<(u16, Bytes)>,
-    require_all_shards: bool,
+    goal: TopologyGoal,
     rdma_pool: Option<&Arc<RdmaUdReactorPool>>,
 ) -> Option<DiscoveredTopology> {
     let mut order: Vec<String> = Vec::with_capacity(endpoints.len() + 2);
@@ -434,16 +448,20 @@ async fn discover_topology(
                 let code = resp.status.as_ref().map(|s| s.code).unwrap_or(STATUS_OK);
                 if code == STATUS_OK {
                     let ns = (resp.num_shards as usize).max(1);
-                    let leaders = if ns == 1 {
-                        vec![addr.clone()]
-                    } else if resp.shard_leaders.len() == ns {
-                        if require_all_shards && resp.shard_leaders.iter().any(|s| s.is_empty()) {
-                            continue;
-                        }
-                        resp.shard_leaders
-                    } else {
-                        vec![addr.clone(); ns]
+                    let leaders = resp.shard_leaders;
+                    if leaders.len() != ns {
+                        continue;
+                    }
+                    let usable = match goal {
+                        TopologyGoal::AllLeaders => leaders.iter().all(|h| !h.is_empty()),
+                        TopologyGoal::ReachableNode => true,
+                        TopologyGoal::AnotherLeader(sid) => leaders
+                            .get(sid)
+                            .is_some_and(|h| !h.is_empty() && Some(h.as_str()) != failed_addr),
                     };
+                    if !usable {
+                        continue;
+                    }
                     return Some(DiscoveredTopology {
                         num_shards: ns,
                         shard_leaders: leaders,
@@ -573,7 +591,11 @@ impl PmClient {
         let startup_deadline = Instant::now() + Duration::from_secs(6);
         let strict_until = Instant::now() + Duration::from_secs(3);
         let topo = loop {
-            let require_all = Instant::now() < strict_until;
+            let goal = if Instant::now() < strict_until {
+                TopologyGoal::AllLeaders
+            } else {
+                TopologyGoal::ReachableNode
+            };
             if let Some(found) = discover_topology(
                 &endpoints,
                 None,
@@ -581,7 +603,7 @@ impl PmClient {
                 &node_id,
                 0,
                 &push_tx,
-                require_all,
+                goal,
                 rdma_pool.as_ref(),
             )
             .await
@@ -836,7 +858,7 @@ impl PmClient {
             &self.node_id,
             self.local_version(),
             &self.push_tx,
-            false,
+            TopologyGoal::AnotherLeader(shard_id),
             self.rdma_pool.as_ref(),
         )
         .await
@@ -859,24 +881,18 @@ impl PmClient {
         )
         .await;
 
-        let target_leader = topo
-            .shard_leaders
+        self.apply_topology_update(&topo.shard_leaders).await;
+        let switched = self
+            .shard_table
+            .load()
+            .pools
             .get(shard_id)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if target_leader.is_empty() || target_leader == failed_addr {
-            // Shard is still mid-election; apply any other healthy shard updates and throttle.
-            let _ = self.apply_topology_update(&topo.shard_leaders).await;
-            *last_fail = Some(Instant::now());
-            return false;
-        }
-
-        let changed = self.apply_topology_update(&topo.shard_leaders).await;
-        *last_fail = None;
-        if changed {
+            .is_some_and(|pool| pool.addr != failed_addr && pool.any_alive());
+        *last_fail = if switched { None } else { Some(Instant::now()) };
+        if switched {
             self.leader_switches.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        switched
     }
 
     #[inline]
@@ -967,7 +983,7 @@ impl PmClient {
                         None => (STATUS_OK, None),
                     };
 
-                    if code == STATUS_NOT_LEADER {
+                    if code == STATUS_NOT_LEADER || code == STATUS_QUORUM_UNAVAILABLE {
                         self.failover_retries.fetch_add(1, Ordering::Relaxed);
                         let switched = self.refresh_shard(sid, hint, &conn.addr).await;
                         if Instant::now() >= deadline {
@@ -1014,21 +1030,35 @@ impl PmClient {
         }
     }
 
-    /// Default call on shard 0 (used by `OP_PING`).
+    /// Fast heartbeat (`OP_PING`) on shard 0: the serving node answers from its local view
+    /// without a quorum round trip, so the reply is cheap but not quorum-confirmed.
     #[inline]
-    pub async fn call<Req: Message, Resp: Message + Default + HasStatus>(
+    pub async fn call_ping(
         &self,
-        op: u16,
-        req: &Req,
+        req: &PingReq,
         timeout: Duration,
-    ) -> Result<Resp, ClientError> {
-        self.call_on_shard(0, op, req, timeout).await
+    ) -> Result<PingResp, ClientError> {
+        self.call_on_shard(0, OpCode::OpPing as u16, req, timeout)
+            .await
+    }
+
+    /// Strong heartbeat (`OP_QUORUM_PING`) on shard 0: the shard 0 leader confirms a quorum
+    /// before replying, so `server_config_version` is shard 0's quorum-confirmed configuration.
+    /// Only shard 0 carries that guarantee; the `shard_leaders` of the reply stay observations.
+    #[inline]
+    pub async fn call_quorum_ping(
+        &self,
+        req: &PingReq,
+        timeout: Duration,
+    ) -> Result<PingResp, ClientError> {
+        self.call_on_shard(0, OpCode::OpQuorumPing as u16, req, timeout)
+            .await
     }
 
     /// Shard-aware batch extent allocation:
     /// - Single-shard fast path (all items belong to one shard, including all 1-item RPCs):
     ///   zero split overhead, 1 direct RPC to that shard's leader.
-    /// - Multi-shard fan-out path: splits items by `shard_for_session(session_id, S)`, dispatches
+    /// - Multi-shard fan-out path: splits items by `shard_for_owner(owner_id, S)`, dispatches
     ///   sub-batches in parallel directly to each shard leader, and reassembles in exact order.
     pub async fn call_batch_alloc(
         &self,
@@ -1061,13 +1091,13 @@ impl PmClient {
                 .await;
         }
 
-        let first_sid = shard_for_session(&req.items[0].session_id, ns);
+        let first_sid = shard_for_owner(&req.items[0].owner_id, ns);
         if req.items.len() == 1
             || req
                 .items
                 .iter()
                 .skip(1)
-                .all(|it| shard_for_session(&it.session_id, ns) == first_sid)
+                .all(|it| shard_for_owner(&it.owner_id, ns) == first_sid)
         {
             return self
                 .call_on_shard(first_sid, OpCode::OpBatchAllocExtents as u16, req, timeout)
@@ -1078,7 +1108,7 @@ impl PmClient {
         let mut by_shard: HashMap<usize, Vec<(usize, pm_proto::proto::ExtentAllocItem)>> =
             HashMap::with_capacity(req.items.len());
         for (orig_idx, item) in req.items.iter().enumerate() {
-            let sid = shard_for_session(&item.session_id, ns);
+            let sid = shard_for_owner(&item.owner_id, ns);
             by_shard
                 .entry(sid)
                 .or_default()
@@ -1130,30 +1160,214 @@ impl PmClient {
         })
     }
 
-    pub async fn call_release_session(
+    pub async fn call_release_owner(
         &self,
-        req: &ReleaseSessionReq,
+        req: &ReleaseOwnerReq,
         timeout: Duration,
-    ) -> Result<ReleaseSessionResp, ClientError> {
-        let sid = shard_for_session(&req.session_id, self.num_shards());
-        self.call_on_shard(sid, OpCode::OpReleaseSession as u16, req, timeout)
+    ) -> Result<ReleaseOwnerResp, ClientError> {
+        let sid = shard_for_owner(&req.owner_id, self.num_shards());
+        self.call_on_shard(sid, OpCode::OpReleaseOwner as u16, req, timeout)
             .await
     }
 
-    pub async fn call_attach_session(
+    pub async fn call_attach_owner(
         &self,
-        req: &AttachSessionReq,
+        req: &AttachOwnerReq,
         timeout: Duration,
-    ) -> Result<AttachSessionResp, ClientError> {
-        let sid = shard_for_session(&req.session_id, self.num_shards());
-        self.call_on_shard(sid, OpCode::OpAttachSession as u16, req, timeout)
+    ) -> Result<AttachOwnerResp, ClientError> {
+        let sid = shard_for_owner(&req.owner_id, self.num_shards());
+        self.call_on_shard(sid, OpCode::OpAttachOwner as u16, req, timeout)
             .await
+    }
+
+    /// Shard-aware batch owner lease renewal:
+    /// - Single-shard fast path: one direct RPC, results in `owner_ids` order.
+    /// - Multi-shard fan-out path: groups `owner_ids` by `shard_for_owner(owner_id, S)`, dispatches
+    ///   one sub-batch per shard in parallel, and reassembles in exact input order.
+    ///
+    /// A live, unexpired owner is renewed with the TTL recorded for it; an unknown or expired
+    /// owner is reported as `renewed = false` and is never recreated. There is no cross-shard
+    /// atomicity: when one shard fails the call fails, while the other shards may already have
+    /// renewed their owners.
+    pub async fn call_batch_renew_owners(
+        &self,
+        req: &BatchRenewOwnersReq,
+        timeout: Duration,
+    ) -> Result<BatchRenewOwnersResp, ClientError> {
+        let ns = self.num_shards();
+        if ns <= 1 || req.owner_ids.is_empty() {
+            return self
+                .call_on_shard(0, OpCode::OpBatchRenewOwners as u16, req, timeout)
+                .await;
+        }
+
+        let first_sid = shard_for_owner(&req.owner_ids[0], ns);
+        if req.owner_ids.len() == 1
+            || req
+                .owner_ids
+                .iter()
+                .skip(1)
+                .all(|o| shard_for_owner(o, ns) == first_sid)
+        {
+            return self
+                .call_on_shard(first_sid, OpCode::OpBatchRenewOwners as u16, req, timeout)
+                .await;
+        }
+
+        let mut by_shard: HashMap<usize, Vec<(usize, String)>> =
+            HashMap::with_capacity(req.owner_ids.len());
+        for (orig_idx, owner) in req.owner_ids.iter().enumerate() {
+            by_shard
+                .entry(shard_for_owner(owner, ns))
+                .or_default()
+                .push((orig_idx, owner.clone()));
+        }
+
+        let mut futs = Vec::with_capacity(by_shard.len());
+        for (sid, indexed) in by_shard {
+            let orig_indices: Vec<usize> = indexed.iter().map(|(i, _)| *i).collect();
+            let sub_req = BatchRenewOwnersReq {
+                req_id: req.req_id,
+                owner_ids: indexed.into_iter().map(|(_, o)| o).collect(),
+            };
+            let cli = self.clone();
+            futs.push(async move {
+                let resp: BatchRenewOwnersResp = cli
+                    .call_on_shard(sid, OpCode::OpBatchRenewOwners as u16, &sub_req, timeout)
+                    .await?;
+                Ok::<(Vec<usize>, BatchRenewOwnersResp), ClientError>((orig_indices, resp))
+            });
+        }
+
+        let parts = futures::future::try_join_all(futs).await?;
+        let mut assembled: Vec<Option<OwnerRenewResult>> = vec![None; req.owner_ids.len()];
+        for (indices, resp) in parts {
+            if let Some(st) = &resp.status {
+                if st.code != STATUS_OK {
+                    return Ok(resp);
+                }
+            }
+            // The reply is positional: a short or long reply would shift results onto the
+            // wrong owners, so it is rejected instead of being aligned by guesswork.
+            if resp.results.len() != indices.len() {
+                return Err(ClientError::Malformed(format!(
+                    "batch renew returned {} results for {} owners",
+                    resp.results.len(),
+                    indices.len()
+                )));
+            }
+            for (orig_idx, res) in indices.into_iter().zip(resp.results) {
+                assembled[orig_idx] = Some(res);
+            }
+        }
+
+        Ok(BatchRenewOwnersResp {
+            req_id: req.req_id,
+            status: Some(Status {
+                code: STATUS_OK,
+                message: String::new(),
+                leader_hint: String::new(),
+            }),
+            results: assembled
+                .into_iter()
+                .map(|o| o.unwrap_or_default())
+                .collect(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::SinkExt;
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    /// Respond on the actual PM wire protocol; switch the reported view without
+    /// dropping connections so a transport error cannot mask a routing bug.
+    async fn heartbeat_peer(listener: TcpListener, view: Arc<Mutex<(String, i32)>>, version: u64) {
+        while let Ok((socket, _)) = listener.accept().await {
+            let view = view.clone();
+            tokio::spawn(async move {
+                let (rd, wr) = socket.into_split();
+                let mut reader = FramedRead::new(rd, make_codec());
+                let mut writer = FramedWrite::new(wr, make_codec());
+                while let Some(Ok(mut frame)) = reader.next().await {
+                    let (wire_id, op, _) = decode_header(&mut frame).unwrap();
+                    let req = PingReq::decode(frame).unwrap();
+                    let (leader, quorum_code) = view.lock().await.clone();
+                    let code = match OpCode::try_from(op as i32).unwrap() {
+                        OpCode::OpPing => STATUS_OK,
+                        OpCode::OpQuorumPing => quorum_code,
+                        other => panic!("unexpected heartbeat operation {other:?}"),
+                    };
+                    let reply = PingResp {
+                        req_id: req.req_id,
+                        status: Some(Status {
+                            code,
+                            ..Default::default()
+                        }),
+                        server_config_version: if code == STATUS_OK { version } else { 0 },
+                        num_shards: 1,
+                        shard_leaders: vec![leader],
+                        ..Default::default()
+                    };
+                    if writer
+                        .send(encode_proto_frame(wire_id, op, 0, &reply))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn quorum_heartbeat_rediscovery_skips_a_reachable_peer_with_no_leader() {
+        let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uninformed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old.local_addr().unwrap().to_string();
+        let uninformed_addr = uninformed.local_addr().unwrap().to_string();
+        let new_addr = new.local_addr().unwrap().to_string();
+        let old_view = Arc::new(Mutex::new((old_addr.clone(), STATUS_OK)));
+        let peers = [
+            tokio::spawn(heartbeat_peer(old, old_view.clone(), 1)),
+            tokio::spawn(heartbeat_peer(
+                uninformed,
+                Arc::new(Mutex::new((String::new(), STATUS_NOT_LEADER))),
+                1,
+            )),
+            tokio::spawn(heartbeat_peer(
+                new,
+                Arc::new(Mutex::new((new_addr.clone(), STATUS_OK))),
+                2,
+            )),
+        ];
+        let (client, _push) = PmClient::start(
+            format!("{old_addr},{uninformed_addr},{new_addr}"),
+            "failover-test".into(),
+            1,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let req = PingReq::default();
+        let timeout = Duration::from_secs(1);
+        let before = client.call_quorum_ping(&req, timeout).await.unwrap();
+        assert_eq!(before.server_config_version, 1);
+        old_view.lock().await.1 = STATUS_QUORUM_UNAVAILABLE;
+        let local = client.call_ping(&req, timeout).await.unwrap();
+        assert_eq!(local.server_config_version, 1);
+        let after = client.call_quorum_ping(&req, timeout).await.unwrap();
+        assert_eq!(after.status.unwrap().code, STATUS_OK);
+        assert_eq!(after.server_config_version, 2);
+        for peer in peers {
+            peer.abort();
+        }
+    }
 
     #[tokio::test]
     async fn bg_guard_stops_background_task_when_last_handle_drops() {

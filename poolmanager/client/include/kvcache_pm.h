@@ -16,9 +16,9 @@ typedef enum PmStatus {
     PM_ERR_BUF_TOO_SMALL = -4,
     PM_ERR_SERVER        = -5,
     PM_ERR_DECODE        = -6,
-    /* The session does not hold the total that `target_total` was built on. Retrying the
-     * same request cannot help: re-attach the session or release it. */
-    PM_ERR_SESSION_MISMATCH = -7,
+    /* The owner does not hold the total that `target_total` was built on. Retrying the
+     * same request cannot help: re-attach the owner or release it. */
+    PM_ERR_OWNER_MISMATCH = -7,
     PM_ERR_INTERNAL      = -99,
 } PmStatus;
 
@@ -41,14 +41,14 @@ static_assert(sizeof(PmExtentDesc) == 32, "PmExtentDesc must be 32 bytes");
 /*
  * One allocation item inside a batch request.
  *
- * Allocation is idempotent per session. Each item adds `count` extents and states the
- * session's total once it is applied (`target_total` = total the caller holds + `count`).
- * A session has one writer with at most one unconfirmed request, and every retry resends
+ * Allocation is idempotent per owner. Each item adds `count` extents and states the
+ * owner's total once it is applied (`target_total` = total the caller holds + `count`).
+ * An owner has one writer with at most one unconfirmed request, and every retry resends
  * the same `count` and `target_total`: the server then returns the extents of that grow
  * instead of allocating again. After a timeout the caller may repeat the item unchanged.
  */
 typedef struct PmAllocItem {
-    const char* session_id;
+    const char* owner_id;
     uint32_t count;
     uint32_t preferred_group_id;
     uint64_t ttl_sec;
@@ -102,7 +102,8 @@ int32_t pm_client_create(
 void pm_client_destroy(PmClientHandle* handle);
 
 /*
- * Health check & server config_version query.
+ * Fast heartbeat (`OP_PING`) & server config_version query: the serving node answers from
+ * its local view without a quorum round trip, so `*out_server_version` is NOT quorum-confirmed.
  * - req_id: caller trace/audit ID (pass 0 to auto-generate a unique ID).
  */
 int32_t pm_client_ping(
@@ -113,9 +114,23 @@ int32_t pm_client_ping(
 );
 
 /*
+ * Strong heartbeat (`OP_QUORUM_PING`): the shard 0 leader confirms a quorum before replying,
+ * so `*out_server_version` is shard 0's quorum-confirmed configuration. Only shard 0 carries
+ * that guarantee; the routing hints of the reply stay observations. Uses the same shard 0
+ * discovery / leader redirect / failover retry as every other RPC.
+ * - req_id: caller trace/audit ID (pass 0 to auto-generate a unique ID).
+ */
+int32_t pm_client_quorum_ping(
+    PmClientHandle* handle,
+    uint64_t req_id,
+    uint32_t timeout_ms,
+    uint64_t* out_server_version
+);
+
+/*
  * Synchronous batch extent allocation interface:
  * Allocates extents for `num_items` items in a single RPC. See PmAllocItem for the
- * per-session contract that makes a retry return the same extents.
+ * per-owner contract that makes a retry return the same extents.
  * Results are flattened in exact `items[0..num_items)` order into caller's `out_buf`
  * (`out_cap` must be >= sum of `items[i].count`), achieving zero cross-FFI malloc
  * and allowing one single `cudaMemcpyAsync` to upload the whole batch to GPU HBM.
@@ -148,23 +163,42 @@ int32_t pm_client_batch_alloc_extents_async(
 );
 
 /*
- * Explicitly release a session and recycle all extents it owns back to the pool.
+ * Renew the leases of `num_owners` owners in one call.
+ * A live, unexpired owner is renewed with the TTL recorded for it; an unknown or expired
+ * owner yields 0 and is never recreated. `out_renewed[i]` answers `owner_ids[i]` in the exact
+ * input order: 1 = renewed, 0 = not renewed. The request is grouped by owner shard and fanned
+ * out when necessary, so there is no cross-shard atomicity: on any non-`PM_OK` return
+ * `out_renewed` must not be read. `num_owners == 0` renews nothing and returns `PM_OK`
+ * without an RPC.
  */
-int32_t pm_client_release_session(
+int32_t pm_client_batch_renew_owners(
     PmClientHandle* handle,
     uint64_t req_id,
-    const char* session_id,
+    const char* const* owner_ids,
+    uint32_t num_owners,
+    uint32_t timeout_ms,
+    uint8_t* out_renewed
+);
+
+/*
+ * Explicitly release an owner and recycle all extents it holds back to the pool.
+ */
+int32_t pm_client_release_owner(
+    PmClientHandle* handle,
+    uint64_t req_id,
+    const char* owner_id,
     uint32_t timeout_ms,
     uint64_t* out_released_extents
 );
 
 /*
- * Re-attach client-held extents to a session on the current Raft leader (Mode B failover recovery).
+ * Reattach extents to an owner on its Raft leader. Extents held by another owner
+ * or available for allocation from the active leader's reservation are rejected.
  */
-int32_t pm_client_attach_session(
+int32_t pm_client_attach_owner(
     PmClientHandle* handle,
     uint64_t req_id,
-    const char* session_id,
+    const char* owner_id,
     uint64_t ttl_sec,
     const PmExtentDesc* extents,
     uint32_t num_extents,

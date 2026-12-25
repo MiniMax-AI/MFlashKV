@@ -16,8 +16,10 @@ pub const FLAG_ERR: u16 = 0x0001;
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_NOT_LEADER: i32 = 10;
 pub const STATUS_RETRY_LATER: i32 = 11;
-/// A grow's `target_total` does not extend its session's total on the server.
-pub const STATUS_SESSION_MISMATCH: i32 = 12;
+/// The grow does not match the current owner total or cannot be replayed.
+pub const STATUS_OWNER_MISMATCH: i32 = 12;
+/// The serving node could not confirm a quorum. Try rediscovering the leader.
+pub const STATUS_QUORUM_UNAVAILABLE: i32 = 13;
 
 /// Deterministic 64-bit FNV-1a hash shared by server and client for Multi-Raft shard routing.
 #[inline]
@@ -32,11 +34,11 @@ pub fn fnv1a_64(s: &str) -> u64 {
 
 /// Deterministic static hash shard assignment for Multi-Raft (`0..num_shards`).
 #[inline]
-pub fn shard_for_session(session_id: &str, num_shards: usize) -> usize {
+pub fn shard_for_owner(owner_id: &str, num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else {
-        (fnv1a_64(session_id) as usize) % num_shards
+        (fnv1a_64(owner_id) as usize) % num_shards
     }
 }
 

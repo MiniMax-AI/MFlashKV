@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::raft::{
     state_machine::{
         AllocReplay, BatchItems, Claims, CompactBatchItem, CompactCommitEntry, EntryOutcome,
-        PmCommand, PmResponse, SessionMismatch,
+        PmCommand, PmResponse, OwnerMismatch,
     },
     PmRaft,
 };
@@ -26,14 +26,16 @@ pub enum BatchCommitError {
     NotLeader(Option<String>),
     #[error("retry later: {0}")]
     RetryLater(String),
-    /// The request's session did not hold the total its targets were built on.
+    #[error("quorum unavailable: {0}")]
+    QuorumUnavailable(String),
+    /// The request's owner did not hold the total its targets were built on.
     #[error("{0}")]
-    SessionMismatch(SessionMismatch),
+    OwnerMismatch(OwnerMismatch),
 }
 
-/// Caller-side item submitted into `CommitBatcher` before batch-level session interning.
+/// Caller-side item submitted into `CommitBatcher` before batch-level owner interning.
 pub struct PendingAllocItem {
-    pub session_id: String,
+    pub owner_id: String,
     pub group_id: u32,
     pub range_start: u64,
     pub range_end: u64,
@@ -65,35 +67,33 @@ type CommitCallback = Box<dyn FnOnce(CommitWaitResult) + Send>;
 /// as-is are listed, so the common batch resolves without a lookup.
 fn settle(
     overrides: Vec<(u32, EntryOutcome)>,
-    waiters: impl ExactSizeIterator<Item = Option<CommitCallback>>,
+    waiters: impl ExactSizeIterator<Item = CommitCallback>,
 ) {
     if overrides.is_empty() {
-        for respond in waiters.flatten() {
+        for respond in waiters {
             respond(Ok(None));
         }
         return;
     }
     let mut overrides: HashMap<u32, EntryOutcome> = overrides.into_iter().collect();
     for (idx, respond) in waiters.enumerate() {
-        if let Some(respond) = respond {
-            let result = match overrides.remove(&(idx as u32)) {
-                None => Ok(None),
-                Some(EntryOutcome::Replayed(replay)) => Ok(Some(replay)),
-                Some(EntryOutcome::Rejected(mismatch)) => {
-                    Err(BatchCommitError::SessionMismatch(mismatch))
-                }
-            };
-            respond(result);
-        }
+        let result = match overrides.remove(&(idx as u32)) {
+            None => Ok(None),
+            Some(EntryOutcome::Replayed(replay)) => Ok(Some(replay)),
+            Some(EntryOutcome::Rejected(mismatch)) => {
+                Err(BatchCommitError::OwnerMismatch(mismatch))
+            }
+        };
+        respond(result);
     }
 }
 
 /// An acquired queue slot. The caller retains the allocation until it has a
-/// slot, so a full queue never forces a replay or drops a Fast submission.
+/// slot, so a full queue never forces a replay or drops the request.
 pub struct CommitSlot<'a>(mpsc::Permit<'a, PendingCommit>);
 
 impl CommitSlot<'_> {
-    pub fn submit(self, entry: PendingAllocEntry, on_done: Option<CommitCallback>) {
+    pub fn submit(self, entry: PendingAllocEntry, on_done: CommitCallback) {
         self.0.send(PendingCommit {
             #[cfg(feature = "otel")]
             queued: std::time::Instant::now(),
@@ -107,11 +107,11 @@ struct PendingCommit {
     #[cfg(feature = "otel")]
     queued: std::time::Instant,
     entry: PendingAllocEntry,
-    on_done: Option<CommitCallback>,
+    on_done: CommitCallback,
 }
 
 #[inline]
-fn intern_session(name: String, map: &mut HashMap<String, u32>, table: &mut Vec<String>) -> u32 {
+fn intern_owner(name: String, map: &mut HashMap<String, u32>, table: &mut Vec<String>) -> u32 {
     if let Some(&idx) = map.get(&name) {
         return idx;
     }
@@ -238,24 +238,24 @@ async fn collect_batch<T>(
 /// A batch as one Raft command, with what to answer when it is applied.
 struct SealedBatch {
     cmd: PmCommand,
-    waiters: smallvec::SmallVec<[Option<CommitCallback>; 1]>,
+    waiters: smallvec::SmallVec<[CommitCallback; 1]>,
     claims: smallvec::SmallVec<[Claims; 4]>,
 }
 
-/// Turn queued entries into one `CommitAllocs`. Session names are interned into a
+/// Turn queued entries into one `CommitAllocs`. Owner names are interned into a
 /// per-batch table, so bincode serializes each name once and the state machine finds
-/// a session by index.
+/// an owner by index.
 fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
     let n_entries = batch.len();
     // The only item in a singleton command always uses index 0.
-    // Move its session name directly into the table.
+    // Move its owner name directly into the table.
     let singleton = n_entries == 1 && matches!(batch[0].entry.items, PendingItems::One(_));
-    let mut sess_map = if singleton {
+    let mut owner_map = if singleton {
         HashMap::new()
     } else {
         HashMap::with_capacity(n_entries.min(64))
     };
-    let mut session_table: Vec<String> = Vec::with_capacity(n_entries.min(64));
+    let mut owner_table: Vec<String> = Vec::with_capacity(n_entries.min(64));
     let mut entries = Vec::with_capacity(n_entries);
     let mut waiters = smallvec::SmallVec::<[_; 1]>::with_capacity(n_entries);
     let mut claims = smallvec::SmallVec::<[_; 4]>::with_capacity(n_entries);
@@ -267,14 +267,14 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
         } = p.entry;
         let items = match items {
             PendingItems::One(it) => {
-                let sidx = if singleton {
-                    session_table.push(it.session_id);
+                let oidx = if singleton {
+                    owner_table.push(it.owner_id);
                     0
                 } else {
-                    intern_session(it.session_id, &mut sess_map, &mut session_table)
+                    intern_owner(it.owner_id, &mut owner_map, &mut owner_table)
                 };
                 BatchItems::One(CompactBatchItem {
-                    session_idx: sidx,
+                    owner_idx: oidx,
                     group_id: it.group_id,
                     range_start: it.range_start,
                     range_end: it.range_end,
@@ -287,9 +287,9 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
             PendingItems::Many(vec) => {
                 let mut out = Vec::with_capacity(vec.len());
                 for it in vec {
-                    let sidx = intern_session(it.session_id, &mut sess_map, &mut session_table);
+                    let oidx = intern_owner(it.owner_id, &mut owner_map, &mut owner_table);
                     out.push(CompactBatchItem {
-                        session_idx: sidx,
+                        owner_idx: oidx,
                         group_id: it.group_id,
                         range_start: it.range_start,
                         range_end: it.range_end,
@@ -309,7 +309,7 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
 
     SealedBatch {
         cmd: PmCommand::CommitAllocs {
-            session_table: Arc::new(session_table),
+            owner_table: Arc::new(owner_table),
             entries: Arc::new(entries),
             now_ms: crate::now_unix_ms(),
         },
@@ -319,7 +319,7 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
 }
 
 /// Opportunistic + pipelined group commit batcher for `PmCommand::CommitAllocs`.
-/// Deduplicates `session_id` strings into a per-batch `session_table` before writing to Raft,
+/// Deduplicates `owner_id` strings into a per-batch `owner_table` before writing to Raft,
 /// slashing bincode serialization size and turning per-entry state machine lookups into O(1)
 /// array indexing.
 #[derive(Clone)]
@@ -420,7 +420,7 @@ impl CommitBatcher {
                             if let PmResponse::Committed { overrides } = write_resp.data {
                                 settle(overrides, waiters.into_iter());
                             } else {
-                                for respond in waiters.into_iter().flatten() {
+                                for respond in waiters.into_iter() {
                                     respond(Err(BatchCommitError::RetryLater(
                                         "unexpected raft response".into(),
                                     )));
@@ -429,7 +429,7 @@ impl CommitBatcher {
                         }
                         Err(err) => {
                             let mapped = map_raft_write_err(err, &hint_c);
-                            for respond in waiters.into_iter().flatten() {
+                            for respond in waiters.into_iter() {
                                 respond(Err(mapped.clone()));
                             }
                         }
@@ -508,9 +508,9 @@ mod tests {
             batches_committed: Arc::new(AtomicU64::new(0)),
             entries_committed: Arc::new(AtomicU64::new(0)),
         };
-        let entry = |session: String| PendingAllocEntry {
+        let entry = |owner: String| PendingAllocEntry {
             items: PendingItems::One(PendingAllocItem {
-                session_id: session,
+                owner_id: owner,
                 group_id: 0,
                 range_start: 0,
                 range_end: 1,
@@ -521,16 +521,16 @@ mod tests {
             }),
             claims: Claims::default(),
         };
-        fn session(queued: &PendingCommit) -> &str {
+        fn owner(queued: &PendingCommit) -> &str {
             match &queued.entry.items {
-                PendingItems::One(it) => it.session_id.as_str(),
+                PendingItems::One(it) => it.owner_id.as_str(),
                 PendingItems::Many(_) => "",
             }
         }
         batcher
             .try_slot()
             .unwrap()
-            .submit(entry("first".into()), None);
+            .submit(entry("first".into()), Box::new(|_| {}));
         assert!(matches!(
             batcher.try_slot(),
             Err(mpsc::error::TrySendError::Full(_))
@@ -539,18 +539,18 @@ mod tests {
         let submit = async {
             batcher.slot().await.unwrap().submit(
                 entry("second".into()),
-                Some(Box::new(move |res| {
+                Box::new(move |res| {
                     done.send(res.is_ok()).unwrap();
-                })),
+                }),
             );
         };
         tokio::pin!(submit);
         assert!(futures::poll!(&mut submit).is_pending());
-        assert_eq!(session(&rx.try_recv().unwrap()), "first");
+        assert_eq!(owner(&rx.try_recv().unwrap()), "first");
         submit.await;
         let commit = rx.try_recv().unwrap();
-        assert_eq!(session(&commit), "second");
-        commit.on_done.unwrap()(Ok(None));
+        assert_eq!(owner(&commit), "second");
+        (commit.on_done)(Ok(None));
         assert!(reply.await.unwrap());
         assert!(rx.try_recv().is_err());
         rx.close();
@@ -566,8 +566,8 @@ mod tests {
 
     #[test]
     fn settle_answers_only_what_raft_did_not_apply() {
-        let refused = SessionMismatch {
-            session: "c".into(),
+        let refused = OwnerMismatch {
+            owner: "c".into(),
             server_total: 1,
             target_total: 3,
         };
@@ -581,14 +581,20 @@ mod tests {
         type Answer = (&'static str, CommitWaitResult);
         let waiter = |tx: &mpsc::UnboundedSender<Answer>, name: &'static str| {
             let tx = tx.clone();
-            Some(Box::new(move |res| {
+            Box::new(move |res| {
                 tx.send((name, res)).unwrap();
-            }) as CommitCallback)
+            }) as CommitCallback
         };
         let (tx, mut rx) = mpsc::unbounded_channel::<Answer>();
         settle(
             overrides,
-            [waiter(&tx, "a"), None, waiter(&tx, "c"), waiter(&tx, "d")].into_iter(),
+            [
+                waiter(&tx, "a"),
+                waiter(&tx, "b"),
+                waiter(&tx, "c"),
+                waiter(&tx, "d"),
+            ]
+            .into_iter(),
         );
         drop(tx);
         let answers: Vec<(&str, String)> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -608,7 +614,8 @@ mod tests {
                     "a",
                     "replayed LastAlloc { group_id: 0, range_start: 0, range_end: 1, extra_ranges: [], gen_start: 1 }".to_owned(),
                 ),
-                ("c", "session \"c\": server total 1, request targets 3".to_owned()),
+                ("b", "applied".to_owned()),
+                ("c", "owner \"c\": server total 1, request targets 3".to_owned()),
                 ("d", "applied".to_owned()),
             ]
         );

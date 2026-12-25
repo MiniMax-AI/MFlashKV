@@ -5,8 +5,9 @@ pub mod state_machine;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Cursor;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,10 +77,41 @@ pub struct StartedMultiRaft {
     pub raft_rt: tokio::runtime::Runtime,
 }
 
+// Bincode field order and command discriminants are part of this on-disk format.
+const STORAGE_FORMAT: &[u8] = b"pm-raft-owner-v1\n";
+
+fn ensure_storage_format(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let marker = dir.join("pm-storage-format");
+    match fs::read(&marker) {
+        Ok(version) if version == STORAGE_FORMAT => return Ok(()),
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if fs::read_dir(dir)?.next().is_none() {
+                let mut file = File::create_new(marker)?;
+                file.write_all(STORAGE_FORMAT)?;
+                file.sync_all()?;
+                return File::open(dir)?.sync_all();
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "unsupported PM storage format in {}; use a new empty directory",
+            dir.display()
+        ),
+    ))
+}
+
 /// Start `num_shards` independent OpenRaft instances multiplexed over a single Raft RPC port,
 /// running on a dedicated Multi-Raft Tokio runtime isolated from business-path workers.
 /// Initial leadership is balanced evenly across peers (`shard_id % peers.len()`).
 pub fn start_multi_raft(cfg: RaftClusterConfig) -> Result<StartedMultiRaft> {
+    if let Some(dir) = &cfg.data_dir {
+        ensure_storage_format(dir).context("failed to check PM storage format")?;
+    }
     let num_shards = cfg.num_shards.max(1);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     let max_workers = if cfg.rdma_ctx.is_some() {

@@ -180,12 +180,35 @@ impl RangeSet {
         }
     }
 
+    pub fn intersection(&self, other: &RangeSet) -> RangeSet {
+        let mut result = RangeSet::new();
+        let mut left = self.iter().peekable();
+        let mut right = other.iter().peekable();
+        while let (Some(&(l_start, l_end)), Some(&(r_start, r_end))) = (left.peek(), right.peek()) {
+            result.insert_range(l_start.max(r_start), l_end.min(r_end));
+            if l_end <= r_end {
+                left.next();
+            }
+            if r_end <= l_end {
+                right.next();
+            }
+        }
+        result
+    }
+
     pub fn to_vec(&self) -> Vec<(u64, u64)> {
         self.intervals.clone()
     }
+
+    /// Whether `idx` lies inside one of the intervals.
+    #[inline]
+    pub fn contains(&self, idx: u64) -> bool {
+        let pos = self.intervals.partition_point(|&(_, e)| e <= idx);
+        pos < self.intervals.len() && self.intervals[pos].0 <= idx
+    }
 }
 
-/// Session ownership only grows until the whole session is released.
+/// Owner ownership only grows until the whole owner is released.
 /// Keep immutable prefixes shared when a snapshot and apply overlap. The
 /// allocator's general-purpose RangeSet still owns free-list subtraction.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -210,6 +233,12 @@ impl OwnedRanges {
 
     pub fn pages(&self) -> impl Iterator<Item = &RangeSet> {
         self.pages.iter().map(Arc::as_ref)
+    }
+
+    /// Whether `idx` is one of the stripes this owner holds.
+    #[inline]
+    pub fn contains(&self, idx: u64) -> bool {
+        self.pages.iter().any(|page| page.contains(idx))
     }
 
     #[inline]

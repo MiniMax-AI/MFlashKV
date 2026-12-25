@@ -1,6 +1,6 @@
 # Pool Manager（PM）技术方案、最终性能与高可用验证报告
 
-本文档总结 `poolmanager` 最终定型架构与优化方案，以及在两套三节点物理集群（**400GbE ConnectX-7 H200** 与 **25GbE ConnectX-5 Xeon 6348**）上的全 TCP vs 全 RDMA 最终实测性能和高可用验收结果，可直接用于 PR 描述与评审验收。
+本文档保留两套三节点物理集群（**400GbE ConnectX-7 H200** 与 **25GbE ConnectX-5 Xeon 6348**）上的历史性能与高可用数据。文中的全局 `--mode` 和 Fast 分配结果只适用于当时的版本。当前 `BatchAllocExtents` 固定使用 Strong；Fast/Strong 在心跳业务上对比，运行命令见[验证手册](agent-verification-guide.md)。
 
 ---
 
@@ -119,9 +119,11 @@ Leader 先通过 Raft 预留连续资源区间，再在本地完成 Extent 分�
 
 ---
 
-## 5. 生产部署推荐参数
+## 5. 历史部署参数与调优记录
 
-### 5.1 分场景推荐配置
+本节保留产生上述数据时的配置，不是当前分支的部署命令。当前参数见[验证手册的三节点启动模板](agent-verification-guide.md)。
+
+### 5.1 当时的分场景配置
 
 | 部署场景 | 服务端 `pm_server` 关键参数 | 客户端连接串与配置 |
 |---|---|---|

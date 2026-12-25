@@ -11,9 +11,9 @@ fn chunk(group_id: u32, hi_start: u64, hi_end: u64) -> ReservedGroupChunk {
     }
 }
 
-fn item(session: &str, group: u32, count: u32, target: u64) -> ExtentAllocItem {
+fn item(owner: &str, group: u32, count: u32, target: u64) -> ExtentAllocItem {
     ExtentAllocItem {
-        session_id: session.into(),
+        owner_id: owner.into(),
         preferred_group_id: group,
         count,
         ttl_sec: 30,
@@ -21,7 +21,7 @@ fn item(session: &str, group: u32, count: u32, target: u64) -> ExtentAllocItem {
     }
 }
 
-/// Items `(preferred_group_id, count)` for distinct sessions, each grown from zero.
+/// Items `(preferred_group_id, count)` for distinct owners, each grown from zero.
 fn batch(items: &[(u32, u32)]) -> AllocBatch {
     request(
         items
@@ -73,7 +73,7 @@ fn resume_at_first_unallocated_item_after_refill() {
             (start, end, 1000 + start)
         );
         let result = &batch.results[i];
-        assert_eq!(result.session_id, format!("s{i}"));
+        assert_eq!(result.owner_id, format!("s{i}"));
         assert!(result
             .extents
             .iter()
@@ -133,13 +133,13 @@ fn items_the_target_rule_cannot_express_are_refused() {
     );
     assert_eq!(
         invalid_items(&[item("a", 0, 1, 1), item("a", 0, 1, 2)]),
-        Some("items must name distinct sessions")
+        Some("items must name distinct owners")
     );
 }
 
 #[test]
 fn a_request_holds_its_targets_until_it_is_dropped() {
-    let totals = SessionTotals::default();
+    let totals = OwnerTotals::default();
     let mut first = batch(&[(0, 2), (1, 3)]);
     assert_eq!(verdict(claim(&totals, &mut first)), "granted");
 
@@ -155,7 +155,7 @@ fn a_request_holds_its_targets_until_it_is_dropped() {
     assert_eq!(verdict(claim(&totals, &mut still_held)), "in flight");
     drop(still_held);
 
-    // The next grow of a session may extend a target still in flight.
+    // The next grow of an owner may extend a target still in flight.
     let mut next = request(vec![item("s1", 1, 2, 5)]);
     assert_eq!(verdict(claim(&totals, &mut next)), "granted");
     // Skipping a target is left for the replicated state to refuse.

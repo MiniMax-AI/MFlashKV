@@ -3,10 +3,12 @@ package kvcache.pm.v1;
 
 enum OpCode {
   OP_UNSPECIFIED = 0;
-  OP_PING = 1;                   // Heartbeat and config_version reconciliation
-  OP_BATCH_ALLOC_EXTENTS = 2;    // Batch-allocate large extents; one RPC supports multiple sessions and allocation items
-  OP_ATTACH_SESSION = 3;         // After a Mode B failover, the client reports held extents to reattach ownership
-  OP_RELEASE_SESSION = 4;        // Explicitly release all extents held by a session
+  OP_PING = 1;                   // Fast topology heartbeat: local view, no quorum check
+  OP_BATCH_ALLOC_EXTENTS = 2;    // Strong: reply only after the allocations are committed
+  OP_ATTACH_OWNER = 3;           // Strong: reattach extents to an owner
+  OP_RELEASE_OWNER = 4;          // Strong: release all extents held by an owner
+  OP_QUORUM_PING = 5;            // Strong heartbeat: shard 0 leader checks a quorum before replying
+  OP_BATCH_RENEW_OWNERS = 6;     // Strong: renew live owners using their recorded TTL
   OP_CONFIG_PUSH = 100;          // Server -> Client one-way broadcast (frame header wire_id == 0)
 
   // Internal RPC between Raft nodes (dedicated Raft port, reusing the 12B frame header and length-delimited codec with bincode payloads)
@@ -16,7 +18,7 @@ enum OpCode {
 }
 
 message Status {
-  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER, 12 = SESSION_MISMATCH
+  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER, 12 = OWNER_MISMATCH, 13 = QUORUM_UNAVAILABLE
   string message = 2;
   string leader_hint = 3; // Leader service address (host:port) when the status is NOT_LEADER
 }
@@ -30,10 +32,10 @@ message PingReq {
 message PingResp {
   uint64 req_id = 1;                  // Echo the request req_id unchanged
   Status status = 2;
-  uint64 server_config_version = 3;
+  uint64 server_config_version = 3;   // QuorumPing reads shard 0's quorum-confirmed configuration
   int64 server_time_ms = 4;
   uint32 num_shards = 5;              // Number of Multi-Raft shards; 0 or 1 means a single shard
-  repeated string shard_leaders = 6;  // Index s contains the current Leader service address for shard s
+  repeated string shard_leaders = 6;  // Routing hints from the serving node, not quorum-confirmed for other shards
 }
 
 message ExtentDescriptor {
@@ -45,24 +47,24 @@ message ExtentDescriptor {
 }
 
 message ExtentAllocItem {
-  string session_id = 1;
-  uint32 count = 2;              // Number of large extents to add to this session (1..1024)
+  string owner_id = 1;           // Unique allocation owner; not the enclosing conversation ID
+  uint32 count = 2;              // Number of large extents to add to this owner (1..1024)
   uint32 preferred_group_id = 3; // Preferred stripe group for affinity
-  uint64 ttl_sec = 4;            // Idle session lease TTL
-  // Session's total extent count once this item is applied; must equal the server's current
-  // total + count. A session has one writer, so a retry resends the same count and target_total
-  // and is answered with the extents of that grow instead of allocating again.
+  uint64 ttl_sec = 4;            // Owner lease TTL for newly applied growth; 0 uses the default
+  // Owner's total extent count once this item is applied; must equal the server's current
+  // total + count. An owner has one writer; a live owner's last growth can be replayed by
+  // resending the same count and target_total. Replay does not extend the lease.
   uint64 target_total = 5;
 }
 
 message ExtentAllocResult {
-  string session_id = 1;
+  string owner_id = 1;
   repeated ExtentDescriptor extents = 2;
 }
 
 message BatchAllocExtentsReq {
   uint64 req_id = 1;                   // Request ID for debugging and auditing
-  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N); each names a distinct session
+  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N); each names a distinct owner
 }
 
 message BatchAllocExtentsResp {
@@ -71,29 +73,46 @@ message BatchAllocExtentsResp {
   repeated ExtentAllocResult results = 3; // One-to-one correspondence with request items, in the same order
 }
 
-message AttachSessionReq {
+message AttachOwnerReq {
   uint64 req_id = 1;
-  string client_id = 2;
-  string session_id = 3;
+  reserved 2;
+  reserved "client_id";
+  string owner_id = 3;
   uint64 ttl_sec = 4;
   repeated ExtentDescriptor held_extents = 5;
 }
 
-message AttachSessionResp {
+message AttachOwnerResp {
   uint64 req_id = 1;
   Status status = 2;
   uint32 attached_count = 3;
 }
 
-message ReleaseSessionReq {
+message ReleaseOwnerReq {
   uint64 req_id = 1;
-  string session_id = 2;
+  string owner_id = 2;
 }
 
-message ReleaseSessionResp {
+message ReleaseOwnerResp {
   uint64 req_id = 1;
   Status status = 2;
   uint64 released_extents = 3;
+}
+
+message BatchRenewOwnersReq {
+  uint64 req_id = 1;
+  repeated string owner_ids = 2; // The client splits this list by owner shard when necessary
+}
+
+message OwnerRenewResult {
+  string owner_id = 1;
+  bool renewed = 2;             // False for an unknown or expired owner; never recreates it
+}
+
+message BatchRenewOwnersResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  repeated OwnerRenewResult results = 3; // Same order as owner_ids
 }
 
 message ConfigPushEvent {

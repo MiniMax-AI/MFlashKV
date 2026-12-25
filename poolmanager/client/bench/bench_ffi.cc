@@ -80,6 +80,17 @@ static uint64_t now_ns() {
             .count());
 }
 
+// Owner IDs must be unique per process run: an owner left behind by an earlier run has a total
+// this run cannot know, and two nodes must never share an owner. `g_run_tag` folds the caller's
+// --node-id (the node / process label) together with this process's pid and start time, so every
+// run of every node works on its own owners.
+static std::string g_run_tag = "run";
+
+static std::string make_run_tag(const std::string& node_id) {
+    return node_id + "-" + std::to_string(static_cast<long>(getpid())) + "-" +
+           std::to_string(now_ns());
+}
+
 static void write_extent_dump(const std::string& path,
                               const std::vector<ExtentRecord>& records) {
     if (path.empty()) {
@@ -139,32 +150,45 @@ static void write_lat_hist(const std::string& path, const std::vector<uint64_t>&
     std::fclose(fp);
 }
 
-static void print_report(PmClientHandle* cli, const char* mode, const std::string& addr,
-                         uint32_t conns, uint32_t io_workers, uint32_t concurrency,
-                         uint32_t batch_items, uint32_t count_per_item, double elapsed_sec,
-                         uint64_t ok_reqs, uint64_t err_reqs, uint64_t push_events,
-                         std::vector<uint64_t>& lat_ns, OutageTracker& outage) {
+// `report_extents` is false for the heartbeat workloads: they allocate nothing, so only the
+// request rate is real and no Extents/s figure is derived from the allocation parameters.
+static void print_report(PmClientHandle* cli, const char* workload, const char* mode,
+                         const std::string& addr, uint32_t conns, uint32_t io_workers,
+                         uint32_t concurrency, uint32_t batch_items, uint32_t count_per_item,
+                         double elapsed_sec, uint64_t ok_reqs, uint64_t err_reqs,
+                         uint64_t push_events, std::vector<uint64_t>& lat_ns,
+                         OutageTracker& outage, bool report_extents) {
     double qps = elapsed_sec > 0.0 ? static_cast<double>(ok_reqs) / elapsed_sec : 0.0;
-    double extents_per_req = static_cast<double>(batch_items) * static_cast<double>(count_per_item);
-    double ext_rate = qps * extents_per_req;
 
     uint64_t switches = 0, retries = 0;
     pm_client_get_stats(cli, &switches, &retries);
 
     std::printf("\n==================== KVCache PM C-FFI Benchmark ====================\n");
+    std::printf("Workload        : %s\n", workload);
     std::printf("Mode            : %s\n", mode);
     std::printf("Server          : %s\n", addr.c_str());
     std::printf("TCP Conns       : %u  | Tokio I/O Workers : %u\n", conns, io_workers);
-    std::printf("Concurrency     : %u (%s) | BatchItems : %u x %u Extents/Item\n", concurrency,
-                std::strcmp(mode, "sync") == 0 ? "OS threads" : "async in-flight", batch_items,
-                count_per_item);
+    if (report_extents) {
+        std::printf("Concurrency     : %u (%s) | BatchItems : %u x %u Extents/Item\n", concurrency,
+                    std::strcmp(mode, "sync") == 0 ? "OS threads" : "async in-flight", batch_items,
+                    count_per_item);
+    } else {
+        std::printf("Concurrency     : %u (%s)\n", concurrency,
+                    std::strcmp(mode, "sync") == 0 ? "OS threads" : "async in-flight");
+    }
     std::printf("Elapsed         : %.3f s\n", elapsed_sec);
     std::printf("Requests        : %llu OK  |  %llu Errors  |  Push Received: %llu\n",
                 static_cast<unsigned long long>(ok_reqs),
                 static_cast<unsigned long long>(err_reqs),
                 static_cast<unsigned long long>(push_events));
-    std::printf("Throughput      : %.1f req/s (%.2f K QPS) | %.2f M Extents/s\n", qps,
-                qps / 1000.0, ext_rate / 1e6);
+    if (report_extents) {
+        double extents_per_req =
+            static_cast<double>(batch_items) * static_cast<double>(count_per_item);
+        std::printf("Throughput      : %.1f req/s (%.2f K QPS) | %.2f M Extents/s\n", qps,
+                    qps / 1000.0, qps * extents_per_req / 1e6);
+    } else {
+        std::printf("Throughput      : %.1f req/s (%.2f K QPS)\n", qps, qps / 1000.0);
+    }
 
     if (!lat_ns.empty()) {
         std::sort(lat_ns.begin(), lat_ns.end());
@@ -214,18 +238,27 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     std::printf("[smoke]    OK: server_config_version = %llu\n",
                 static_cast<unsigned long long>(srv_ver));
 
+    std::printf("[smoke] 1b. Testing pm_client_quorum_ping (shard 0 leader, quorum-confirmed)...\n");
+    uint64_t quorum_ver = 0;
+    rc = pm_client_quorum_ping(cli, 0x1002ULL, 2000, &quorum_ver);
+    if (rc != PM_OK) {
+        std::fprintf(stderr, "[smoke] FAIL: quorum_ping returned %d\n", rc);
+        return 1;
+    }
+    std::printf("[smoke]    OK: quorum-confirmed server_config_version = %llu\n",
+                static_cast<unsigned long long>(quorum_ver));
+
     std::printf("[smoke] 2. Testing pm_client_batch_alloc_extents (sync, 3 items -> 6 extents)...\n");
-    // A grow starts a session or continues one by its total; it never adopts a session that an
-    // earlier run left on the server. Sessions are therefore named after this process.
-    const std::string run = std::to_string(static_cast<long>(getpid()));
-    const std::string sess_a = "smoke-sess-A-" + run;
-    const std::string sess_b = "smoke-sess-B-" + run;
-    const std::string sess_c = "smoke-sess-C-" + run;
-    // target_total is the session total once the item is applied: 0 + count here.
+    // A grow starts an owner or continues one by its total; it never adopts an owner that an
+    // earlier run left on the server. Owners are therefore named after this node and this run.
+    const std::string owner_a = "smoke-owner-A-" + g_run_tag;
+    const std::string owner_b = "smoke-owner-B-" + g_run_tag;
+    const std::string owner_c = "smoke-owner-C-" + g_run_tag;
+    // target_total is the owner total once the item is applied: 0 + count here.
     PmAllocItem items[3] = {
-        {sess_a.c_str(), 2, 1, 600, 2},
-        {sess_b.c_str(), 1, 2, 600, 1},
-        {sess_c.c_str(), 3, 3, 600, 3},
+        {owner_a.c_str(), 2, 1, 600, 2},
+        {owner_b.c_str(), 1, 2, 600, 1},
+        {owner_c.c_str(), 3, 3, 600, 3},
     };
     PmExtentDesc exts[6]{};
     uint32_t written = 0;
@@ -268,16 +301,16 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     }
     std::printf("[smoke]    OK: retry returned identical 6 extents (replayed by target_total)\n");
 
-    std::printf("[smoke] 3b. Testing a target that does not extend the session...\n");
-    PmAllocItem skipped[1] = {{sess_a.c_str(), 2, 1, 600, 9}};
+    std::printf("[smoke] 3b. Testing a target that does not extend the owner...\n");
+    PmAllocItem skipped[1] = {{owner_a.c_str(), 2, 1, 600, 9}};
     written_retry = 0;
     rc = pm_client_batch_alloc_extents(cli, 0x2005ULL, skipped, 1, 2000, exts_retry, 6,
                                        &written_retry);
-    if (rc != PM_ERR_SESSION_MISMATCH || written_retry != 0) {
-        std::fprintf(stderr, "[smoke] FAIL: expected PM_ERR_SESSION_MISMATCH (-7), got %d\n", rc);
+    if (rc != PM_ERR_OWNER_MISMATCH || written_retry != 0) {
+        std::fprintf(stderr, "[smoke] FAIL: expected PM_ERR_OWNER_MISMATCH (-7), got %d\n", rc);
         return 1;
     }
-    std::printf("[smoke]    OK: rejected with PM_ERR_SESSION_MISMATCH (-7)\n");
+    std::printf("[smoke]    OK: rejected with PM_ERR_OWNER_MISMATCH (-7)\n");
 
     std::printf("[smoke] 4. Testing buffer overflow protection (total=6 > cap=4)...\n");
     rc = pm_client_batch_alloc_extents(cli, 0x2003ULL, items, 3, 2000, exts, 4, &written);
@@ -298,10 +331,10 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     } aw;
 
     PmExtentDesc async_exts[6]{};
-    // A further grow of two sessions: totals go 2 -> 4 and 1 -> 2.
+    // A further grow of two owners: totals go 2 -> 4 and 1 -> 2.
     PmAllocItem grow[2] = {
-        {sess_a.c_str(), 2, 1, 600, 4},
-        {sess_b.c_str(), 1, 2, 600, 2},
+        {owner_a.c_str(), 2, 1, 600, 4},
+        {owner_b.c_str(), 1, 2, 600, 2},
     };
     rc = pm_client_batch_alloc_extents_async(
         cli, 0x3004ULL, grow, 2, 2000, async_exts, 6,
@@ -335,24 +368,50 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     std::printf("[smoke]    OK: async callback echoed req_id=0x%llx total_written=%u\n",
                 static_cast<unsigned long long>(aw.echoed_req_id), aw.written);
 
-    std::printf("[smoke] 6. Testing pm_client_release_session & pm_client_attach_session...\n");
+    std::printf("[smoke] 6. Testing pm_client_release_owner & pm_client_attach_owner...\n");
     uint64_t released = 0;
-    rc = pm_client_release_session(cli, 0x4005ULL, sess_c.c_str(), 2000, &released);
+    rc = pm_client_release_owner(cli, 0x4005ULL, owner_c.c_str(), 2000, &released);
     if (rc != PM_OK || released != 3) {
-        std::fprintf(stderr, "[smoke] FAIL: release_session rc=%d released=%llu (expected 3)\n", rc,
+        std::fprintf(stderr, "[smoke] FAIL: release_owner rc=%d released=%llu (expected 3)\n", rc,
                      static_cast<unsigned long long>(released));
         return 1;
     }
     uint32_t attached = 0;
-    rc = pm_client_attach_session(cli, 0x4006ULL, sess_c.c_str(), 600, &exts[3], 2, 2000,
-                                  &attached);
+    rc = pm_client_attach_owner(cli, 0x4006ULL, owner_c.c_str(), 600, &exts[3], 2, 2000,
+                                &attached);
     if (rc != PM_OK || attached != 2) {
-        std::fprintf(stderr, "[smoke] FAIL: attach_session rc=%d attached=%u (expected 2)\n", rc,
+        std::fprintf(stderr, "[smoke] FAIL: attach_owner rc=%d attached=%u (expected 2)\n", rc,
                      attached);
         return 1;
     }
     std::printf("[smoke]    OK: released=%llu extents, re-attached=%u extents\n",
                 static_cast<unsigned long long>(released), attached);
+
+    // Batch renewal of two live owners plus one owner this run never created. Results answer
+    // the input positions: 1, 1, 0. The unknown owner must stay unknown, so a second renewal
+    // of it still reports 0 instead of renewing an owner the first call would have created.
+    const std::string owner_missing = "smoke-owner-missing-" + g_run_tag;
+    const char* renew_ids[3] = {owner_a.c_str(), owner_b.c_str(), owner_missing.c_str()};
+    uint8_t renewed[3] = {9, 9, 9};
+    rc = pm_client_batch_renew_owners(cli, 0x4007ULL, renew_ids, 3, 2000, renewed);
+    if (rc != PM_OK || renewed[0] != 1 || renewed[1] != 1 || renewed[2] != 0) {
+        std::fprintf(stderr,
+                     "[smoke] FAIL: batch_renew_owners rc=%d renewed=%u,%u,%u (expected 1,1,0)\n",
+                     rc, static_cast<unsigned>(renewed[0]), static_cast<unsigned>(renewed[1]),
+                     static_cast<unsigned>(renewed[2]));
+        return 1;
+    }
+    const char* missing_ids[1] = {owner_missing.c_str()};
+    uint8_t missing_renewed[1] = {9};
+    rc = pm_client_batch_renew_owners(cli, 0x4008ULL, missing_ids, 1, 2000, missing_renewed);
+    if (rc != PM_OK || missing_renewed[0] != 0) {
+        std::fprintf(stderr,
+                     "[smoke] FAIL: unknown owner renewed (rc=%d renewed=%u); renew must never "
+                     "create it\n",
+                     rc, static_cast<unsigned>(missing_renewed[0]));
+        return 1;
+    }
+    std::printf("[smoke]    OK: renewed 2 live owners; unknown owner stayed unknown (0, 0)\n");
 
     if (wait_push_ms > 0) {
         std::printf("[smoke] 7. Waiting %u ms to verify Server Push callback...\n", wait_push_ms);
@@ -373,23 +432,25 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     return 0;
 }
 
-// Sessions start with no extents, so the first target of every item is its count. Each process
-// works on its own sessions: one left behind by an earlier run has a total this run cannot know.
-static void build_thread_items(uint32_t owner_id, uint32_t batch_items, uint32_t count_per_item,
-                               std::vector<std::string>& sids, std::vector<PmAllocItem>& items) {
-    sids.resize(batch_items);
+// Owners start with no extents, so the first target of every item is its count. Every thread of
+// every node and every run works on its own owners: one left behind by an earlier run has a
+// total this run cannot know.
+static void build_thread_items(uint32_t thread_idx, uint32_t batch_items, uint32_t count_per_item,
+                               std::vector<std::string>& owner_ids,
+                               std::vector<PmAllocItem>& items) {
+    owner_ids.resize(batch_items);
     items.resize(batch_items);
-    const std::string prefix =
-        "sess-" + std::to_string(static_cast<long>(getpid())) + "-" + std::to_string(owner_id) + "-";
+    const std::string prefix = "owner-" + g_run_tag + "-" + std::to_string(thread_idx) + "-";
     for (uint32_t b = 0; b < batch_items; ++b) {
-        sids[b] = prefix + std::to_string(b);
+        owner_ids[b] = prefix + std::to_string(b);
     }
     for (uint32_t b = 0; b < batch_items; ++b) {
-        items[b] = PmAllocItem{sids[b].c_str(), count_per_item, owner_id + b, 600, count_per_item};
+        items[b] = PmAllocItem{owner_ids[b].c_str(), count_per_item, thread_idx + b, 600,
+                               count_per_item};
     }
 }
 
-// Only a granted grow moves a session's total. A failed call is resent with the same
+// Only a granted grow moves an owner's total. A failed call is resent with the same
 // target, which the server answers with the extents of that grow instead of allocating.
 static void advance_targets(std::vector<PmAllocItem>& items, uint32_t count_per_item) {
     for (auto& it : items) {
@@ -397,19 +458,85 @@ static void advance_targets(std::vector<PmAllocItem>& items, uint32_t count_per_
     }
 }
 
-static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_t conns,
-                           uint32_t io_workers, uint32_t threads, uint32_t batch_items,
-                           uint32_t count_per_item, uint32_t warmup_sec, uint32_t duration_sec,
-                           uint32_t timeout_ms, PushStats& push_stats,
-                           const std::string& dump_path, const std::string& hist_path) {
-    const uint32_t cap = std::max<uint32_t>(batch_items * count_per_item, 1);
-    const bool dump_enabled = !dump_path.empty();
+// One benchmarked request of one thread. `run()` issues exactly one RPC and returns its PM
+// status; the runner below owns warmup, timing, latency sampling and statistics for every
+// workload, so an alloc run and a heartbeat run are measured the same way.
+struct AllocThreadOp {
+    PmClientHandle* cli = nullptr;
+    uint32_t batch_items = 1;
+    uint32_t count_per_item = 1;
+    uint32_t timeout_ms = 2000;
+    bool dump_enabled = false;
+    std::vector<std::string> owner_ids;
+    std::vector<PmAllocItem> items;
+    std::vector<PmExtentDesc> buf;
+    std::vector<ExtentRecord> exts;
+    uint32_t written = 0;
 
-    // The warmup and the measurement grow the same sessions, so the targets carry over.
-    std::vector<std::vector<std::string>> thread_sids(threads);
-    std::vector<std::vector<PmAllocItem>> thread_items(threads);
+    int32_t run() {
+        return pm_client_batch_alloc_extents(cli, 0, items.data(), batch_items, timeout_ms,
+                                             buf.data(), static_cast<uint32_t>(buf.size()),
+                                             &written);
+    }
+
+    void finish(int32_t rc) {
+        if (rc == PM_OK) {
+            // Warmup and measurement grow the same owners, so a granted grow always moves the
+            // target forward; a failed call is resent unchanged and replayed by the server.
+            advance_targets(items, count_per_item);
+            if (dump_enabled) {
+                for (uint32_t k = 0; k < written; ++k) {
+                    exts.push_back(ExtentRecord{buf[k].stripe_group_id, buf[k].base_stripe_idx,
+                                                buf[k].generation});
+                }
+            }
+        }
+    }
+
+    void append_extents(std::vector<ExtentRecord>& out) const {
+        out.insert(out.end(), exts.begin(), exts.end());
+    }
+};
+
+struct HeartbeatFastOp {
+    PmClientHandle* cli = nullptr;
+    uint32_t timeout_ms = 2000;
+
+    int32_t run() {
+        uint64_t ver = 0;
+        return pm_client_ping(cli, 0, timeout_ms, &ver);
+    }
+
+    void finish(int32_t) {}
+    void append_extents(std::vector<ExtentRecord>&) const {}
+};
+
+struct HeartbeatStrongOp {
+    PmClientHandle* cli = nullptr;
+    uint32_t timeout_ms = 2000;
+
+    int32_t run() {
+        uint64_t ver = 0;
+        return pm_client_quorum_ping(cli, 0, timeout_ms, &ver);
+    }
+
+    void finish(int32_t) {}
+    void append_extents(std::vector<ExtentRecord>&) const {}
+};
+
+// Synchronous multi-threaded runner shared by every workload: identical warmup, timing,
+// per-request latency sampling, histogram dump and statistics.
+template <typename MakeOp>
+static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_t conns,
+                           uint32_t io_workers, uint32_t threads, uint32_t warmup_sec,
+                           uint32_t duration_sec, PushStats& push_stats,
+                           const std::string& dump_path, const std::string& hist_path,
+                           const char* workload, bool report_extents, uint32_t batch_items,
+                           uint32_t count_per_item, MakeOp make_op) {
+    std::vector<decltype(make_op(0u))> ops;
+    ops.reserve(threads);
     for (uint32_t t = 0; t < threads; ++t) {
-        build_thread_items(t, batch_items, count_per_item, thread_sids[t], thread_items[t]);
+        ops.push_back(make_op(t));
     }
 
     if (warmup_sec > 0) {
@@ -417,14 +544,8 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
         std::vector<std::thread> wthreads;
         for (uint32_t t = 0; t < threads; ++t) {
             wthreads.emplace_back([&, t]() {
-                auto& items = thread_items[t];
-                std::vector<PmExtentDesc> buf(cap);
-                uint32_t wr = 0;
                 while (warm_run.load(std::memory_order_relaxed)) {
-                    if (pm_client_batch_alloc_extents(cli, 0, items.data(), batch_items, timeout_ms,
-                                                      buf.data(), cap, &wr) == PM_OK) {
-                        advance_targets(items, count_per_item);
-                    }
+                    ops[t].finish(ops[t].run());
                 }
             });
         }
@@ -440,7 +561,6 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
     std::atomic<uint64_t> total_ok{0};
     std::atomic<uint64_t> total_err{0};
     std::vector<std::vector<uint64_t>> thread_lats(threads);
-    std::vector<std::vector<ExtentRecord>> thread_exts(threads);
 
     uint64_t t_start = now_ns();
     OutageTracker outage;
@@ -449,31 +569,20 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
     std::vector<std::thread> workers;
     for (uint32_t t = 0; t < threads; ++t) {
         workers.emplace_back([&, t]() {
-            auto& items = thread_items[t];
-            std::vector<PmExtentDesc> buf(cap);
             auto& lats = thread_lats[t];
-            auto& exts_out = thread_exts[t];
             lats.reserve(500000);
             uint64_t ok = 0;
             uint64_t err = 0;
-            uint32_t wr = 0;
 
             while (running.load(std::memory_order_relaxed)) {
                 uint64_t s = now_ns();
-                int32_t rc = pm_client_batch_alloc_extents(cli, 0, items.data(), batch_items,
-                                                           timeout_ms, buf.data(), cap, &wr);
+                int32_t rc = ops[t].run();
                 uint64_t e = now_ns();
+                ops[t].finish(rc);
                 if (rc == PM_OK) {
                     ++ok;
                     lats.push_back(e - s);
                     outage.record_ok(e);
-                    advance_targets(items, count_per_item);
-                    if (dump_enabled) {
-                        for (uint32_t k = 0; k < wr; ++k) {
-                            exts_out.push_back(ExtentRecord{
-                                buf[k].stripe_group_id, buf[k].base_stripe_idx, buf[k].generation});
-                        }
-                    }
                 } else {
                     ++err;
                 }
@@ -501,16 +610,65 @@ static void run_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_
     }
 
     write_lat_hist(hist_path, merged);
-    print_report(cli, "sync", addr, conns, io_workers, threads, batch_items, count_per_item,
-                 elapsed_sec, total_ok.load(), total_err.load(), push_stats.push_count.load(),
-                 merged, outage);
+    print_report(cli, workload, "sync", addr, conns, io_workers, threads, batch_items,
+                 count_per_item, elapsed_sec, total_ok.load(), total_err.load(),
+                 push_stats.push_count.load(), merged, outage, report_extents);
 
-    if (dump_enabled) {
+    if (!dump_path.empty()) {
         std::vector<ExtentRecord> all_exts;
-        for (const auto& v : thread_exts) {
-            all_exts.insert(all_exts.end(), v.begin(), v.end());
+        for (const auto& op : ops) {
+            op.append_extents(all_exts);
         }
         write_extent_dump(dump_path, all_exts);
+    }
+}
+
+static void run_alloc_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_t conns,
+                                 uint32_t io_workers, uint32_t threads, uint32_t batch_items,
+                                 uint32_t count_per_item, uint32_t warmup_sec,
+                                 uint32_t duration_sec, uint32_t timeout_ms,
+                                 PushStats& push_stats, const std::string& dump_path,
+                                 const std::string& hist_path) {
+    const uint32_t cap = std::max<uint32_t>(batch_items * count_per_item, 1);
+    run_sync_bench(cli, addr, conns, io_workers, threads, warmup_sec, duration_sec, push_stats,
+                   dump_path, hist_path, "alloc", true, batch_items, count_per_item,
+                   [&](uint32_t t) {
+                       AllocThreadOp op;
+                       op.cli = cli;
+                       op.batch_items = batch_items;
+                       op.count_per_item = count_per_item;
+                       op.timeout_ms = timeout_ms;
+                       op.dump_enabled = !dump_path.empty();
+                       build_thread_items(t, batch_items, count_per_item, op.owner_ids, op.items);
+                       op.buf.resize(cap);
+                       return op;
+                   });
+}
+
+static void run_heartbeat_sync_bench(PmClientHandle* cli, const std::string& addr, uint32_t conns,
+                                     uint32_t io_workers, uint32_t threads, uint32_t warmup_sec,
+                                     uint32_t duration_sec, uint32_t timeout_ms,
+                                     PushStats& push_stats, const std::string& hist_path,
+                                     bool strong) {
+    // Heartbeats allocate nothing, so no Extents/s figure is reported for them.
+    if (strong) {
+        run_sync_bench(cli, addr, conns, io_workers, threads, warmup_sec, duration_sec, push_stats,
+                       "", hist_path, "heartbeat-strong (pm_client_quorum_ping)", false, 0, 0,
+                       [&](uint32_t) {
+                           HeartbeatStrongOp op;
+                           op.cli = cli;
+                           op.timeout_ms = timeout_ms;
+                           return op;
+                       });
+    } else {
+        run_sync_bench(cli, addr, conns, io_workers, threads, warmup_sec, duration_sec, push_stats,
+                       "", hist_path, "heartbeat-fast (pm_client_ping)", false, 0, 0,
+                       [&](uint32_t) {
+                           HeartbeatFastOp op;
+                           op.cli = cli;
+                           op.timeout_ms = timeout_ms;
+                           return op;
+                       });
     }
 }
 
@@ -536,7 +694,7 @@ struct AsyncBenchCtrl {
 struct AsyncSlot {
     AsyncBenchCtrl* ctrl = nullptr;
     uint32_t slot_id = 0;
-    std::vector<std::string> sids;
+    std::vector<std::string> owner_ids;
     std::vector<PmAllocItem> items;
     std::vector<PmExtentDesc> buf;
     uint64_t req_start_ns = 0;
@@ -559,19 +717,25 @@ static void on_async_slot_done(void* cb_ctx, uint64_t /*req_id*/, int32_t status
     bool in_window = (ctrl->target_qps > 0)
                          ? (slot->req_start_ns >= m_start && slot->req_start_ns < m_stop)
                          : (slot->req_start_ns >= m_start && end_ns <= m_stop);
+    // A granted grow moves the owner's total even during warmup: the next request of this slot
+    // must target the new total, or the server keeps replaying the same growth and the warmup
+    // measures replays instead of allocations. Only the statistics are windowed.
+    if (status == PM_OK) {
+        advance_targets(slot->items, ctrl->count_per_item);
+        if (ctrl->dump_enabled) {
+            for (uint32_t k = 0; k < written; ++k) {
+                slot->exts.push_back(ExtentRecord{slot->buf[k].stripe_group_id,
+                                                  slot->buf[k].base_stripe_idx,
+                                                  slot->buf[k].generation});
+            }
+        }
+    }
+
     if (in_window) {
         if (status == PM_OK) {
             ++slot->ok;
             slot->lats.push_back(end_ns >= slot->req_start_ns ? (end_ns - slot->req_start_ns) : 0);
             ctrl->outage.record_ok(end_ns);
-            advance_targets(slot->items, ctrl->count_per_item);
-            if (ctrl->dump_enabled) {
-                for (uint32_t k = 0; k < written; ++k) {
-                    slot->exts.push_back(ExtentRecord{slot->buf[k].stripe_group_id,
-                                                      slot->buf[k].base_stripe_idx,
-                                                      slot->buf[k].generation});
-                }
-            }
         } else {
             ++slot->err;
         }
@@ -640,7 +804,7 @@ static void run_async_bench(PmClientHandle* cli, const std::string& addr, uint32
     for (uint32_t i = 0; i < inflight_target; ++i) {
         slots[i].ctrl = &ctrl;
         slots[i].slot_id = i;
-        build_thread_items(i, batch_items, count_per_item, slots[i].sids, slots[i].items);
+        build_thread_items(i, batch_items, count_per_item, slots[i].owner_ids, slots[i].items);
         slots[i].buf.resize(cap);
         slots[i].lats.reserve(target_qps > 0 ? 16384 : 250000);
     }
@@ -746,9 +910,9 @@ static void run_async_bench(PmClientHandle* cli, const std::string& addr, uint32
     }
 
     write_lat_hist(hist_path, merged);
-    print_report(cli, target_qps > 0 ? "async-paced" : "async", addr, conns, io_workers,
+    print_report(cli, "alloc", target_qps > 0 ? "async-paced" : "async", addr, conns, io_workers,
                  inflight_target, batch_items, count_per_item, static_cast<double>(duration_sec),
-                 total_ok, total_err, push_stats.push_count.load(), merged, ctrl.outage);
+                 total_ok, total_err, push_stats.push_count.load(), merged, ctrl.outage, true);
     if (target_qps > 0 && ctrl.pacer_stalls.load() > 0) {
         std::printf("PacerStalls     : %llu (increase --inflight if non-zero)\n",
                     static_cast<unsigned long long>(ctrl.pacer_stalls.load()));
@@ -771,13 +935,20 @@ static void usage(const char* prog) {
         "  --node-id NAME        Client node ID (default: bench-<pid>)\n"
         "  --smoke               Run functional smoke tests instead of benchmark\n"
         "  --wait-push-ms MS     In --smoke mode, wait MS to verify Server Push (default: 0)\n"
-        "  --mode sync|async     Benchmark mode: sync OS threads or async pipelined (default: async)\n"
+        "  --workload W          alloc | heartbeat-fast | heartbeat-strong (default: alloc)\n"
+        "                        heartbeat-fast   = pm_client_ping (local view, no quorum round trip)\n"
+        "                        heartbeat-strong = pm_client_quorum_ping (shard 0 leader, quorum-confirmed)\n"
+        "                        Both heartbeat workloads run on the synchronous multi-threaded\n"
+        "                        runner (default --mode sync), report QPS only, and reject\n"
+        "                        --dump-extents, --target-qps, --inflight, --batch-items, --count.\n"
+        "  --mode sync|async     Client concurrency mode: sync OS threads or async pipelined\n"
+        "                        (default: async for --workload alloc, sync for the heartbeats)\n"
         "  --conns N             Connections per host inside PmClient (default: 1)\n"
         "  --io-workers N        Tokio I/O threads inside PmClient (default: 2)\n"
         "  --threads N           OS threads in --mode sync (default: 32)\n"
         "  --inflight N          Concurrent in-flight requests / slot pool in --mode async (default: 256)\n"
         "  --target-qps N        Open-loop target QPS per process in --mode async (0 = unthrottled)\n"
-        "  --batch-items B       Sessions/items per batch RPC (default: 1)\n"
+        "  --batch-items B       Owners/items per batch RPC (default: 1)\n"
         "  --count N             Extents requested per item (default: 1)\n"
         "  --warmup-sec S        Warmup duration in seconds (default: 1)\n"
         "  --duration-sec S      Measurement duration in seconds (default: 5)\n"
@@ -792,9 +963,16 @@ int main(int argc, char** argv) {
     std::string addr = "127.0.0.1:9527";
     std::string node_id = "bench-" + std::to_string(static_cast<long>(getpid()));
     std::string mode = "async";
+    std::string workload = "alloc";
     std::string dump_path;
     std::string hist_path;
     bool smoke = false;
+    bool mode_given = false;
+    bool dump_given = false;
+    bool target_qps_given = false;
+    bool inflight_given = false;
+    bool batch_items_given = false;
+    bool count_given = false;
     uint32_t wait_push_ms = 0;
     uint32_t conns = 1;
     uint32_t io_workers = 2;
@@ -820,8 +998,11 @@ int main(int argc, char** argv) {
             addr = argv[++i];
         } else if (a == "--node-id" && i + 1 < argc) {
             node_id = argv[++i];
+        } else if (a == "--workload" && i + 1 < argc) {
+            workload = argv[++i];
         } else if (a == "--dump-extents" && i + 1 < argc) {
             dump_path = argv[++i];
+            dump_given = true;
         } else if (a == "--dump-hist" && i + 1 < argc) {
             hist_path = argv[++i];
         } else if (a == "--smoke") {
@@ -830,6 +1011,7 @@ int main(int argc, char** argv) {
             wait_push_ms = next_u32();
         } else if (a == "--mode" && i + 1 < argc) {
             mode = argv[++i];
+            mode_given = true;
         } else if (a == "--conns") {
             conns = next_u32();
         } else if (a == "--io-workers") {
@@ -838,12 +1020,16 @@ int main(int argc, char** argv) {
             threads = next_u32();
         } else if (a == "--inflight") {
             inflight = next_u32();
+            inflight_given = true;
         } else if (a == "--target-qps" && i + 1 < argc) {
             target_qps = std::stoull(argv[++i]);
+            target_qps_given = true;
         } else if (a == "--batch-items") {
             batch_items = std::max<uint32_t>(1, next_u32());
+            batch_items_given = true;
         } else if (a == "--count") {
             count_per_item = next_u32();
+            count_given = true;
         } else if (a == "--warmup-sec") {
             warmup_sec = next_u32();
         } else if (a == "--duration-sec") {
@@ -860,6 +1046,52 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool heartbeat = (workload == "heartbeat-fast" || workload == "heartbeat-strong");
+    if (workload != "alloc" && !heartbeat) {
+        std::fprintf(stderr,
+                     "Invalid --workload '%s' (expected alloc, heartbeat-fast or heartbeat-strong)\n",
+                     workload.c_str());
+        usage(argv[0]);
+        return 1;
+    }
+    if (heartbeat) {
+        // Heartbeats run closed-loop on the synchronous multi-threaded runner; an explicit
+        // --mode async is rejected instead of being silently downgraded.
+        if (mode_given && mode != "sync") {
+            std::fprintf(stderr, "--workload %s requires --mode sync (got --mode %s)\n",
+                         workload.c_str(), mode.c_str());
+            usage(argv[0]);
+            return 1;
+        }
+        mode = "sync";
+        // Parameters that only shape allocation or open-loop pacing have no meaning here, and
+        // deriving a throughput figure from them would be fiction.
+        const char* rejected = nullptr;
+        if (dump_given) {
+            rejected = "--dump-extents";
+        } else if (target_qps_given) {
+            rejected = "--target-qps";
+        } else if (inflight_given) {
+            rejected = "--inflight";
+        } else if (batch_items_given) {
+            rejected = "--batch-items";
+        } else if (count_given) {
+            rejected = "--count";
+        }
+        if (rejected != nullptr) {
+            std::fprintf(stderr,
+                         "%s does not apply to --workload %s: heartbeats allocate no extents and "
+                         "run closed-loop on OS threads\n",
+                         rejected, workload.c_str());
+            usage(argv[0]);
+            return 1;
+        }
+    }
+
+    // Owner IDs carry the node label and this run's identity, so no two nodes and no two runs
+    // ever contend for the same owner.
+    g_run_tag = make_run_tag(node_id);
+
     PushStats push_stats;
     PmClientHandle* cli = nullptr;
     int32_t rc = pm_client_create(addr.c_str(), node_id.c_str(), conns, io_workers, 2000,
@@ -872,9 +1104,14 @@ int main(int argc, char** argv) {
     int exit_code = 0;
     if (smoke) {
         exit_code = run_smoke_test(cli, push_stats, wait_push_ms);
+    } else if (heartbeat) {
+        run_heartbeat_sync_bench(cli, addr, conns, io_workers, threads, warmup_sec, duration_sec,
+                                 timeout_ms, push_stats, hist_path,
+                                 workload == "heartbeat-strong");
     } else if (mode == "sync") {
-        run_sync_bench(cli, addr, conns, io_workers, threads, batch_items, count_per_item,
-                       warmup_sec, duration_sec, timeout_ms, push_stats, dump_path, hist_path);
+        run_alloc_sync_bench(cli, addr, conns, io_workers, threads, batch_items, count_per_item,
+                             warmup_sec, duration_sec, timeout_ms, push_stats, dump_path,
+                             hist_path);
     } else if (mode == "async") {
         run_async_bench(cli, addr, conns, io_workers, inflight, batch_items, count_per_item,
                         warmup_sec, duration_sec, timeout_ms, target_qps, push_stats, dump_path,

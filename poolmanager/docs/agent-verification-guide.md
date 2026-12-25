@@ -26,7 +26,7 @@ ALLOW_IPTABLES="yes|no"        # 是否允许在 NODE1 的 DATA_IFACE 上临时�
 
 ### 0.2 强制安全红线（不可违背）
 1. **绝不阻断管理面 SSH 流量**：HA-2 注入 `iptables` 时，必须严格限定 `-i $DATA_IFACE` / `-o $DATA_IFACE` 且仅限 `--dport 19527:19528` / `--sport 19527:19528`，严禁操作管理面网卡（如 `bond0`）或 22 端口。
-2. **所有远程脚本必须带 `trap cleanup EXIT`**：无论中途成功还是异常退出，自动删除 `iptables` 规则、清理 `pm_server` / `bench_ffi` 进程，并在结束前复检输出 `CLEAN`。
+2. **所有远程脚本必须带 `trap cleanup EXIT`**：只撤销本次添加的规则，只停止本次启动且已核对可执行文件路径的 PID，只清理本次创建的目录。不得按进程名或 `/tmp` 通配符清理。
 3. **不污染仓库工作区**：临时测试数据、WAL 目录、extent 导出文件一律放远程 `/tmp/pm_verify_*`，不得在 git 仓库中遗留构建产物或日志。
 4. **Rust 代码修改规范（若验证期间需修 bug）**：所有 Rust 文件的 `use` 语句必须按三段空行分组：① `std` 标准库，② 第三方外部 crate，③ 本仓库 crate/模块（`crate::` / `pm_proto::`）。
 
@@ -84,12 +84,12 @@ cp target/release/pm_server /tmp/pm_server
 g++ -O3 -std=c++17 -pthread -I client/include client/bench/bench_ffi.cc \
   target/release/libkvcache_pm.a -libverbs -ldl -lm -o /tmp/bench_ffi
 
-# 2) ABI 符号洁净校验（必须严格仅输出 8 个 pm_client_* 符号）
+# 2) ABI 符号洁净校验（必须严格仅输出 10 个 pm_client_* 符号）
 nm -D --defined-only target/release/libkvcache_pm.so | awk '$2=="T" {print $3}'
 ```
 
-**预期 8 个导出符号**：
-`pm_client_attach_session`、`pm_client_batch_alloc_extents`、`pm_client_batch_alloc_extents_async`、`pm_client_create`、`pm_client_destroy`、`pm_client_get_stats`、`pm_client_ping`、`pm_client_release_session`。
+**预期 10 个导出符号**：
+`pm_client_attach_owner`、`pm_client_batch_alloc_extents`、`pm_client_batch_alloc_extents_async`、`pm_client_batch_renew_owners`、`pm_client_create`、`pm_client_destroy`、`pm_client_get_stats`、`pm_client_ping`、`pm_client_quorum_ping`、`pm_client_release_owner`。
 
 将 `/tmp/pm_server` 与 `/tmp/bench_ffi` 分发至三台机器，并用 `sha256sum` 校验三机二进制完全一致。
 
@@ -109,7 +109,7 @@ RDMA_ADDRS="rdma://${TCP_ADDRS}?dev=${RDMA_DEV}&gid=${RDMA_GID_IDX}&poll_us=50"
 # 在 3 台机器分别启动（替换 node-id=1/2/3 与本机 DATA_IP）：
 nohup taskset -c 0-31 /tmp/pm_server \
   --node-id 1 --listen 0.0.0.0:19527 --raft-listen ${NODE1_DATA}:19528 \
-  --peers "$PEERS" --raft-shards 16 --stripe-groups 16 --mode strong \
+  --peers "$PEERS" --raft-shards 16 --stripe-groups 16 \
   --raft-transport rdma --client-transport rdma \
   --rdma-dev "${RDMA_DEV}" --rdma-gid-idx "${RDMA_GID_IDX}" \
   --rdma-poll-us 50 --rdma-reactors 6 \
@@ -128,7 +128,7 @@ nohup taskset -c 0-31 /tmp/pm_server \
 启动集群时附加 `--push-interval-ms 200`，在 `NODE2` / `NODE3` 执行：
 
 ```bash
-# 1) TCP 冒烟（ping + 跨分片批量分配 + 按 target_total 幂等重试 + 缓冲区溢出保护 + 异步回调 + release/attach）
+# 1) TCP 冒烟（两种心跳、跨分片分配、幂等、缓冲区、异步回调及 Owner 生命周期）
 /tmp/bench_ffi --addr "$TCP_ADDRS" --node-id smoke-tcp --smoke
 
 # 2) RDMA 冒烟（连同一端口 :19527）
@@ -146,18 +146,25 @@ wait
 
 ### Level 2：性能基准回归（约 5 分钟）
 
-对比 **全 TCP**（`--raft-transport tcp --client-transport tcp` + `$TCP_ADDRS`）与 **全 RDMA**（`--raft-transport rdma --client-transport rdma --rdma-reactors 6` + `$RDMA_ADDRS`）。
+对比全 TCP 与全 RDMA 时，仅改变服务端传输和客户端地址；不要同时改变并发、绑核或 WAL 配置。
 
-模式名称统一为 **Strong / Quorum Commit**（多数派提交归属后响应，`--mode strong`）和 **Fast / Async Commit**（本地分配后立即响应并异步提交归属，`--mode fast`）；`--mode a` 与 `--mode b` 仅作为兼容别名保留。
+**心跳 Fast/Strong 对比**：同一套集群、同一客户端节点和连接数下，分别调用本地 `Ping` 和经过分片 0 多数派确认的 `QuorumPing`，不重启集群。以下示例用单线程测延迟，使用相同的多线程数可测吞吐。指标为 QPS、P50/P99、Errors；历史 Fast 分配基线不适用于心跳。
 
-| 编号 | 场景 | 服务端配置 | 客户端命令（客户端绑 `32-111` 核） | 参考达标基线（25GbE ConnectX-5） |
-|---|---|---|---|---|
-| **P1** | Fast 单线程延迟 | `--mode fast` | 单进程 `--mode sync --conns 1 --io-workers 1 --threads 1 --batch-items 1 --count 1 --duration-sec 3` | TCP P50 ≤ 45 µs；**RDMA P50 ≤ 22 µs** |
-| **P2** | Fast 极限吞吐 | `--mode fast` | 3 机 × 8 进程（共 24 进程），`--mode async --conns 1 --io-workers 4 --inflight 64 --batch-items 1 --count 64 --duration-sec 4` | **全 RDMA ≥ 180 M Ext/s（~3 M QPS）** |
-| **P3** | Strong + In-Memory 单线程延迟 | `--mode strong`（无 `--data-dir`） | 同 P1 | TCP P50 ≤ 115 µs；**RDMA P50 ≤ 98 µs** |
-| **P4** | Strong + In-Memory 低延迟甜点 | `--mode strong` | 2 机（`.15+.16`）× 8 进程（共 16 进程），`--mode async --conns 1 --inflight 8 --batch-items 1 --count 16 --duration-sec 4` | TCP ≥ 5.5 M Ext/s；**全 RDMA ≥ 8.5 M Ext/s，P50 ≤ 220 µs** |
-| **P5** | Strong + In-Memory 峰值 QPS | `--mode strong` | 3 机 × 8 进程（共 24 进程），`--mode async --inflight 128 --batch-items 1 --count 1 --duration-sec 4` | **全 TCP ≥ 2.0 M QPS；全 RDMA ≥ 2.0 M QPS** |
-| **P6** | Strong + Persistent WAL 峰值 | `--mode strong --data-dir /tmp/pm_wal --wal-sync data` | 同 P5 | **0 Errors**，全 TCP ≥ 1.2 M QPS / 全 RDMA ≥ 1.0 M QPS |
+```bash
+for workload in heartbeat-fast heartbeat-strong; do
+  taskset -c 32-111 /tmp/bench_ffi --addr "$TCP_ADDRS" --node-id "$workload" \
+    --workload "$workload" --mode sync --conns 1 --io-workers 1 --threads 1 --duration-sec 3
+done
+```
+
+**分配写入性能**：`--workload alloc` 固定使用 Strong。分开记录无 WAL 和持久 WAL 结果，报告 QPS、Extents/s、P50/P99、Errors。
+
+| 编号 | 场景 | 服务端配置 | `bench_ffi --workload alloc` 参数（客户端绑 `32-111` 核） |
+|---|---|---|---|
+| **P3** | 内存单线程延迟 | 无 `--data-dir` | `--mode sync --conns 1 --io-workers 1 --threads 1 --batch-items 1 --count 1 --duration-sec 3` |
+| **P4** | 内存低延迟吞吐 | 无 `--data-dir` | 2 机 × 8 进程，`--mode async --inflight 8 --batch-items 1 --count 16 --duration-sec 4` |
+| **P5** | 内存峰值 QPS | 无 `--data-dir` | 3 机 × 8 进程，`--mode async --inflight 128 --batch-items 1 --count 1 --duration-sec 4` |
+| **P6** | 持久 WAL 峰值 | `--data-dir /tmp/pm_wal --wal-sync data` | 同 P5 |
 
 ---
 
@@ -182,11 +189,11 @@ assert total > 0 and dups == 0 and len(groups) == 16
 
 | 用例 | 操作步骤 | 必须满足的 PASS 条件 |
 |---|---|---|
-| **HA-1 滚动 `kill -9`** | 启动异步压测（28 s，`inflight=64, 1×2, timeout=4000ms`），每隔 ~4.2 s 依次对 node 1→2→3→1→2→3 执行 `pkill -9 -x pm_server`，1.4 s 后带原 `--data-dir` 重启 | `Errors == 0`，`duplicates == 0`，`groups == 16`，最终 3 节点 `s0_term` 与 `sessions` 一致 |
-| **HA-2 网络分区与防脑裂** | 需 `ALLOW_IPTABLES=yes`：在 `NODE1` 对 `$DATA_IFACE` 双向 `DROP` TCP `19527:19528`；① 用 `--addr 127.0.0.1:19527 --timeout-ms 400` 探测孤立的 `NODE1`；② 检查 `NODE2+NODE3` Leader 总数；③ 解除规则并等压测结束 | ① 孤立少数派 **`0 OK`**；② 多数派覆盖 **`16/16`** 分片；③ 业务压测 **`0 Errors`**（依赖客户端 800 ms 黑洞重试）、**`0 duplicates`**；④ 愈合后 `NODE1` 追齐 |
-| **HA-3 2/3 多数派丢失** | Phase 1 分配落盘 → 同时 `kill -9` node 1 和 node 2 → 探测孤立 node 3 → 拉起 node 2（恢复 2/3）→ Phase 2 分配落盘 → 拉起 node 1 | ① 孤立 node 3 **`0 OK`**；② Phase 2 **`0 Errors`**；③ `Phase1 ∪ Phase2` **`0 duplicates`** |
+| **HA-1 滚动 `kill -9`** | 启动异步压测（28 s，`inflight=64, 1×2, timeout=4000ms`），每隔 ~4.2 s 按 node 1→2→3→1→2→3 停止本次启动的 PM PID，1.4 s 后带原 `--data-dir` 重启 | `Errors == 0`，`duplicates == 0`，`groups == 16`，最终 3 节点 `s0_term` 与 `owners` 一致 |
+| **HA-2 网络分区与防脑裂** | 需 `ALLOW_IPTABLES=yes`：在 `NODE1` 对 `$DATA_IFACE` 双向 `DROP` TCP `19527:19528`；① 用 `--workload alloc --addr 127.0.0.1:19527 --timeout-ms 400` 探测孤立的 `NODE1`；② 检查 `NODE2+NODE3` Leader 总数；③ 解除规则并等压测结束 | ① 孤立少数派的分配 **`0 OK`**；② 多数派覆盖 **`16/16`** 分片；③ 业务压测 **`0 Errors`**（依赖客户端 800 ms 黑洞重试）、**`0 duplicates`**；④ 愈合后 `NODE1` 追齐 |
+| **HA-3 2/3 多数派丢失** | Phase 1 分配落盘 → 停止本次启动的 node 1、node 2 PM → 直连孤立 node 3，测试两种心跳与同一分配的重放 → 拉起 node 2（恢复 2/3）→ Phase 2 分配落盘 → 拉起 node 1 | ① Fast 心跳成功，Strong 心跳与分配重放不返回成功；② Phase 2 **`0 Errors`**；③ `Phase1 ∪ Phase2` **`0 duplicates`** |
 | **HA-4 全集群断电重启** | 开启 `--snapshot-logs 200 --reserve-chunk 4096`，Phase 1 分配 → 同时 `kill -9` 全部 3 机 → 检查 16 份 `snapshot.bin / vote.bin / wal-*.log` → 同时拉起 3 机 → Phase 2 分配 | 日志可见 `[pm_wal]` 与 `[pm_sm] restored snapshot`；Phase 2 **`0 Errors`**；`Phase1 ∪ Phase2` **`0 duplicates`** |
-| **HA-5 跨切主状态一致性** | 分配 `sess-alpha`（4 ext，`req_id=0xCAFE0001`）与 `sess-ttl`（2 ext，`ttl_sec=2`）→ 查 `sess-alpha` 所在分片 `G` 的当前 Leader 并精准 `kill -9` → 在新主验证 | ① 同 `req_id` 返回完全一致的 4 ext；② `release("sess-alpha") == 4`；③ `attach(2)` + `release == 2`；④ 等待 `5.5 s`（`ttl 2s + 1×TTL 宽限期 2s + scan 0.5s`）后 `release("sess-ttl") == 0` |
+| **HA-5 跨切主状态一致性** | 分配 `owner-alpha`（4 ext，`target_total=4`）与 `owner-ttl`（2 ext，`ttl_sec=2`）→ 停止 `owner-alpha` 所在分片的 Leader → 在新主验证 | ① 相同 `count`、`target_total` 的重试返回完全一致的 4 ext，即使 `req_id` 不同；② `ReleaseOwner("owner-alpha")` 归还 4 个；③ `AttachOwner(2)` 后再次释放归还 2 个；④ 等待租约扫描回收 `owner-ttl` 后，释放返回 0 |
 | **HA-6 RDMA 快照与切主** | `--raft-transport rdma --client-transport rdma --rdma-reactors 6 --snapshot-logs 100`，客户端走 `$RDMA_ADDRS`；滚动 `kill -9` 三机并在重启 node 1 前清空其 WAL 目录强制触发多 chunk RDMA `InstallSnapshot` | `Errors == 0`，`duplicates == 0`，node 1 磁盘生成 **16 份 `snapshot.bin`**，3 机状态完全一致 |
 
 ---
@@ -194,7 +201,7 @@ assert total > 0 and dups == 0 and len(groups) == 16
 ## 4. Agent 常见坑位与排障清单
 
 1. **WAL 刷盘与选举超时冲突**：16 分片高并发 `fdatasync` 期间若用过激的 `--election-timeout-ms 100-200` 易因磁盘刷盘抖动误切主，验证与生产请统一使用 **`--heartbeat-ms 50 --election-timeout-ms 150-300`**。
-2. **`attach_session` 分片归属**：Multi-Raft 下 Extent 归属于 `shard_for_session(session_id, 16)`，验证 `attach_session` 时必须重新挂载到同一分片对应的 session（如同一 `session_id`）。
+2. **`AttachOwner` 分片归属**：Multi-Raft 下 Extent 归属于 `shard_for_owner(owner_id, 16)`，重挂载必须在同一分片，且不能接管其他 Owner 仍持有的 Extent。
 3. **RDMA Reactor 核配比**：服务端 `--rdma-reactors` 建议设 `4~6`（默认 `6`），避免与 Tokio `--workers` 和 Raft 线程在有限物理核上过度争抢。
 4. **客户端与服务端 RDMA GID 匹配**：若 `show_gids` 存在多个 RoCEv2 GID，显式传 `--rdma-gid-idx <N>` 与 `rdma://...?gid=<N>` 最稳妥；不传时自动匹配绑定 IPv4 的 RoCEv2 GID。
 5. **macOS 沙箱限制**：若 Agent 在 macOS 沙箱中执行 `ssh`/`scp`，需申请网络权限（如 `BypassSandbox: true`），而本地 `cargo test --offline` 保持沙箱内运行即可。
@@ -203,28 +210,11 @@ assert total > 0 and dups == 0 and len(groups) == 16
 
 ## 5. 收尾清理与验收汇报模板
 
-所有验证结束后，Agent **必须**执行以下清理与复检，确认三机均为 `CLEAN`：
+从启动时就记录本次运行的独立目录、每个进程的 PID 和可执行文件路径。所有验证结束后必须复检三台机器：
 
-```bash
-# 1) 解除 NODE1 测试防火墙规则（若执行过 HA-2）
-ssh root@$NODE1_MGMT "
-  iptables -D INPUT  -i $DATA_IFACE -p tcp --dport 19527:19528 -j DROP 2>/dev/null || true
-  iptables -D OUTPUT -o $DATA_IFACE -p tcp --dport 19527:19528 -j DROP 2>/dev/null || true
-  iptables -D INPUT  -i $DATA_IFACE -p tcp --sport 19527:19528 -j DROP 2>/dev/null || true
-  iptables -D OUTPUT -o $DATA_IFACE -p tcp --sport 19527:19528 -j DROP 2>/dev/null || true
-"
-
-# 2) 停进程并清理临时文件
-for ip in $NODE1_MGMT $NODE2_MGMT $NODE3_MGMT; do
-  ssh root@$ip "pkill -9 -x pm_server 2>/dev/null || true; pkill -9 -x bench_ffi 2>/dev/null || true; rm -rf /tmp/pm_* /tmp/ha* /tmp/e2e_* /tmp/rx_*"
-done
-
-# 3) 双重复检
-for ip in $NODE1_MGMT $NODE2_MGMT $NODE3_MGMT; do
-  echo -n "$ip procs: "; ssh root@$ip "pgrep -a 'pm_server|bench_ffi' || echo CLEAN"
-done
-echo -n "$NODE1_MGMT iptables: "; ssh root@$NODE1_MGMT "iptables -S | grep 1952 || echo CLEAN"
-```
+1. 如果执行过 HA-2，仅撤销以本次运行标识添加的规则并确认规则已消失；保留其他规则。
+2. 逐个核对已记录 PID 的可执行文件是否仍属于本次运行，停止并等待退出。只在进程退出后清理本次目录。
+3. 确认本次 PID、监听端口和规则均已清理，再记为 `CLEAN`。同机运行的其他 PM 不影响此次清理判定。
 
 向用户汇报时，请按如下精简结构输出：
 1. **构建与单测结果**：本地/远程单测通过数、编译警告数、`libkvcache_pm.so` 导出符号数。

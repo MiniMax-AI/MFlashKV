@@ -28,6 +28,21 @@ g++ -O3 -std=c++17 -pthread -I client/include client/bench/bench_ffi.cc \
 - `build/bench_ffi`：静态链接 `libkvcache_pm.a` 的单文件 C++17 压测客户端（跨机器拷贝即跑，无需配 `LD_LIBRARY_PATH`）
 - `build/bench_ffi_shared`：动态链接版本的 C++17 压测客户端
 
+## 业务接口与性能测试
+
+`BatchAllocExtents` 固定等待多数派提交，按 `owner_id` 隔离归属和租约。分配性能测试仍使用默认 `--workload alloc`。
+
+在同一个 PM 上比较两种心跳，以相同的线程数、连接数和传输分别运行：
+
+```bash
+build/bench_ffi --addr "$PM_ADDR" --node-id hb-fast --workload heartbeat-fast --mode sync --threads 1
+build/bench_ffi --addr "$PM_ADDR" --node-id hb-strong --workload heartbeat-strong --mode sync --threads 1
+```
+
+Fast 心跳读取服务节点的本地拓扑；Strong 心跳由分片 0 Leader 确认多数派后回复。两条路径均不分配、不续租，比较 QPS 和延迟，不使用 Extents/s。服务端没有全局 Fast/Strong 模式开关。
+
+协议演进从当前 [pm.proto](proto/pm.proto) 起算：新增字段使用未使用的字段号；接收端必须能处理旧消息未携带该字段的情况。删除字段时用 `reserved` 保留原号和原名，不复用也不改变现有字段的线类型。此次改动后，请同时重建服务端和 C 客户端，并使用新的空 `--data-dir`；服务端会拒绝打开没有当前格式标记的旧数据目录，不会改写旧 WAL。
+
 ## RDMA 同步延迟与吞吐测试
 
 [pm-rdma](rdma/) 提供 RC 和 UD 传输，包含 [Rust verbs 后端](rdma/src/verbs.rs)、[C 后端](rdma/csrc/)及[硬件测试](rdma/tests/rdma_ibverbs.rs)。客户端和服务端直接依赖 pm-rdma。两种后端复用 [pm-proto](proto/) 的帧大小限制和缓冲区。

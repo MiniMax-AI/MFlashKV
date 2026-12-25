@@ -48,7 +48,7 @@ flowchart TD
     GPU <-->|"Batched KVCache queries / reads / writes (direct)"| Stor
 ```
 
-* **Pool Manager**: connects to both the GPU pool and the storage pool, maintains the real-time cluster topology, session-scoped resource lifecycles, and KVCache space allocation and reclamation. It receives storage-node registrations and heartbeats, and pushes the latest view to the GPU pool whenever the state changes.
+* **Pool Manager**: connects to both the GPU pool and the storage pool, maintaining the current topology and each Owner's extents, lease, and reclamation. A 2P2D conversation has four independent Owners (`P0`, `P1`, `D0`, `D1`). Each Owner preallocates in batches and consumes locally. The conversation ID is not an allocation key. PM receives storage-node registrations and heartbeats and pushes topology changes to the GPU pool.
 * **GPU Pool (KVCache Client)**: interacts with Pool Manager through **client-initiated Pull** (fetching configuration, allocating or releasing space, and heartbeat reconciliation) and **server-initiated Push** (receiving topology and public-prefix updates). The data plane performs batched KVCache queries, reads, and writes directly against the storage pool, with zero PM RPCs throughout the data path.
 * **Storage Pool**: stores massive volumes of historical KV data. Its only interactions with Pool Manager are **registration and periodic heartbeat reports** for membership discovery and fault eviction. On the data plane, it directly serves batched requests from the GPU pool.
 

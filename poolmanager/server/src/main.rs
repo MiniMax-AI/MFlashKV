@@ -27,13 +27,14 @@ use tokio::{net::TcpListener, runtime::Handle, sync::mpsc::error::TrySendError};
 use alloc::{PaddedAtomic, TermAllocState};
 use pm_proto::{
     proto::{
-        AttachSessionReq, AttachSessionResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
-        ConfigPushEvent, ExtentAllocItem, ExtentAllocResult, ExtentDescriptor, OpCode, PingReq,
-        PingResp, ReleaseSessionReq, ReleaseSessionResp, Status,
+        AttachOwnerReq, AttachOwnerResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
+        BatchRenewOwnersReq, BatchRenewOwnersResp, ConfigPushEvent, ExtentAllocItem,
+        ExtentAllocResult, ExtentDescriptor, OpCode, OwnerRenewResult, PingReq, PingResp,
+        ReleaseOwnerReq, ReleaseOwnerResp, Status,
     },
     transport::{
-        encode_empty_frame, encode_proto_frame, shard_for_session, FLAG_ERR, STATUS_NOT_LEADER,
-        STATUS_OK, STATUS_RETRY_LATER, STATUS_SESSION_MISMATCH,
+        encode_empty_frame, encode_proto_frame, shard_for_owner, FLAG_ERR, STATUS_NOT_LEADER,
+        STATUS_OK, STATUS_OWNER_MISMATCH, STATUS_QUORUM_UNAVAILABLE, STATUS_RETRY_LATER,
     },
 };
 use pm_rdma::{PmRdmaContext, RdmaConfig, RdmaUdReactorPool, TransportKind};
@@ -47,21 +48,13 @@ use raft::{
     start_multi_raft,
     state_machine::{
         classify_grows, AllocReplay, Claim, Claims, CompactExtent, LastAlloc, PmCommand,
-        PmResponse, SessionTotals, SmSharedView,
+        PmResponse, OwnerTotals, SmSharedView,
     },
     PmNode, PmRaft, RaftClusterConfig,
 };
 use server::{serve_async, BroadcastHub, ClientSink, DispatchOutcome};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AllocMode {
-    /// Mode A (default): wait for Raft quorum commit of `CommitAllocs` before replying.
-    Strong,
-    /// Mode B: reply immediately after local lock-free allocation; commit ownership asynchronously.
-    Fast,
-}
-
-// Only for externally visible timestamps and replicated session leases.
+// Only for externally visible timestamps and replicated owner leases.
 // Local timeouts and leadership grace must use Instant instead.
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -99,7 +92,7 @@ fn to_global_group_id(local_group_id: u32, shard_id: usize, num_shards: usize) -
 
 #[inline]
 fn expand_last_alloc(
-    session_id: String,
+    owner_id: String,
     item: &LastAlloc,
     shard_id: usize,
     num_shards: usize,
@@ -130,7 +123,7 @@ fn expand_last_alloc(
         }
     }
     ExtentAllocResult {
-        session_id,
+        owner_id,
         extents,
     }
 }
@@ -138,7 +131,7 @@ fn expand_last_alloc(
 /// Expand a replayed request in item order; the descriptors equal the first response.
 #[inline]
 fn expand_replay(
-    session_ids: &[String],
+    owner_ids: &[String],
     replay: &AllocReplay,
     shard_id: usize,
     num_shards: usize,
@@ -146,8 +139,8 @@ fn expand_replay(
     let items = replay.as_slice();
     let mut results = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        let sid = session_ids.get(i).cloned().unwrap_or_default();
-        results.push(expand_last_alloc(sid, item, shard_id, num_shards));
+        let owner_id = owner_ids.get(i).cloned().unwrap_or_default();
+        results.push(expand_last_alloc(owner_id, item, shard_id, num_shards));
     }
     results
 }
@@ -155,9 +148,10 @@ fn expand_replay(
 /// Reserve every item's target before the pool is touched. `Ok(true)`: a target may
 /// already be applied, so the replicated state must decide. `Err`: an identical
 /// request is in flight. Either way the request keeps no grant.
-fn claim(totals: &SessionTotals, batch: &mut AllocBatch) -> Result<bool, BatchCommitError> {
+fn claim(totals: &OwnerTotals, batch: &mut AllocBatch) -> Result<bool, BatchCommitError> {
+    let now_ms = now_unix_ms();
     for item in batch.remaining.as_slice() {
-        match totals.claim(&item.session_id, item.count as u64, item.target_total) {
+        match totals.claim(&item.owner_id, item.count as u64, item.target_total, now_ms) {
             Claim::Granted(grant) => batch.claims.push(grant),
             Claim::InFlight => {
                 batch.claims.release_all();
@@ -194,6 +188,23 @@ fn alloc_frame(
     )
 }
 
+/// A fan-out client addresses one shard per request: every owner it names must
+/// route to the same shard, so one request can never reach another shard's owners.
+const CROSS_SHARD_MSG: &str = "all owners of one request must belong to the same shard";
+
+fn request_shard<'a>(num_shards: usize, owners: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let mut shard = None;
+    for owner_id in owners {
+        let sid = shard_for_owner(owner_id, num_shards);
+        match shard {
+            None => shard = Some(sid),
+            Some(first) if first != sid => return None,
+            Some(_) => {}
+        }
+    }
+    Some(shard.unwrap_or(0))
+}
+
 /// One item never spans more than this, so a single request cannot hold an
 /// unbounded run of a group.
 const MAX_EXTENTS_PER_ITEM: u32 = 1024;
@@ -209,9 +220,9 @@ fn invalid_items(items: &[ExtentAllocItem]) -> Option<&'static str> {
         }
         if items[..i]
             .iter()
-            .any(|seen| seen.session_id == item.session_id)
+            .any(|seen| seen.owner_id == item.owner_id)
         {
-            return Some("items must name distinct sessions");
+            return Some("items must name distinct owners");
         }
     }
     None
@@ -280,14 +291,14 @@ impl AllocBatch {
             self.total += count;
             let grow = LastAlloc::from_ranges(local_gid, &ranges, gen_start);
             self.results.push(expand_pending_item(
-                item.session_id.clone(),
+                item.owner_id.clone(),
                 global_gid,
                 &ranges,
                 gen_start,
             ));
 
             self.pending.push(PendingAllocItem {
-                session_id: item.session_id,
+                owner_id: item.owner_id,
                 group_id: local_gid,
                 range_start: grow.range_start,
                 range_end: grow.range_end,
@@ -303,7 +314,7 @@ impl AllocBatch {
 
 #[inline]
 fn expand_pending_item(
-    session_id: String,
+    owner_id: String,
     global_gid: u32,
     ranges: &[(u64, u64)],
     gen_start: u64,
@@ -324,7 +335,7 @@ fn expand_pending_item(
         }
     }
     ExtentAllocResult {
-        session_id,
+        owner_id,
         extents,
     }
 }
@@ -334,7 +345,6 @@ struct ShardRuntime {
     node_id: u64,
     shard_id: usize,
     num_shards: usize,
-    mode: AllocMode,
     reserve_chunk: u64,
     raft: PmRaft,
     shared: Arc<SmSharedView>,
@@ -431,6 +441,16 @@ impl ShardRuntime {
                 Vec::new(),
             ));
         }
+        // Never leave the request thread for a term this node no longer leads.
+        if current_leader_term_if_self(&self.raft, self.node_id) != Some(alloc_state.term) {
+            return DispatchOutcome::Immediate(alloc_frame(
+                wire_id,
+                op,
+                req_id,
+                err_status(STATUS_NOT_LEADER, "not leader for shard", self.leader_hint()),
+                Vec::new(),
+            ));
+        }
 
         let mut batch = AllocBatch::new(
             wire_id,
@@ -450,10 +470,8 @@ impl ShardRuntime {
         if !check_state && self.fill_ready(&mut batch, &alloc_state, rt).is_none() {
             match self.batcher.try_slot() {
                 Ok(slot) => {
-                    return match self.submit_alloc(batch, slot, sink, rt) {
-                        Some(frame) => DispatchOutcome::Immediate(frame),
-                        None => DispatchOutcome::Dispatched,
-                    }
+                    self.submit_alloc(batch, slot, sink, rt);
+                    return DispatchOutcome::Dispatched;
                 }
                 Err(TrySendError::Closed(())) => {
                     return DispatchOutcome::Immediate(self.alloc_error(
@@ -478,45 +496,86 @@ impl ShardRuntime {
         )))
     }
 
-    /// Answer a request whose targets may already be applied. `Some(frame)`: every
-    /// item replays to the extents of its grow, or one of them is refused. `None`:
+    /// This shard must still lead the term its allocator state was armed for.
+    fn check_term(&self, state: &Arc<TermAllocState>) -> Result<(), BatchCommitError> {
+        if Arc::ptr_eq(&self.term_alloc.load(), state)
+            && current_leader_term_if_self(&self.raft, self.node_id) == Some(state.term)
+        {
+            Ok(())
+        } else {
+            Err(BatchCommitError::NotLeader(self.leader_hint()))
+        }
+    }
+
+    /// A read barrier that could not confirm a majority never answers from local state.
+    fn barrier_error(&self, msg: String) -> BatchCommitError {
+        if current_leader_term_if_self(&self.raft, self.node_id).is_none() {
+            BatchCommitError::NotLeader(self.leader_hint())
+        } else {
+            BatchCommitError::QuorumUnavailable(msg)
+        }
+    }
+
+    /// Answer a request whose targets may already be applied. `Ok(Some(frame))`: every
+    /// item replays to the extents of its grow, or one of them is refused. `Ok(None)`:
     /// every item is new, so the request continues as if it had just arrived.
-    fn replayed(&self, batch: &AllocBatch) -> Option<Bytes> {
-        let state = self.shared.state.read().unwrap();
+    ///
+    /// The replicated state is read only behind a Raft linearizable barrier and between
+    /// two term checks, so a leader that lost its term never answers from what it
+    /// applied before, and a request whose owner has expired is never replayed.
+    async fn replayed(
+        &self,
+        batch: &AllocBatch,
+        term_state: &Arc<TermAllocState>,
+    ) -> Result<Option<Bytes>, BatchCommitError> {
+        self.check_term(term_state)?;
+        self.raft
+            .ensure_linearizable()
+            .await
+            .map_err(|e| self.barrier_error(e.to_string()))?;
+        let now_ms = now_unix_ms();
         let items = batch.remaining.as_slice();
-        let grows = items.iter().map(|item| {
-            (
-                item.session_id.as_str(),
-                state.session(&item.session_id),
-                item.count as u64,
-                item.target_total,
+        let classified = {
+            let state = self.shared.state.read().unwrap();
+            classify_grows(
+                now_ms,
+                items.iter().map(|item| {
+                    (
+                        item.owner_id.as_str(),
+                        state.owner(&item.owner_id),
+                        item.count as u64,
+                        item.target_total,
+                    )
+                }),
             )
-        });
-        match classify_grows(grows) {
-            Ok(None) => None,
+        };
+        // Leadership may have moved while the barrier ran.
+        self.check_term(term_state)?;
+        match classified {
+            Ok(None) => Ok(None),
             Ok(Some(records)) => {
-                let sids: SmallVec<[String; 1]> =
-                    items.iter().map(|it| it.session_id.clone()).collect();
+                let owner_ids: SmallVec<[String; 1]> =
+                    items.iter().map(|it| it.owner_id.clone()).collect();
                 let results = expand_replay(
-                    &sids,
+                    &owner_ids,
                     &AllocReplay::from(records),
                     self.shard_id,
                     self.num_shards,
                 );
-                Some(alloc_frame(
+                Ok(Some(alloc_frame(
                     batch.wire_id,
                     batch.op,
                     batch.req_id,
                     ok_status(),
                     results,
-                ))
+                )))
             }
-            Err(mismatch) => Some(self.alloc_error(
+            Err(mismatch) => Ok(Some(self.alloc_error(
                 batch.wire_id,
                 batch.op,
                 batch.req_id,
-                BatchCommitError::SessionMismatch(mismatch),
-            )),
+                BatchCommitError::OwnerMismatch(mismatch),
+            ))),
         }
     }
 
@@ -532,8 +591,12 @@ impl ShardRuntime {
     ) -> Option<Bytes> {
         if check_state {
             batch.claims.release_all();
-            if let Some(frame) = self.replayed(&batch) {
-                return Some(frame);
+            match self.replayed(&batch, &state).await {
+                Ok(Some(frame)) => return Some(frame),
+                Ok(None) => {}
+                Err(err) => {
+                    return Some(self.alloc_error(batch.wire_id, batch.op, batch.req_id, err))
+                }
             }
             // Raft holds none of it: take the grants again before drawing.
             match claim(&self.shared.totals, &mut batch) {
@@ -543,7 +606,7 @@ impl ShardRuntime {
                         batch.wire_id,
                         batch.op,
                         batch.req_id,
-                        BatchCommitError::RetryLater("session total changed".into()),
+                        BatchCommitError::RetryLater("owner total changed".into()),
                     ));
                 }
                 Err(err) => {
@@ -552,7 +615,10 @@ impl ShardRuntime {
             }
         }
         match self.wait_for_slot(&mut batch, &state, &rt).await {
-            Ok(slot) => self.submit_alloc(batch, slot, &sink, &rt),
+            Ok(slot) => {
+                self.submit_alloc(batch, slot, &sink, &rt);
+                None
+            }
             Err(err) => Some(self.alloc_error(batch.wire_id, batch.op, batch.req_id, err)),
         }
     }
@@ -581,19 +647,10 @@ impl ShardRuntime {
         state: &Arc<TermAllocState>,
         rt: &Handle,
     ) -> Result<CommitSlot<'a>, BatchCommitError> {
-        let check_term = || {
-            if Arc::ptr_eq(&self.term_alloc.load(), state)
-                && current_leader_term_if_self(&self.raft, self.node_id) == Some(state.term)
-            {
-                Ok(())
-            } else {
-                Err(BatchCommitError::NotLeader(self.leader_hint()))
-            }
-        };
         loop {
             // A background refill may already have finished while we waited for
             // the connection permit. A full batch has no remaining items.
-            check_term()?;
+            self.check_term(state)?;
             let Some(gid) = self.fill_ready(batch, state, rt) else {
                 break;
             };
@@ -605,7 +662,7 @@ impl ShardRuntime {
             }
         }
         let slot = self.batcher.slot().await?;
-        check_term()?;
+        self.check_term(state)?;
         Ok(slot)
     }
 
@@ -615,16 +672,19 @@ impl ShardRuntime {
             BatchCommitError::RetryLater(msg) => {
                 err_status(STATUS_RETRY_LATER, msg, self.leader_hint())
             }
-            // The session no longer holds what this request was built on, so
+            BatchCommitError::QuorumUnavailable(msg) => {
+                err_status(STATUS_QUORUM_UNAVAILABLE, msg, self.leader_hint())
+            }
+            // The owner no longer holds what this request was built on, so
             // retrying the same request cannot help.
-            BatchCommitError::SessionMismatch(mismatch) => {
-                err_status(STATUS_SESSION_MISMATCH, mismatch.to_string(), None)
+            BatchCommitError::OwnerMismatch(mismatch) => {
+                err_status(STATUS_OWNER_MISMATCH, mismatch.to_string(), None)
             }
         };
         alloc_frame(wire_id, op, req_id, status, Vec::new())
     }
 
-    /// Failure of a control write. Such a request grows no session, so a
+    /// Failure of a control write. Such a request grows no owner, so a
     /// mismatch cannot happen and is reported like any other failure.
     fn write_error(&self, err: BatchCommitError) -> Option<Status> {
         match err {
@@ -633,13 +693,16 @@ impl ShardRuntime {
         }
     }
 
+    /// Submit a request whose items are all drawn. Nothing is answered here: the
+    /// reply leaves through the commit callback, once Raft has answered for this
+    /// request.
     fn submit_alloc(
         self: &Arc<Self>,
         batch: AllocBatch,
         slot: CommitSlot<'_>,
         sink: &ClientSink,
         rt_handle: &Handle,
-    ) -> Option<Bytes> {
+    ) {
         let AllocBatch {
             wire_id,
             op,
@@ -662,8 +725,8 @@ impl ShardRuntime {
 
         if self.audit_every > 0 && (nth % self.audit_every == 0) {
             println!(
-                "[audit] shard={} req_id=0x{:016x} op=BATCH_ALLOC_EXTENTS mode={:?} items={} total_extents={}",
-                self.shard_id, req_id, self.mode, num_items, batch_total_extents
+                "[audit] shard={} req_id=0x{:016x} op=BATCH_ALLOC_EXTENTS items={} total_extents={}",
+                self.shard_id, req_id, num_items, batch_total_extents
             );
         }
 
@@ -680,63 +743,54 @@ impl ShardRuntime {
             status: ok_status(),
             results,
         };
-        match self.mode {
-            AllocMode::Fast => {
-                slot.submit(commit_entry, None);
-                Some(encode_proto_frame(wire_id, op, 0, &resp))
-            }
-            AllocMode::Strong => {
-                let ok_frame = encode_proto_frame(wire_id, op, 0, &resp);
-                let saved_sids: SmallVec<[String; 1]> =
-                    resp.results.into_iter().map(|r| r.session_id).collect();
+        let ok_frame = encode_proto_frame(wire_id, op, 0, &resp);
+        let saved_owners: SmallVec<[String; 1]> =
+            resp.results.into_iter().map(|r| r.owner_id).collect();
 
-                let sink_c = sink.clone();
-                let rt_c = rt_handle.clone();
-                let sh_c = self.clone();
+        let sink_c = sink.clone();
+        let rt_c = rt_handle.clone();
+        let sh_c = self.clone();
 
+        #[cfg(feature = "otel")]
+        let submitted = std::time::Instant::now();
+        slot.submit(
+            commit_entry,
+            Box::new(move |res| {
                 #[cfg(feature = "otel")]
-                let submitted = std::time::Instant::now();
-                slot.submit(
-                    commit_entry,
-                    Some(Box::new(move |res| {
-                        #[cfg(feature = "otel")]
-                        let ready = std::time::Instant::now();
-                        let frame = match res {
-                            Ok(None) => ok_frame,
-                            // Raft already holds this request: return the extents of its grow.
-                            Ok(Some(replay)) => alloc_frame(
-                                wire_id,
-                                op,
-                                req_id,
-                                ok_status(),
-                                expand_replay(&saved_sids, &replay, sh_c.shard_id, sh_c.num_shards),
-                            ),
-                            Err(err) => sh_c.alloc_error(wire_id, op, req_id, err),
-                        };
-                        sink_c.send_reply(frame, &rt_c);
-                        #[cfg(feature = "otel")]
-                        otel::record(
-                            "pm.server.alloc",
-                            sh_c.shard_id,
-                            num_items,
-                            start,
-                            &[("submitted", submitted), ("ready", ready)],
-                        );
-                    })),
+                let ready = std::time::Instant::now();
+                let frame = match res {
+                    Ok(None) => ok_frame,
+                    // Raft already holds this request: return the extents of its grow.
+                    Ok(Some(replay)) => alloc_frame(
+                        wire_id,
+                        op,
+                        req_id,
+                        ok_status(),
+                        expand_replay(&saved_owners, &replay, sh_c.shard_id, sh_c.num_shards),
+                    ),
+                    Err(err) => sh_c.alloc_error(wire_id, op, req_id, err),
+                };
+                sink_c.send_reply(frame, &rt_c);
+                #[cfg(feature = "otel")]
+                otel::record(
+                    "pm.server.alloc",
+                    sh_c.shard_id,
+                    num_items,
+                    start,
+                    &[("submitted", submitted), ("ready", ready)],
                 );
-                None
-            }
-        }
+            }),
+        );
     }
 
-    async fn handle_attach_session(
+    async fn handle_attach_owner(
         self: &Arc<Self>,
         wire_id: u64,
         op: u16,
-        req: AttachSessionReq,
+        req: AttachOwnerReq,
     ) -> Bytes {
         if current_leader_term_if_self(&self.raft, self.node_id).is_none() {
-            let resp = AttachSessionResp {
+            let resp = AttachOwnerResp {
                 req_id: req.req_id,
                 status: err_status(STATUS_NOT_LEADER, "not leader", self.leader_hint()),
                 attached_count: 0,
@@ -750,7 +804,7 @@ impl ShardRuntime {
                 e.stripe_group_id
             } else {
                 if (e.stripe_group_id as usize) % self.num_shards != self.shard_id {
-                    let resp = AttachSessionResp {
+                    let resp = AttachOwnerResp {
                         req_id: req.req_id,
                         status: err_status(-1, "extent does not belong to target shard", None),
                         attached_count: 0,
@@ -768,10 +822,8 @@ impl ShardRuntime {
             });
         }
 
-        let cmd = PmCommand::AttachSession {
-            client_id: req.client_id,
-            req_id: req.req_id,
-            session_id: req.session_id,
+        let cmd = PmCommand::AttachOwner {
+            owner_id: req.owner_id,
             ttl_ms: req.ttl_sec.saturating_mul(1000),
             now_ms: now_unix_ms(),
             extents,
@@ -786,18 +838,22 @@ impl ShardRuntime {
                 PmResponse::Attached {
                     attached_count,
                     rejected: false,
-                } => AttachSessionResp {
+                } => AttachOwnerResp {
                     req_id: req.req_id,
                     status: ok_status(),
                     attached_count,
                 },
-                _ => AttachSessionResp {
+                _ => AttachOwnerResp {
                     req_id: req.req_id,
-                    status: err_status(-1, "extent out of reserved bounds", None),
+                    status: err_status(
+                        -1,
+                        "extent not attachable: held by another owner, still in the live reservation, or out of bounds",
+                        None,
+                    ),
                     attached_count: 0,
                 },
             },
-            Err(e) => AttachSessionResp {
+            Err(e) => AttachOwnerResp {
                 req_id: req.req_id,
                 status: self.write_error(map_raft_write_err(e, &hint_fn)),
                 attached_count: 0,
@@ -806,14 +862,14 @@ impl ShardRuntime {
         encode_proto_frame(wire_id, op, 0, &resp)
     }
 
-    async fn handle_release_session(
+    async fn handle_release_owner(
         self: &Arc<Self>,
         wire_id: u64,
         op: u16,
-        req: ReleaseSessionReq,
+        req: ReleaseOwnerReq,
     ) -> Bytes {
         if current_leader_term_if_self(&self.raft, self.node_id).is_none() {
-            let resp = ReleaseSessionResp {
+            let resp = ReleaseOwnerResp {
                 req_id: req.req_id,
                 status: err_status(STATUS_NOT_LEADER, "not leader", self.leader_hint()),
                 released_extents: 0,
@@ -821,8 +877,8 @@ impl ShardRuntime {
             return encode_proto_frame(wire_id, op, 0, &resp);
         }
 
-        let cmd = PmCommand::ReleaseSession {
-            session_id: req.session_id,
+        let cmd = PmCommand::ReleaseOwner {
+            owner_id: req.owner_id,
             now_ms: now_unix_ms(),
             force: true,
         };
@@ -837,16 +893,69 @@ impl ShardRuntime {
                     PmResponse::Released(n) => n,
                     _ => 0,
                 };
-                ReleaseSessionResp {
+                ReleaseOwnerResp {
                     req_id: req.req_id,
                     status: ok_status(),
                     released_extents,
                 }
             }
-            Err(e) => ReleaseSessionResp {
+            Err(e) => ReleaseOwnerResp {
                 req_id: req.req_id,
                 status: self.write_error(map_raft_write_err(e, &hint_fn)),
                 released_extents: 0,
+            },
+        };
+        encode_proto_frame(wire_id, op, 0, &resp)
+    }
+
+    /// Extend the lease of every owner the request names, in request order. Only an
+    /// owner that exists and still holds a live lease is extended, by its own TTL.
+    async fn handle_batch_renew_owners(
+        self: &Arc<Self>,
+        wire_id: u64,
+        op: u16,
+        req: BatchRenewOwnersReq,
+    ) -> Bytes {
+        if current_leader_term_if_self(&self.raft, self.node_id).is_none() {
+            let resp = BatchRenewOwnersResp {
+                req_id: req.req_id,
+                status: err_status(STATUS_NOT_LEADER, "not leader", self.leader_hint()),
+                results: Vec::new(),
+            };
+            return encode_proto_frame(wire_id, op, 0, &resp);
+        }
+
+        let owner_ids = req.owner_ids;
+        let cmd = PmCommand::RenewOwners {
+            owner_ids: owner_ids.clone(),
+            now_ms: now_unix_ms(),
+        };
+        let hint_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> = {
+            let r = self.raft.clone();
+            Arc::new(move || current_leader_client_addr(&r))
+        };
+
+        let resp = match self.raft.client_write(cmd).await {
+            Ok(w) => match w.data {
+                PmResponse::Renewed(renewed) => BatchRenewOwnersResp {
+                    req_id: req.req_id,
+                    status: ok_status(),
+                    results: owner_ids
+                        .into_iter()
+                        .zip(renewed)
+                        .map(|(owner_id, renewed)| OwnerRenewResult { owner_id, renewed })
+                        .collect(),
+                },
+                _ => BatchRenewOwnersResp {
+                    req_id: req.req_id,
+                    status: err_status(-1, "unexpected renew response", None),
+                    results: Vec::new(),
+                },
+            },
+            Err(e) => BatchRenewOwnersResp {
+                req_id: req.req_id,
+                status: self.write_error(map_raft_write_err(e, &hint_fn)),
+                results: Vec::new(),
             },
         };
         encode_proto_frame(wire_id, op, 0, &resp)
@@ -914,41 +1023,23 @@ impl PmServerState {
                 eprintln!("[audit-err] wire_id={wire_id} op=BATCH_ALLOC_EXTENTS decode_failed");
                 return DispatchOutcome::Immediate(encode_empty_frame(wire_id, op, FLAG_ERR));
             };
-            let sid = if num_shards <= 1 || req.items.is_empty() {
-                0
-            } else {
-                shard_for_session(&req.items[0].session_id, num_shards)
+            // A fan-out client addresses one shard per request, so a request naming
+            // owners of several shards is refused before any state is touched.
+            let Some(sid) =
+                request_shard(num_shards, req.items.iter().map(|i| i.owner_id.as_str()))
+            else {
+                return DispatchOutcome::Immediate(alloc_frame(
+                    wire_id,
+                    op,
+                    req.req_id,
+                    err_status(-1, CROSS_SHARD_MSG, None),
+                    Vec::new(),
+                ));
             };
             self.shards[sid].dispatch_alloc(wire_id, op, req, sink, rt_handle)
-        } else if op == OpCode::OpPing as u16 && num_shards > 1 {
-            let nth = self.ping_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
-            let Ok(req) = PingReq::decode(body.as_ref()) else {
-                eprintln!("[audit-err] wire_id={wire_id} op=PING decode_failed");
-                return DispatchOutcome::Immediate(encode_empty_frame(wire_id, op, FLAG_ERR));
-            };
-            if self.audit_every > 0 && (nth % self.audit_every == 0) {
-                println!(
-                    "[audit] req_id=0x{:016x} op=PING node={} client_ver={}",
-                    req.req_id, req.node_id, req.local_config_version
-                );
-            }
-            let shard_leaders = self.shard_leaders_snapshot();
-            let ver = self.shards[0].shared.layout_version.load(Ordering::Acquire);
-            let any_leader = shard_leaders.iter().any(|a| !a.is_empty());
-            let status = if any_leader {
-                ok_status()
-            } else {
-                err_status(STATUS_RETRY_LATER, "shards electing initial leaders", None)
-            };
-            let resp = PingResp {
-                req_id: req.req_id,
-                status,
-                server_config_version: ver,
-                server_time_ms: now_unix_ms() as i64,
-                num_shards: num_shards as u32,
-                shard_leaders,
-            };
-            DispatchOutcome::Immediate(encode_proto_frame(wire_id, op, 0, &resp))
+        } else if op == OpCode::OpPing as u16 {
+            // Background discovery: a local topology snapshot, no quorum, no lease.
+            DispatchOutcome::Immediate(self.ping_snapshot(wire_id, op, body))
         } else {
             let state = self.clone();
             DispatchOutcome::Deferred(Box::pin(async move {
@@ -959,23 +1050,40 @@ impl PmServerState {
 
     async fn handle_control_frame(self: Arc<Self>, wire_id: u64, op: u16, body: Bytes) -> Bytes {
         let num_shards = self.shards.len();
-        if op == OpCode::OpPing as u16 {
-            self.handle_ping(wire_id, op, body).await
-        } else if op == OpCode::OpAttachSession as u16 {
-            let Ok(req) = AttachSessionReq::decode(body) else {
+        if op == OpCode::OpQuorumPing as u16 {
+            self.handle_quorum_ping(wire_id, op, body).await
+        } else if op == OpCode::OpBatchRenewOwners as u16 {
+            let Ok(req) = BatchRenewOwnersReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
             };
-            let sid = shard_for_session(&req.session_id, num_shards);
+            // One shard per request, as for allocation: no other shard's owners are touched.
+            let Some(sid) = request_shard(num_shards, req.owner_ids.iter().map(String::as_str))
+            else {
+                let resp = BatchRenewOwnersResp {
+                    req_id: req.req_id,
+                    status: err_status(-1, CROSS_SHARD_MSG, None),
+                    results: Vec::new(),
+                };
+                return encode_proto_frame(wire_id, op, 0, &resp);
+            };
             self.shards[sid]
-                .handle_attach_session(wire_id, op, req)
+                .handle_batch_renew_owners(wire_id, op, req)
                 .await
-        } else if op == OpCode::OpReleaseSession as u16 {
-            let Ok(req) = ReleaseSessionReq::decode(body) else {
+        } else if op == OpCode::OpAttachOwner as u16 {
+            let Ok(req) = AttachOwnerReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
             };
-            let sid = shard_for_session(&req.session_id, num_shards);
+            let sid = shard_for_owner(&req.owner_id, num_shards);
             self.shards[sid]
-                .handle_release_session(wire_id, op, req)
+                .handle_attach_owner(wire_id, op, req)
+                .await
+        } else if op == OpCode::OpReleaseOwner as u16 {
+            let Ok(req) = ReleaseOwnerReq::decode(body) else {
+                return encode_empty_frame(wire_id, op, FLAG_ERR);
+            };
+            let sid = shard_for_owner(&req.owner_id, num_shards);
+            self.shards[sid]
+                .handle_release_owner(wire_id, op, req)
                 .await
         } else {
             eprintln!("[audit-err] wire_id={wire_id} unknown_op={op}");
@@ -983,9 +1091,12 @@ impl PmServerState {
         }
     }
 
-    async fn handle_ping(self: Arc<Self>, wire_id: u64, op: u16, body: Bytes) -> Bytes {
+    /// Local topology snapshot for background discovery. Any node answers from what
+    /// it observes, without a quorum round and without touching any lease; an empty
+    /// hint only means this node has not found a leader for that shard yet.
+    fn ping_snapshot(&self, wire_id: u64, op: u16, body: Bytes) -> Bytes {
         let nth = self.ping_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
-        let Ok(req) = PingReq::decode(body) else {
+        let Ok(req) = PingReq::decode(body.as_ref()) else {
             eprintln!("[audit-err] wire_id={wire_id} op=PING decode_failed");
             return encode_empty_frame(wire_id, op, FLAG_ERR);
         };
@@ -995,70 +1106,69 @@ impl PmServerState {
                 req.req_id, req.node_id, req.local_config_version
             );
         }
+        let resp = PingResp {
+            req_id: req.req_id,
+            status: ok_status(),
+            server_config_version: self.shards[0].shared.layout_version.load(Ordering::Acquire),
+            server_time_ms: now_unix_ms() as i64,
+            num_shards: self.shards.len() as u32,
+            shard_leaders: self.shard_leaders_snapshot(),
+        };
+        encode_proto_frame(wire_id, op, 0, &resp)
+    }
 
-        let num_shards = self.shards.len();
-        let shard_leaders = self.shard_leaders_snapshot();
-        let ver = self.shards[0].shared.layout_version.load(Ordering::Acquire);
-
-        if num_shards == 1 {
-            // Single-shard strict leader-only Ping (backward-compatible).
-            let sh = &self.shards[0];
-            if current_leader_term_if_self(&sh.raft, self.node_id).is_none() {
-                let resp = PingResp {
-                    req_id: req.req_id,
-                    status: err_status(STATUS_NOT_LEADER, "not leader", sh.leader_hint()),
-                    server_config_version: ver,
-                    server_time_ms: now_unix_ms() as i64,
-                    num_shards: 1,
-                    shard_leaders,
-                };
-                return encode_proto_frame(wire_id, op, 0, &resp);
-            }
-            if let Err(e) = sh.raft.ensure_linearizable().await {
-                let hint = sh.leader_hint();
-                let code = if current_leader_term_if_self(&sh.raft, self.node_id).is_none() {
-                    STATUS_NOT_LEADER
-                } else {
-                    STATUS_RETRY_LATER
-                };
-                let resp = PingResp {
-                    req_id: req.req_id,
-                    status: err_status(code, e.to_string(), hint),
-                    server_config_version: ver,
-                    server_time_ms: now_unix_ms() as i64,
-                    num_shards: 1,
-                    shard_leaders,
-                };
-                return encode_proto_frame(wire_id, op, 0, &resp);
-            }
-            let resp = PingResp {
-                req_id: req.req_id,
-                status: ok_status(),
-                server_config_version: ver,
-                server_time_ms: now_unix_ms() as i64,
-                num_shards: 1,
-                shard_leaders,
-            };
-            encode_proto_frame(wire_id, op, 0, &resp)
-        } else {
-            // Multi-Raft topology Ping: any node returns the full `shard_leaders[0..S]` map
-            // once at least one shard has an elected leader.
-            let any_leader = shard_leaders.iter().any(|a| !a.is_empty());
-            let status = if any_leader {
-                ok_status()
-            } else {
-                err_status(STATUS_RETRY_LATER, "shards electing initial leaders", None)
-            };
-            let resp = PingResp {
-                req_id: req.req_id,
-                status,
-                server_config_version: ver,
-                server_time_ms: now_unix_ms() as i64,
-                num_shards: num_shards as u32,
-                shard_leaders,
-            };
-            encode_proto_frame(wire_id, op, 0, &resp)
+    /// Quorum-verified topology. Only the shard-0 leader may answer, and only after
+    /// `ensure_linearizable` has confirmed a majority: without one this never reports
+    /// OK, so a partitioned node cannot pass its own view off as the cluster's. The
+    /// config is collected after the barrier; every other shard's leader is an
+    /// observation.
+    async fn handle_quorum_ping(self: Arc<Self>, wire_id: u64, op: u16, body: Bytes) -> Bytes {
+        let nth = self.ping_reqs.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let Ok(req) = PingReq::decode(body.as_ref()) else {
+            eprintln!("[audit-err] wire_id={wire_id} op=QUORUM_PING decode_failed");
+            return encode_empty_frame(wire_id, op, FLAG_ERR);
+        };
+        if self.audit_every > 0 && (nth % self.audit_every == 0) {
+            println!(
+                "[audit] req_id=0x{:016x} op=QUORUM_PING node={} client_ver={}",
+                req.req_id, req.node_id, req.local_config_version
+            );
         }
+        let sh = &self.shards[0];
+        let num_shards = self.shards.len() as u32;
+        // Nothing is collected before the barrier succeeds, so a refused ping
+        // carries no config claim at all.
+        let refused = |code: i32, msg: String| {
+            let resp = PingResp {
+                req_id: req.req_id,
+                status: err_status(code, msg, sh.leader_hint()),
+                server_config_version: 0,
+                server_time_ms: now_unix_ms() as i64,
+                num_shards,
+                shard_leaders: Vec::new(),
+            };
+            encode_proto_frame(wire_id, op, 0, &resp)
+        };
+        if current_leader_term_if_self(&sh.raft, self.node_id).is_none() {
+            return refused(STATUS_NOT_LEADER, "not leader for shard 0".into());
+        }
+        if let Err(e) = sh.raft.ensure_linearizable().await {
+            let code = if current_leader_term_if_self(&sh.raft, self.node_id).is_none() {
+                STATUS_NOT_LEADER
+            } else {
+                STATUS_QUORUM_UNAVAILABLE
+            };
+            return refused(code, e.to_string());
+        }
+        let resp = PingResp {
+            req_id: req.req_id,
+            status: ok_status(),
+            server_config_version: sh.shared.layout_version.load(Ordering::Acquire),
+            server_time_ms: now_unix_ms() as i64,
+            num_shards,
+            shard_leaders: self.shard_leaders_snapshot(),
+        };
+        encode_proto_frame(wire_id, op, 0, &resp)
     }
 }
 
@@ -1127,7 +1237,6 @@ fn print_usage(prog: &str) {
          \x20 --snapshot-builders N          Concurrent snapshot encoders per node (default: 0 = one per shard)\n\
          \x20 --raft-rdma-stripes N          Outgoing RC connections per Raft peer (default: 1)\n\
          \x20 --rdma-reactors N              O(1)-QP IBV_QPT_UD reactor threads for client RDMA (default: 6)\n\
-         \x20 --mode a|b                     a=strong quorum commit (default), b=fast async commit\n\
          \x20 --data-dir DIR                 Enable P2 persistent WAL + snapshot in DIR (omit for P1 memory)\n\
          \x20 --wal-sync data|none           WAL sync mode when --data-dir is set (default: data = fdatasync)\n\
          \x20 --wal-segment-mb MB            WAL segment roll size in MB (default: 64)\n\
@@ -1138,7 +1247,7 @@ fn print_usage(prog: &str) {
          \x20 --batch-wait-us US|auto        Adaptive wait (RDMA: auto, TCP: 0, 0 disables)\n\
          \x20 --batch-inflight N             Max pipelined CommitAllocs writes per shard (default: 2)\n\
          \x20 --snapshot-logs N              Snapshot interval in Raft logs (default: 20000)\n\
-         \x20 --lease-scan-ms MS             Session expiry / reclaim scan interval (default: 1000)\n\
+         \x20 --lease-scan-ms MS             Owner lease expiry / reclaim scan interval (default: 1000)\n\
          \x20 --workers N                    Business Tokio worker threads (default: num CPUs)\n\
          \x20 --stripe-groups N              Total stripe groups across shards (default: max(8, raft-shards))\n\
          \x20 --push-interval-ms MS          Periodic ConfigPush test broadcast on shard 0 (default: 0)\n\
@@ -1162,7 +1271,6 @@ fn main() -> Result<()> {
     let mut rdma_stripes: usize = 1;
     let mut snapshot_builders: usize = 0;
     let mut rdma_cfg = RdmaConfig::default();
-    let mut mode = AllocMode::Strong;
     let mut data_dir: Option<PathBuf> = None;
     let mut wal_sync = WalSyncMode::Data;
     let mut wal_segment_bytes: u64 = DEFAULT_WAL_SEGMENT_BYTES;
@@ -1209,14 +1317,6 @@ fn main() -> Result<()> {
                     .parse::<usize>()
                     .context("invalid --raft-shards")?
                     .max(1);
-                i += 2;
-            }
-            "--mode" if i + 1 < args.len() => {
-                mode = match args[i + 1].to_ascii_lowercase().as_str() {
-                    "a" | "strong" => AllocMode::Strong,
-                    "b" | "fast" => AllocMode::Fast,
-                    other => bail!("invalid --mode '{other}' (expected a or b)"),
-                };
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -1486,7 +1586,6 @@ fn main() -> Result<()> {
                 node_id,
                 shard_id: h.shard_id,
                 num_shards,
-                mode,
                 reserve_chunk: reserve_chunk.max(64),
                 raft: h.raft.clone(),
                 shared: h.shared.clone(),
@@ -1519,8 +1618,8 @@ fn main() -> Result<()> {
             "tcp".to_string()
         };
         println!(
-            "[pm_server] node={} listening on {} | client_transport={} | shards={} mode={:?} | workers={} | stripe_groups={} | reserve_chunk={} | batch={}/{}us | push_ms={}",
-            node_id, listen, cli_tr_desc, num_shards, mode, workers, stripe_groups, reserve_chunk, batch_size, batch_wait_us, push_interval_ms
+            "[pm_server] node={} listening on {} | client_transport={} | shards={} | workers={} | stripe_groups={} | reserve_chunk={} | batch={}/{}us | push_ms={}",
+            node_id, listen, cli_tr_desc, num_shards, workers, stripe_groups, reserve_chunk, batch_size, batch_wait_us, push_interval_ms
         );
 
         // 1. Per-shard leader transition watchers.
@@ -1657,7 +1756,7 @@ fn main() -> Result<()> {
             });
         }
 
-        // 4. Background session lease expiry & abandoned-range reclaimer across all local leader shards.
+        // 4. Background owner lease expiry & abandoned-range reclaimer across all local leader shards.
         if lease_scan_ms > 0 {
             let st_scan = state.clone();
             tokio::spawn(async move {
@@ -1671,12 +1770,12 @@ fn main() -> Result<()> {
                             continue;
                         };
 
-                        let expired = sh.shared.expired_sessions_past_grace(now, leader_uptime);
+                        let expired = sh.shared.expired_owners_past_grace(now, leader_uptime);
                         for sid in expired {
                             let _ = sh
                                 .raft
-                                .client_write(PmCommand::ReleaseSession {
-                                    session_id: sid,
+                                .client_write(PmCommand::ReleaseOwner {
+                                    owner_id: sid,
                                     now_ms: now,
                                     force: false,
                                 })
@@ -1735,17 +1834,17 @@ fn main() -> Result<()> {
                     };
 
                     let mut leader_cnt = 0usize;
-                    let mut total_sessions = 0usize;
+                    let mut total_owners = 0usize;
                     for sh in &st_stat.shards {
                         if sh.term_alloc.load().is_active() {
                             leader_cnt += 1;
                         }
-                        total_sessions += sh.shared.num_sessions();
+                        total_owners += sh.shared.num_owners();
                     }
 
                     let m0 = st_stat.shards[0].raft.metrics().borrow().clone();
                     println!(
-                        "[pm_server stats] node={} leaders={}/{} s0_role={:?} s0_term={} | conns={} | rpc_qps={:.1} | extents/s={:.1} | raft_commits/s={:.1} (avg_batch={:.1}) | sessions={} | cfg_ver={}",
+                        "[pm_server stats] node={} leaders={}/{} s0_role={:?} s0_term={} | conns={} | rpc_qps={:.1} | extents/s={:.1} | raft_commits/s={:.1} (avg_batch={:.1}) | owners={} | cfg_ver={}",
                         st_stat.node_id,
                         leader_cnt,
                         st_stat.shards.len(),
@@ -1756,7 +1855,7 @@ fn main() -> Result<()> {
                         ext_ps,
                         raft_ps,
                         avg_batch,
-                        total_sessions,
+                        total_owners,
                         st_stat.shards[0].shared.layout_version.load(Ordering::Relaxed),
                     );
                 }

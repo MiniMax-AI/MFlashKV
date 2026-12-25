@@ -1,6 +1,6 @@
 # Pool Manager (PM) Architecture, Final Performance, and High-Availability Validation Report
 
-This document summarizes the finalized `poolmanager` architecture and optimizations, together with final all-TCP versus all-RDMA performance measurements and high-availability acceptance results from two three-node physical clusters: **400GbE ConnectX-7 H200** and **25GbE ConnectX-5 Xeon 6348**. It can be used directly for PR descriptions and review acceptance.
+This report preserves historical all-TCP versus all-RDMA and high-availability measurements from two three-node clusters: **400GbE ConnectX-7 H200** and **25GbE ConnectX-5 Xeon 6348**. The server-wide `--mode` flag and Fast allocation figures apply to the version measured here. Current `BatchAllocExtents` is always Strong; see the [verification guide](agent-verification-guide.md) for comparing Fast and Strong heartbeats.
 
 ---
 
@@ -119,9 +119,11 @@ All tests were repeated on the three nodes `.14/.15/.16` using the final streaml
 
 ---
 
-## 5. Recommended Production Deployment Parameters
+## 5. Historical Deployment Parameters and Tuning Notes
 
-### 5.1 Recommended Configurations by Scenario
+These configurations document the measurements above, not commands for the current branch. For current options, see the three-node startup template in the [verification guide](agent-verification-guide.md).
+
+### 5.1 Configurations Used in the Report
 
 | Deployment Scenario | Key `pm_server` Server Parameters | Client Connection String and Configuration |
 |---|---|---|
