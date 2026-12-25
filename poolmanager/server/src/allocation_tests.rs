@@ -100,6 +100,22 @@ fn waiting_for_another_group_keeps_the_first_reservation() {
     assert_eq!(batch.pending[1].group_id, 1);
 }
 
+/// A batch that has drawn from one group and then finds the next one empty keeps
+/// what it drew while it waits: group 0 has four stripes, group 1 none, and a
+/// request for one stripe from each leaves group 0 with three, not two.
+#[test]
+fn a_request_waiting_for_an_empty_group_keeps_the_stripe_it_drew() {
+    let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 4), chunk(1, 0, 0)], 0);
+    let mut batch = batch(&[(0, 1), (1, 1)]);
+    assert_eq!(batch.fill(&state, 0, 1, |_| {}), Some(1));
+    state.groups[1].install_chunk(&chunk(1, 0, 4));
+    assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
+    assert_eq!(batch.results[0].extents[0].base_stripe_idx, 0);
+    assert_eq!(batch.results[1].extents[0].base_stripe_idx, 0);
+    assert_eq!(state.groups[0].available(), 3);
+    assert_eq!(state.groups[1].available(), 3);
+}
+
 #[test]
 fn items_the_target_rule_cannot_express_are_refused() {
     assert_eq!(
