@@ -1085,22 +1085,9 @@ impl PmClient {
         timeout: Duration,
     ) -> Result<BatchAllocExtentsResp, ClientError> {
         let ns = self.num_shards();
-        if ns <= 1 || req.items.is_empty() {
+        if let Some(sid) = request_shard(ns, req.items.iter().map(|item| item.owner_id.as_str())) {
             return self
-                .call_on_shard(0, OpCode::OpBatchAllocExtents as u16, req, timeout)
-                .await;
-        }
-
-        let first_sid = shard_for_owner(&req.items[0].owner_id, ns);
-        if req.items.len() == 1
-            || req
-                .items
-                .iter()
-                .skip(1)
-                .all(|it| shard_for_owner(&it.owner_id, ns) == first_sid)
-        {
-            return self
-                .call_on_shard(first_sid, OpCode::OpBatchAllocExtents as u16, req, timeout)
+                .call_on_shard(sid, OpCode::OpBatchAllocExtents as u16, req, timeout)
                 .await;
         }
 
@@ -1195,22 +1182,9 @@ impl PmClient {
         timeout: Duration,
     ) -> Result<BatchRenewOwnersResp, ClientError> {
         let ns = self.num_shards();
-        if ns <= 1 || req.owner_ids.is_empty() {
+        if let Some(sid) = request_shard(ns, req.owner_ids.iter().map(String::as_str)) {
             return self
-                .call_on_shard(0, OpCode::OpBatchRenewOwners as u16, req, timeout)
-                .await;
-        }
-
-        let first_sid = shard_for_owner(&req.owner_ids[0], ns);
-        if req.owner_ids.len() == 1
-            || req
-                .owner_ids
-                .iter()
-                .skip(1)
-                .all(|o| shard_for_owner(o, ns) == first_sid)
-        {
-            return self
-                .call_on_shard(first_sid, OpCode::OpBatchRenewOwners as u16, req, timeout)
+                .call_on_shard(sid, OpCode::OpBatchRenewOwners as u16, req, timeout)
                 .await;
         }
 

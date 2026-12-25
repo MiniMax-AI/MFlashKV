@@ -33,8 +33,9 @@ use pm_proto::{
         ReleaseOwnerReq, ReleaseOwnerResp, Status,
     },
     transport::{
-        encode_empty_frame, encode_proto_frame, shard_for_owner, FLAG_ERR, STATUS_NOT_LEADER,
-        STATUS_OK, STATUS_OWNER_MISMATCH, STATUS_QUORUM_UNAVAILABLE, STATUS_RETRY_LATER,
+        encode_empty_frame, encode_proto_frame, request_shard, shard_for_owner, FLAG_ERR,
+        STATUS_NOT_LEADER, STATUS_OK, STATUS_OWNER_MISMATCH, STATUS_QUORUM_UNAVAILABLE,
+        STATUS_RETRY_LATER,
     },
 };
 use pm_rdma::{PmRdmaContext, RdmaConfig, RdmaUdReactorPool, TransportKind};
@@ -191,19 +192,6 @@ fn alloc_frame(
 /// A fan-out client addresses one shard per request: every owner it names must
 /// route to the same shard, so one request can never reach another shard's owners.
 const CROSS_SHARD_MSG: &str = "all owners of one request must belong to the same shard";
-
-fn request_shard<'a>(num_shards: usize, owners: impl Iterator<Item = &'a str>) -> Option<usize> {
-    let mut shard = None;
-    for owner_id in owners {
-        let sid = shard_for_owner(owner_id, num_shards);
-        match shard {
-            None => shard = Some(sid),
-            Some(first) if first != sid => return None,
-            Some(_) => {}
-        }
-    }
-    Some(shard.unwrap_or(0))
-}
 
 /// One item never spans more than this, so a single request cannot hold an
 /// unbounded run of a group.

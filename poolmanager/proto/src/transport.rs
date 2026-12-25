@@ -38,8 +38,26 @@ pub fn shard_for_owner(owner_id: &str, num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else {
-        (fnv1a_64(owner_id) as usize) % num_shards
+        (fnv1a_64(owner_id) % num_shards as u64) as usize
     }
+}
+
+/// `None` means the client must split the batch; the server rejects it as a single RPC.
+#[inline]
+pub fn request_shard<'a>(
+    num_shards: usize,
+    mut owners: impl Iterator<Item = &'a str>,
+) -> Option<usize> {
+    if num_shards <= 1 {
+        return Some(0);
+    }
+    let Some(first) = owners.next() else {
+        return Some(0);
+    };
+    let shard = shard_for_owner(first, num_shards);
+    owners
+        .all(|owner| shard_for_owner(owner, num_shards) == shard)
+        .then_some(shard)
 }
 
 // This hand-off is local to the process. The wire header stays unchanged.
@@ -202,6 +220,20 @@ impl Drop for InFlightGuard<'_> {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn owner_shard_is_independent_of_batch_composition() {
+        assert_eq!(shard_for_owner("a", 7), 5);
+        assert_eq!(shard_for_owner("a", 4), 0);
+        assert_eq!(shard_for_owner("b", 4), 1);
+        assert_eq!(request_shard(4, ["b"].into_iter()), Some(1));
+        assert_eq!(request_shard(4, ["f", "b", "f"].into_iter()), Some(1));
+        assert_eq!(request_shard(4, ["b", "f"].into_iter()), Some(1));
+        assert_eq!(request_shard(4, ["b", "f", "a"].into_iter()), None);
+        assert_eq!(request_shard(4, ["a", "f", "b"].into_iter()), None);
+        assert_eq!(request_shard(1, ["a", "b"].into_iter()), Some(0));
+        assert_eq!(request_shard(4, std::iter::empty()), Some(0));
+    }
 
     #[test]
     fn immutable_prefix_survives_reuse_and_retransmission() {
