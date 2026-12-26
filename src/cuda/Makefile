@@ -42,7 +42,7 @@ HOST_LIBS += $(DOCA_LDFLAGS) -ldoca_verbs -ldoca_common -libverbs -lmlx5
 OBJECTS += $(BUILD)/host.o
 endif
 
-EXAMPLES := $(addprefix $(BUILD)/,read write)
+EXAMPLES := $(addprefix $(BUILD)/,read write host_memory host_memory_gpu_selector)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_cuda.a $(EXAMPLES)
@@ -55,6 +55,8 @@ $(BUILD)/%.o: %.cu Makefile | $(BUILD)
 	$(NVCC) $(CPPFLAGS) $(NVFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/%.o: $(ROOT)/examples/cuda/%.cc Makefile | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(BUILD)/host_memory_gpu_selector.o: $(ROOT)/examples/cuda/host_memory_gpu_selector.cu Makefile | $(BUILD)
+	$(NVCC) $(CPPFLAGS) $(NVFLAGS) -MMD -MP -c $< -o $@
 $(BUILD)/libmflashkv_cuda.a: $(OBJECTS)
 	$(RM) $@
 	$(AR) rcs $@ $^

@@ -1,4 +1,5 @@
 #include "mflashkv/cuda.hpp"
+#include "host_memory.cuh"
 #include "local.cuh"
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
 #include "batch.cuh"
@@ -81,8 +82,13 @@ __device__ void finish_link(const IoBatch& b, uint32_t* seen) {
 
 __global__ void issue(const IoBatch* batches, Operation op) {
     const auto b = batches[blockIdx.x];
+    const auto transport = static_cast<DeviceLink*>(b.link)->transport;
+    if (transport == LinkTransport::HostMemory) {
+        detail::issue_host_memory(b, op);
+        return;
+    }
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
-    if (static_cast<DeviceLink*>(b.link)->transport == LinkTransport::RoCE) {
+    if (transport == LinkTransport::RoCE) {
         issue_link<detail::post_roce>(b, op);
         return;
     }
@@ -94,13 +100,20 @@ template <bool Pipelined>
 __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* batches) {
     __shared__ uint32_t seen[(kQueueDepth + 31) / 32];
     const auto b = batches[blockIdx.x];
+    const auto transport = static_cast<DeviceLink*>(b.link)->transport;
+    if (transport == LinkTransport::HostMemory) {
+        detail::finish_host_memory(b);
+        return;
+    }
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
-    if (static_cast<DeviceLink*>(b.link)->transport == LinkTransport::RoCE) {
+    if (transport == LinkTransport::RoCE) {
         if (threadIdx.x < 32)
             finish_link<detail::post_roce, detail::finish_roce<Pipelined>>(b, seen);
         return;
     }
 #endif
+    // Local NVMe reads use cp.async or TMA; local and RoCE links require Ampere or newer.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     auto& scratch = detail::local_read_scratch();
     detail::init_read_barriers(scratch);
     if (threadIdx.x >= 32) {
@@ -111,6 +124,11 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
     if (!threadIdx.x)
         scratch.count = 0;
     detail::read_barrier<1>();
+#else
+    // Only host memory links open on GPUs older than Ampere.
+    (void)seen;
+    __trap();
+#endif
 }
 
 int launch_status(cudaError_t e) {
@@ -119,6 +137,16 @@ int launch_status(cudaError_t e) {
     if (e == cudaErrorStreamCaptureInvalidated || e == cudaErrorStreamCaptureUnsupported)
         return -ECANCELED;
     return -EIO;
+}
+
+// Local and RoCE links open only on Ampere or newer, so older GPUs (host memory links alone)
+// skip the local read scratch, which exceeds the shared memory of some of them.
+size_t finish_scratch_bytes() {
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major < 8)
+        return 0;
+    return sizeof(detail::LocalReadScratch);
 }
 } // namespace
 
@@ -146,12 +174,13 @@ int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Read
         return 0;
     if (!batches)
         return -EINVAL;
+    const size_t scratch = finish_scratch_bytes();
     switch (policy) {
     case ReadPolicy::Fused:
-        finish<false><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
+        finish<false><<<n, detail::kFinishThreads, scratch, stream>>>(batches);
         break;
     case ReadPolicy::Pipelined:
-        finish<true><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
+        finish<true><<<n, detail::kFinishThreads, scratch, stream>>>(batches);
         break;
     default:
         return -EINVAL;
