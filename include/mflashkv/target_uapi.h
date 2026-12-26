@@ -9,8 +9,7 @@ static inline int mflashkv_valid_path_mtu(__u32 bytes)
 }
 #define MFLASHKV_MAX_TARGETS 8
 #define MFLASHKV_QPS 160
-/* Largest actual queue depth (256, 512, 1024 or 2048 per QID); the endpoint
- * carries one slot DMA address per entry of the largest depth. */
+/* Maximum queue depth and number of slot DMA addresses per endpoint. */
 #define MFLASHKV_DEPTH 2048
 /* DRAM payload pools are allocated in chunks of at most this many bytes. */
 #define MFLASHKV_DATA_CHUNK_BYTES (1024U * 1024U)
@@ -25,7 +24,7 @@ enum mflashkv_target_state {
     MFLASHKV_NVME_READY=0, MFLASHKV_PREPARED=1, MFLASHKV_CONNECTED=2, MFLASHKV_FAULTED=3
 };
 struct mflashkv_region { __u64 addr; __u32 rkey, bytes; };
-enum mflashkv_buffer_kind { MFLASHKV_BUFFER_DRAM=0, MFLASHKV_BUFFER_HBM=1 };
+enum mflashkv_buffer_kind { MFLASHKV_BUFFER_DRAM=0, MFLASHKV_BUFFER_HBM=1, MFLASHKV_BUFFER_SHARED=3 };
 struct mflashkv_endpoint {
     __u32 abi, qpn;
     __u8 gid[16];

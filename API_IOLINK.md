@@ -50,7 +50,10 @@ Open a QID with `cuda::open_local_link(options, &link)`, where `LocalLinkOptions
 
 Submit `link.device` in the same `IoBatch` as usual, with a device address and zero key for each local request. A full CUDA build accepts local and RoCE links in the same batch array. Local links keep `link.context == nullptr`; the library manages their target mappings and CUDA registration during open and close. Retire graph references and close the link with `cuda::close_link(&link)`.
 
-Before claiming the QID, the library checks the queue depth and block range. For HBM it also checks the owning GPU. Hopper and newer GPUs must support native ordering of incoming DMA writes. A claimed QID can be used again after target reinitialization. If local open or close returns `cuda::kProcessExitRequired` (`-EOWNERDEAD`), exit the process to release its CUDA mappings and target file before stopping the target.
+Before claiming the QID, the library checks the queue depth and block range. For HBM it also checks the owning GPU. Hopper and newer GPUs must support native ordering of incoming DMA writes. If local open or close returns `cuda::kProcessExitRequired` (`-EOWNERDEAD`), exit the process to release its CUDA mappings and target file before stopping the target.
+
+- **Exclusive** uses target-created queues in namespace 1. Reinitialize the target before reusing a claimed QID.
+- **[Shared](target/README.md#shared-mode)** uses index 0 and one-based poll queue ordinals. Use `target_ctl query 0 1` to find the number of available links (`poll_queues`). `LocalLinkOptions::first_block` is relative to the partition. A zero `block_count` selects all remaining complete 4 KiB blocks. The library adds the partition offset once when it creates the device link. A successful `close_link` returns the queue positions and allows the QID to be reopened. Finish a pending submission before retrying `-EBUSY`. A faulted or abandoned queue cannot be reused.
 
 ### Execution and completion
 
@@ -84,7 +87,9 @@ A host launch returning 0 means the kernel was enqueued. Check CUDA synchronizat
 - **Local:** call `close_link(&link)` for each local link. The library synchronizes the GPU, releases the link's target mappings and closes its target file. Local links have `context == nullptr` and are not released by `close_context`.
 - **RoCE:** call `close_context(&context)`. It isolates the context's NIC queue pairs, synchronizes the GPU and releases its links and buffer registrations. Success invalidates all link and buffer handles owned by that context.
 
-For mixed local and RoCE batches, perform both cleanup steps. After successful cleanup, free the caller-owned descriptors, metadata and payload allocations. Partial initialization can leave cleanup records, so use the corresponding close function even after a setup failure. If close fails, retain the affected memory and retry; `-EOWNERDEAD` requires exiting and restarting the process. Stop the SSD target separately with its STOP operation after all initiators have closed their links.
+For mixed local and RoCE batches, perform both cleanup steps. Call the corresponding close function even after a partial setup failure. Keep the affected memory alive until cleanup succeeds. Retry recoverable errors. On `-EOWNERDEAD`, exit the process.
+
+A faulted Shared link returns `-EIO` on close. Retrying cannot return the queue to Linux. Exit the process and follow the [Shared recovery instructions](target/README.md#shared-mode). On normal shutdown, stop the SSD target after all initiators have closed their links.
 
 ## HIP
 

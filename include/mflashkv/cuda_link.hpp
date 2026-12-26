@@ -25,7 +25,7 @@ inline constexpr uint32_t kQueueDepth = MFLASHKV_IO_DEPTH;
 inline constexpr uint32_t kMaxWaveRequests = kQueueDepth - 1;
 static_assert(kQueueDepth == 256 || kQueueDepth == 512 || kQueueDepth == 1024 || kQueueDepth == 2048,
               "The target supports NVMe queue depths 256, 512, 1024 and 2048.");
-// A link's actual depth: one the target supports and this build can hold.
+// Valid queue depths for an Exclusive link in this build.
 #if defined(__CUDACC__)
 __host__ __device__
 #endif

@@ -1,6 +1,8 @@
 # IoLink transport design
 
-MFlashKV lets an accelerator read and write 4 KiB blocks on an NVMe SSD. The Linux target owns the SSD controller and exports its queues. Each IoLink connects an accelerator to one NVMe I/O queue pair. The application chooses a link for each request and owns the payload buffers.
+MFlashKV lets an accelerator read and write 4 KiB blocks on an NVMe SSD. Each IoLink connects an accelerator to one NVMe I/O queue pair. The application chooses a link for each request and owns the payload buffers.
+
+In Exclusive mode the target owns the controller and creates the queues. In Shared mode CUDA Local borrows poll queues from the Linux NVMe driver for a dedicated partition. Both modes expose the same IoLink and batch API.
 
 ## Batch interface
 

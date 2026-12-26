@@ -1,10 +1,10 @@
 # SSD target configuration
 
-The `mflashkv_target.ko` module manages the NVMe controller directly and needs exclusive access to an offline device. Before takeover, run `getconf PAGESIZE` on the SSD host and confirm it reports 4096. Verify the PCI bus, device and function (BDF), serial number and all namespaces on the controller. Check for active mounts, swap and other users, and record the native driver binding. Unbinding the native driver removes filesystem access through this controller. For the effects of takeover, writes and driver restoration, see [SSD access while the target module is active](../README.md#ssd-access-while-the-target-module-is-active).
+By default, `mflashkv_target.ko` manages the NVMe controller directly and needs exclusive access to an offline device. Before takeover, run `getconf PAGESIZE` on the SSD host and confirm it reports 4096. Verify the PCI bus, device and function (BDF), serial number and all namespaces on the controller. Check for active mounts, swap and other users, and record the native driver binding. Unbinding the native driver removes filesystem access through this controller. For [Shared mode](#shared-mode), leave the native driver bound.
 
 The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda), [HIP](../README.md#hip), [MUSA](../README.md#musa) and [Ascend](../README.md#ascend) examples.
 
-## Shared controller parameters
+## Exclusive controller parameters
 
 | Parameter | Behavior |
 |---|---|
@@ -14,7 +14,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 
 Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
 
-All transports allocate DRAM data slots in physically contiguous 1 MiB chunks, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
+All transports allocate DRAM data slots in physically contiguous chunks of up to 1 MiB, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds up to 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
 
 | | CUDA, HIP and MUSA / verbs | Ascend / URMA |
 |---|---|---|
@@ -26,9 +26,23 @@ All transports allocate DRAM data slots in physically contiguous 1 MiB chunks, p
 
 ## CUDA / local
 
-A trusted initiator with `CAP_SYS_RAWIO` claims one QID per open file. A different QID of the same controller can serve a RoCE initiator when verbs is enabled. Close all local links before stopping the controller. The doorbell mapping covers whole PCI BAR pages, which may include neighboring QIDs. The target owns the SSD DMA mappings for its DRAM or HBM slots. See the [local SSD example](../README.md#local-ssd) for setup and teardown.
+A trusted initiator with `CAP_SYS_RAWIO` claims one QID per open file. In Exclusive mode with verbs enabled, another QID on the same controller can serve a RoCE initiator. Close all local links before stopping the target. The doorbell mapping covers whole PCI BAR pages, which may include neighboring QIDs. The target owns the SSD DMA mappings for its DRAM or HBM slots. See the [local SSD example](../README.md#local-ssd) for setup and teardown.
 
 With DRAM staging, the target maps all data slots in order into one virtual address range. CUDA registers that range once per link and maps the queues separately.
+
+### Shared mode
+
+This experimental option supports CUDA Local with DRAM slots on one PCIe NVMe controller. See the [Shared example](../README.md#shared-local-ssd). Build the module and CUDA library from the same revision. Use `SHARED=1` and `TRANSPORT=local` or `TRANSPORT=verbs` for the module. Loading with `shared=/dev/nvme0n1p2` selects Shared mode. Loading with `bdfs` and `serials` retains Exclusive mode.
+
+- Build on the target host with x86-64 Linux 5.15 or 6.8, matching headers and the native `nvme` module loaded. The build uses `bpftool` and `/sys/kernel/btf/nvme` to obtain the driver's private queue layout. Rebuild after changing the kernel or driver.
+- Provide a dedicated, unmounted NVMe partition with a 4 KiB-aligned start. The module opens the partition exclusively and uses its start and size to define the available range. Keep other raw users off that partition and leave the partition table unchanged during the session.
+- Use a disposable test controller and trusted clients only. MFlashKV enforces partition bounds in software. Direct access to the queues and BAR grants controller-wide privileges.
+- Set `nvme.poll_queues=N` at boot. Shared borrows all poll queues Linux creates on the selected controller (1–160). The controller's namespaces share these queues. IRQ queues remain available for ordinary filesystem I/O.
+- Stop other polling clients across all namespaces before loading the module. Shared disables block-layer polling until STOP. On Linux 6.8, NVMe `io_uring` passthrough with `IOPOLL` can still select a borrowed queue. Keep the namespace layout, driver binding and `io_poll` settings unchanged during the session.
+- Use ordinary 64-byte SQ entries, host-memory queues and MMIO doorbells. CMB queues and doorbell buffers are unsupported.
+- Shared reads the native queue count and depth from Linux. The CUDA build's `DEPTH` must cover the actual depth, up to 2048. At depth 1024, each link can issue 1023 requests per wave and uses 4 MiB of DRAM slots.
+
+Finish every batch and close each link before `target_ctl stop 0`. STOP restores the original polling flags and releases the block device. If a client exits without returning the queue, STOP retains DMA memory and reports `EIO`. Avoid suspend, controller reset and device removal during a session. There is no automatic recovery. After a reset or lost queue, stop using the device and reboot the test host before reuse.
 
 ## CUDA, HIP and MUSA / verbs
 

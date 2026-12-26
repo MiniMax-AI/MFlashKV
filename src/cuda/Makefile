@@ -3,7 +3,7 @@ CUDA ?= /usr/local/cuda
 DOCA ?= /opt/mellanox/doca
 ARCH ?= sm_90
 # Largest queue depth a link may use (storage sizing); each link runs at the
-# depth its endpoint reports (256, 512, 1024 or 2048, at most DEPTH).
+# depth its endpoint reports (at most DEPTH).
 DEPTH ?= 2048
 empty :=
 space := $(empty) $(empty)
