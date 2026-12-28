@@ -681,15 +681,19 @@ static int target_release(struct inode *inode,struct file *file)
         struct kt_target *q=file->private_data;
         q->local_claimed=false;
 #ifdef MFLASHKV_SHARED
-        if(shared)
-            q->state=q->state==MFLASHKV_LOCAL_RETIRED?MFLASHKV_NVME_READY:MFLASHKV_FAULTED;
-        else
+        if (shared) {
+            if (q->state == MFLASHKV_LOCAL_RETIRED) {
+                q->state = MFLASHKV_NVME_READY;
+            } else if (q->state != MFLASHKV_CONNECTED) {
+                q->state = MFLASHKV_FAULTED;
+            }
+        }
 #endif
-        q->state=MFLASHKV_LOCAL_RETIRED;
     }
 #endif
     for(i=0;i<nbdfs;i++)for(j=0;j<queue_count;j++)
         if(targets[i][j].hbm_owner==file) {
+            ((struct kt_target *) file->private_data)->state=MFLASHKV_LOCAL_RETIRED;
             ret=target_stop(i);
             if(ret) {
                 unsigned int k;

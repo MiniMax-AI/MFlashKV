@@ -24,9 +24,9 @@ static int local_claim(struct file *file, struct kt_target *q, unsigned int inde
                        struct mflashkv_local_claim __user *out)
 {
     int ret;
-    if (file->private_data || q->state == MFLASHKV_PREPARED || q->state == MFLASHKV_CONNECTED)
+    if (file->private_data || q->state == MFLASHKV_PREPARED || q->local_claimed)
         return -EBUSY;
-    if (q->state != MFLASHKV_NVME_READY) return -ESTALE;
+    if (q->state != MFLASHKV_NVME_READY && q->state != MFLASHKV_CONNECTED) return -ESTALE;
 #ifdef MFLASHKV_SHARED
     if (shared) {
         ret = shared_claim(q, out);
@@ -36,8 +36,10 @@ static int local_claim(struct file *file, struct kt_target *q, unsigned int inde
     if (hbm) {
         if (!q->hbm_owner || !q->has_ipc) return -ENODATA;
         if (copy_to_user(&out->ipc, &q->ipc, sizeof(q->ipc))) return -EFAULT;
-        ret = prepare_hbm_queue(q, index);
-        if (ret) { q->state = MFLASHKV_FAULTED; return ret; }
+        if (q->state != MFLASHKV_CONNECTED) {
+            ret = prepare_hbm_queue(q, index);
+            if (ret) { q->state = MFLASHKV_FAULTED; return ret; }
+        }
     }
     q->ep.sqdb.addr = offset_in_page(local_sqdb(q));
     q->ep.cqdb.addr = q->ep.sqdb.addr + q->ep.db_stride;
