@@ -52,9 +52,9 @@ struct Session {
     io::IoBuffer buffer;
     musaStream_t stream = nullptr;
 
-    void open(char** argv) {
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+    void open_roce(char** argv) {
         const std::string dir = argv[1];
-        const auto block_id = number<uint64_t>(argv[5]);
         io::ContextOptions options;
         options.gpu = number<int>(argv[2]);
         options.hca = argv[3];
@@ -72,11 +72,29 @@ struct Session {
         if (std::getchar() == EOF)
             throw std::runtime_error("Missing target connection acknowledgement");
         check(io::activate_link(&link), "activate_link");
-
         check(musaMalloc(&page, kBlockBytes));
         check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+    }
+#endif
+
+    void open(char** argv) {
+        const auto block_id = number<uint64_t>(argv[5]);
+        if (std::strcmp(argv[1], "--local") == 0) {
+            io::LocalLinkOptions options;
+            options.gpu = number<int>(argv[2]);
+            options.index = number<uint32_t>(argv[3]);
+            options.ticks_per_us = number<uint32_t>(argv[4]);
+            check(io::open_local_link(options, &link), "open_local_link");
+            check(musaMalloc(&page, kBlockBytes));
+        } else {
+#ifdef MFLASHKV_MUSA_LOCAL_ONLY
+            throw std::runtime_error("Use --local with the local-only build");
+#else
+            open_roce(argv);
+#endif
+        }
         check(musaMalloc(&device, sizeof(Input)));
-        input.request = {block_id, buffer.view.address, buffer.view.lkey};
+        input.request = {block_id, page, buffer.view.lkey};
         input.count = 1;
         input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
         check(musaStreamCreateWithFlags(&stream, musaStreamNonBlocking));
@@ -99,8 +117,15 @@ struct Session {
     }
 
     int close(int exit_code) {
-        if (int rc = io::close_context(&context)) {
-            std::fprintf(stderr, "close_context: %s\n", std::strerror(-rc));
+        int rc;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+        if (context)
+            rc = io::close_context(&context);
+        else
+#endif
+            rc = io::close_link(&link);
+        if (rc) {
+            std::fprintf(stderr, "Closing MUSA resources: %s\n", std::strerror(-rc));
             return 1;
         }
         if (stream && musaStreamDestroy(stream) != musaSuccess)
