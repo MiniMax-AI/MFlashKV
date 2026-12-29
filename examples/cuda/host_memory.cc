@@ -10,7 +10,7 @@
 
 using namespace mflashkv;
 using example::check;
-namespace io = mflashkv::cuda;
+namespace io = mflashkv;
 
 namespace {
 using Clock = std::chrono::steady_clock;

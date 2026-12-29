@@ -13,14 +13,14 @@
 
 MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Each IoLink owns one NVMe I/O queue pair. Applications group requests by link and enqueue two stages on a native stream. The accelerator issues the first wave during submit and drains the batch during finish. The Linux target exports queues, data slots and doorbells.
 
-| Initiator | Data path | Public headers |
+| Initiator | Data path | Public API |
 |---|---|---|
-| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
-| [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
-| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [Batch descriptors](include/mflashkv/batch.hpp), [MUSA API](include/mflashkv/musa.hpp) |
-| [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
+| [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
+| [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [io.hpp](include/mflashkv/io.hpp) |
+| [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
+| [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
 
-The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::hip`, `mflashkv::musa` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP and MUSA use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## 🔥 News
 
@@ -57,15 +57,17 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
 
+For a GPU application, include `<mflashkv/io.hpp>` and link one GPU transport library. The Makefiles select the backend for the library and examples. External callers must use the [same backend and queue depth](API_IOLINK.md#gpu-transport) and rebuild against the new header.
+
 ## CUDA PureLRU
 
-[PureLRU](include/mflashkv/lru/cuda.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
+[PureLRU](include/mflashkv/lru.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
 
 ```sh
 make lru-cuda ARCH=sm_90
 ```
 
-Include `<mflashkv/lru/cuda.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv::cuda`.
+Include `<mflashkv/lru.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv`.
 
 1. Create an empty pool with `create_lru`. Use `seed_lru` to describe pages already in memory, in order from least to most recently used.
 2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.
@@ -118,7 +120,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `cuda::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -130,7 +132,7 @@ sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queu
 sudo "build/cuda-local/$ARCH/d256/read" --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
-For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On Ampere and Ada, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close the local links before stopping the target. A closed QID becomes available again when the target is reinitialized.
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin`. Slots default to DRAM. For GPU HBM, build with `make target-hbm TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm "$GPU" 0 1` and wait for `HBM READY`. HBM requires SSD peer DMA. On Ampere and Ada, [HBM reads](API_IOLINK.md#local-ssd) use one extra NVMe read per wave to make incoming writes visible to the GPU. The helper owns the HBM allocation for the session. Close the local links before stopping the target. With DRAM slots, the QID is reusable once the queue resets successfully on close. With HBM, reinitialize the target first.
 
 #### Shared local SSD
 
@@ -155,7 +157,7 @@ Close all links before STOP. It restores Linux polling. Controller reset and rec
 
 #### Host DRAM
 
-`cuda::open_host_memory_link` serves an `IoLink` from a 16-byte-aligned host buffer of `block_count` blocks instead of an SSD. It needs no target module or SSD, so it also runs on GPUs older than Ampere. Set `ARCH` to the GPU, for example `sm_75` for T4 or `sm_86` for A10 and RTX 30 series. Pinned or pageable memory works. Memory already pinned by the application, such as a view into a pinned PyTorch tensor, is used in place and stays pinned. Pageable memory is registered with `cudaHostRegister` and unregistered by `close_link`. The same `IoBatch` graphs work unchanged. `finish` copies each request's page between DRAM and the request address over PCIe, one warp per page, and rejects a batch with an out-of-range block with `IoCode::NotCompleted`. Use it for development and CI without an SSD, or as a DRAM tier in front of the SSD.
+`mflashkv::open_host_memory_link` serves an `IoLink` from a 16-byte-aligned host buffer of `block_count` blocks instead of an SSD. It needs no target module or SSD, so it also runs on GPUs older than Ampere. Set `ARCH` to the GPU, for example `sm_75` for T4 or `sm_86` for A10 and RTX 30 series. Pinned or pageable memory works. Memory already pinned by the application, such as a view into a pinned PyTorch tensor, is used in place and stays pinned. Pageable memory is registered with `cudaHostRegister` and unregistered by `close_link`. The same `IoBatch` graphs work unchanged. `finish` copies each request's page between DRAM and the request address over PCIe, one warp per page, and rejects a batch with an out-of-range block with `IoCode::NotCompleted`. Use it for development and CI without an SSD, or as a DRAM tier in front of the SSD.
 
 The [host_memory](examples/cuda/host_memory.cc) example checks reads, unaligned destinations, writes and out-of-range rejection, then compares batched read latency against copying the block IDs to the CPU, gathering on the CPU and sending one H2D copy.
 

@@ -19,7 +19,7 @@ endif
 CXX ?= g++
 NVCC := $(CUDA)/bin/nvcc
 # Keep the public layout and SDK headers in sync with every caller.
-override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
+override CPPFLAGS += -DMFLASHKV_BACKEND_CUDA -I$(ROOT)/include -I$(CUDA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
 # Keep TMA and native write ordering in forward-compatible PTX for Hopper and newer.
 PTX := $(patsubst sm_%,compute_%,$(firstword $(ARCH)))

@@ -1,17 +1,17 @@
 #pragma once
 #include "queue.cuh"
 
-namespace mflashkv::cuda::detail {
-// Host memory links have no queue: submit validates and claims the batch, and finish moves
+namespace mflashkv::detail {
+// Host memory links have no queue: submit validates and claims the batch with the issue CTA, and finish moves
 // every page with the whole CTA while the link's mapped DRAM is read or written over PCIe.
 __device__ inline void issue_host_memory(const IoBatch& b, Operation op) {
-    const auto lanes = group();
+    const IssueBlock lanes{threadIdx.x};
     auto* q = static_cast<DeviceLink*>(b.link);
     const uint32_t count = *b.requests.count;
     bool bad = count > b.requests.capacity;
     for (uint32_t i = lanes.rank; !bad && i < count; i += lanes.size)
         bad |= b.requests.items[i].block_id >= q->remote.nvme.block_count;
-    bad = __any_sync(lanes.mask, bad);
+    bad = lanes.any(bad);
     const uint32_t visible = min(count, b.requests.capacity);
     const auto code = bad ? IoCode::NotCompleted : IoCode::Pending;
     for (uint32_t i = lanes.rank; i < visible; i += lanes.size)
@@ -70,4 +70,4 @@ __device__ inline void finish_host_memory(const IoBatch& b) {
         q->state.submit.count = 0;
     }
 }
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail

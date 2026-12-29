@@ -1,22 +1,33 @@
 #pragma once
-#include "mflashkv/cuda_link.hpp"
+#include "link.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 
-namespace mflashkv::cuda::detail {
-// Each CTA dedicates a warp to one link; its leader updates the queue doorbells.
-struct Lanes {
-    unsigned mask;
-    uint32_t rank, size, leader;
+namespace mflashkv::detail {
+// The first wave uses the whole CTA. Finish reposts from warp 0.
+template <unsigned Width> struct ThreadGroup {
+    static constexpr unsigned size = Width;
+    static constexpr unsigned mask = 0xffffffffu, leader = 0;
+    uint32_t rank;
+
+    __device__ bool any(bool value) const {
+        return size == 32 ? __any_sync(mask, value) : __syncthreads_or(value);
+    }
+    __device__ bool all(bool value) const {
+        return size == 32 ? __all_sync(mask, value) : __syncthreads_and(value);
+    }
 };
+using Lanes = ThreadGroup<32>;
+using IssueBlock = ThreadGroup<256>;
+
 __device__ __forceinline__ Lanes group() {
-    uint32_t lane;
-    asm("mov.u32 %0, %%laneid;" : "=r"(lane));
-    const uint32_t size = blockDim.x >= 32 ? 32u : blockDim.x;
-    return {size == 32 ? 0xffffffffu : (1u << size) - 1u, lane, size, 0u};
+    return {threadIdx.x % 32};
 }
-__device__ __forceinline__ void sync(const Lanes& L) {
-    __syncwarp(L.mask);
+template <unsigned Width> __device__ __forceinline__ void sync(const ThreadGroup<Width>& L) {
+    if constexpr (Width == 32)
+        __syncwarp(L.mask);
+    else
+        __syncthreads();
 }
 // A broadcast is also a memory barrier among the lanes: the leader's queue
 // updates that precede it are visible to the others afterwards (a shuffle
@@ -96,4 +107,4 @@ __device__ inline bool consume_cq(DeviceLink* q, const Lanes& L, const SubmitSta
     return true;
 }
 
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail

@@ -1,4 +1,4 @@
-#include <mflashkv/lru/cuda.hpp>
+#include <mflashkv/lru.hpp>
 #include "lru.cuh"
 
 #include <algorithm>
@@ -6,7 +6,7 @@
 #include <memory>
 #include <new>
 
-namespace mflashkv::cuda {
+namespace mflashkv {
 using namespace lru_detail;
 
 struct PureLRU {
@@ -145,4 +145,4 @@ cudaError_t access_lru(PureLRU* lru, const int* keys, const int* count, int capa
     void* args[] = {&p, &keys, &slots, &misses, &limit, &count};
     return cudaLaunchCooperativeKernel(counted_access_kernel, ctas, kThreads, args, 0, stream);
 }
-} // namespace mflashkv::cuda
+} // namespace mflashkv

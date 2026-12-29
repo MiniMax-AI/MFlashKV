@@ -1,8 +1,8 @@
-#include "mflashkv/hip.hpp"
+#include "link.hpp"
 #include "batch.hpp"
 #include <hip/hip_runtime.h>
 
-namespace mflashkv::hip {
+namespace mflashkv {
 namespace {
 __global__ void issue(const IoBatch* batches, Operation op) {
     __shared__ detail::Scratch scratch;
@@ -69,7 +69,7 @@ int launch_status(hipError_t e) {
 }
 } // namespace
 
-int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Operation op) {
+int submit_batches(const IoBatch* batches, uint32_t n, Stream stream, Operation op) {
     if (!n)
         return 0;
     if (!batches || (op != Operation::Read && op != Operation::Write))
@@ -78,7 +78,7 @@ int submit_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, Opera
     return launch_status(hipGetLastError());
 }
 
-int finish_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, ReadPolicy policy) {
+int finish_batches(const IoBatch* batches, uint32_t n, Stream stream, ReadPolicy policy) {
     if (!n)
         return 0;
     if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
@@ -86,4 +86,4 @@ int finish_batches(const IoBatch* batches, uint32_t n, hipStream_t stream, ReadP
     finish<<<n, detail::kLanes, 0, stream>>>(batches);
     return launch_status(hipGetLastError());
 }
-} // namespace mflashkv::hip
+} // namespace mflashkv

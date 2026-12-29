@@ -12,9 +12,9 @@ int main(int argc, char** argv) {
     int exit_code = 0;
     try {
         session.open(argv);
-        session.run_graph([](const IoBatch* batch, cudaStream_t stream) {
-            const int rc = mflashkv::cuda::submit_batches(batch, 1, stream, Operation::Read);
-            return rc ? rc : mflashkv::cuda::finish_batches(batch, 1, stream);
+        session.run_graph([](const IoBatch* batch, Stream stream) {
+            const int rc = mflashkv::submit_batches(batch, 1, stream, Operation::Read);
+            return rc ? rc : mflashkv::finish_batches(batch, 1, stream);
         });
 
         uint8_t block[kBlockBytes];

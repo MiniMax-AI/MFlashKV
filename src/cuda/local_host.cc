@@ -9,7 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 static int import_range(LinkRemoteDevice& remote, const mflashkv_endpoint& e, uint32_t ssd_id,
                         uint64_t first, uint64_t count) {
     if (e.abi != MFLASHKV_ABI || !e.qid || !e.nsid || e.buffer_slots != e.depth ||
@@ -127,8 +127,8 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
         if (int rc = cuda_error(cuIpcOpenMemHandle(&ptr, handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)))
             throw rc;
         sq = reinterpret_cast<uint8_t*>(ptr);
-        cq = sq + MFLASHKV_SQ_BYTES;
-        pool = sq + MFLASHKV_QUEUE_BYTES;
+        cq = sq + sq_bytes;
+        pool = cq + cq_bytes;
     } else {
         if (e.buffer_kind == MFLASHKV_BUFFER_SHARED) {
             auto ring = [&](off_t offset, uint32_t bytes, uint32_t flag) {
@@ -153,7 +153,8 @@ static int return_shared_queue(const IoLink& link) {
     if (!link.device) // Open failed before the queue was published.
         return ioctl(fd, MFLASHKV_LOCAL_CANCEL, nullptr) ? -errno : 0;
     LinkStateDevice state;
-    if (int rc = cuda_error(cudaMemcpy(&state, &link.device->state, sizeof(state), cudaMemcpyDeviceToHost)))
+    const auto* device = link.resources->device;
+    if (int rc = cuda_error(cudaMemcpy(&state, &device->state, sizeof(state), cudaMemcpyDeviceToHost)))
         return rc;
     if (state.fault)
         return -EIO;
@@ -163,9 +164,9 @@ static int return_shared_queue(const IoLink& link) {
     mflashkv_shared_queue final{n.sq_tail, n.cq_head, n.cq_phase, 0, 0};
     return ioctl(fd, MFLASHKV_LOCAL_RETURN, &final) ? -errno : 0;
 }
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail
 
-namespace mflashkv::cuda {
+namespace mflashkv {
 int open_local_link(const LocalLinkOptions& o, IoLink* link) {
     if (!link || link->transport != LinkTransport::None || !o.target_device || !o.timeout_ns ||
         o.timeout_ns > INT64_MAX)
@@ -221,7 +222,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         if (int rc = detail::import_slots(initial.remote, e))
             throw rc;
         detail::map_staging(*r, initial.remote.memory, claim);
-        link->remote = {{}, initial.remote.nvme, initial.remote.memory};
+        link->remote = {initial.remote.nvme, initial.remote.memory};
         if (e.buffer_kind == MFLASHKV_BUFFER_SHARED) {
             const auto& s = claim.shared;
             initial.remote.nvme.first_block += s.partition_start;
@@ -231,6 +232,7 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         detail::checked(cudaStreamSynchronize(nullptr));
         link->device = r->device;
+        link->diagnostics = {&r->device->state.fault, &r->device->statistics};
         r->lifecycle = LinkLifecycle::Ready;
         return 0;
     } catch (const std::bad_alloc&) {
@@ -289,7 +291,7 @@ int open_host_memory_link(const HostMemoryLinkOptions& o, IoLink* link) {
         initial.transport = LinkTransport::HostMemory;
         initial.remote.nvme.block_count = o.block_count;
         initial.remote.memory.data = {reinterpret_cast<uintptr_t>(blocks), 0, 0};
-        link->remote = {{}, initial.remote.nvme, initial.remote.memory};
+        link->remote = {initial.remote.nvme, initial.remote.memory};
         detail::checked(cudaMalloc(&r->device, sizeof(initial)));
         detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         detail::checked(cudaStreamSynchronize(nullptr));
@@ -343,6 +345,7 @@ int close_link(IoLink* link) {
             return rc;
         r->device = nullptr;
         link->device = nullptr;
+        link->diagnostics = {};
     }
     while (!r->mappings.empty()) {
         auto& m = r->mappings.back();
@@ -372,4 +375,4 @@ int close_link(IoLink* link) {
     link->transport = LinkTransport::None;
     return rc;
 }
-} // namespace mflashkv::cuda
+} // namespace mflashkv

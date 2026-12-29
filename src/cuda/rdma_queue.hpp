@@ -1,8 +1,8 @@
 #pragma once
-#include "mflashkv/cuda_link.hpp"
+#include "link.hpp"
 #include <doca_gpunetio_verbs_def.h>
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 inline constexpr uint32_t kReadSge = 16;
 // RNIC SQ/CQ entries per link, sized for the deepest queue this build accepts:
 // a full batch's issue chain and first finish chain are reserved together
@@ -18,4 +18,4 @@ struct alignas(4096) RdmaQueue {
     uint64_t ordering_scratch = 0;
     uint32_t lkey = 0;
 };
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail

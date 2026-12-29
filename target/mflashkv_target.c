@@ -40,7 +40,7 @@
 #include "nvme_qos.h"
 
 #define DEPTH 16
-#define KT_DATA_CHUNKS (MFLASHKV_DATA_BYTES / MFLASHKV_DATA_CHUNK_BYTES)
+#define KT_DATA_CHUNKS (MFLASHKV_DATA_BYTES(MFLASHKV_DEPTH) / MFLASHKV_DATA_CHUNK_BYTES)
 static char *bdfs[MFLASHKV_MAX_TARGETS],*serials[MFLASHKV_MAX_TARGETS];
 static unsigned int nbdfs,nserials;
 module_param_array(bdfs,charp,&nbdfs,0400);
@@ -82,8 +82,8 @@ static unsigned int rd_atomic=16;
 module_param(rd_atomic,uint,0400);
 MODULE_PARM_DESC(rd_atomic,"Outstanding RDMA READ/ATOMIC per QP, responder and requester (1..16); the GPU side must use the same value");
 #endif
-/* Runtime depths share one endpoint ABI. DRAM queues and payload pools
- * are sized by each QID's actual depth; HBM buffers keep the ABI maximum. */
+/* Runtime depths share one endpoint ABI. DRAM and HBM queues and payload
+ * pools are sized by each QID's actual depth. */
 static unsigned int queue_depth=256;
 static unsigned int queue_count=MFLASHKV_QPS;
 module_param(queue_count,uint,0400);
@@ -157,6 +157,7 @@ struct kt_target {
     void *data[KT_DATA_CHUNKS];
     dma_addr_t data_dma[KT_DATA_CHUNKS],data_nic[KT_DATA_CHUNKS];
     unsigned int data_chunks,data_nic_mapped;
+    unsigned int index;
     u16 atail,ahead,acid;
     u8 aphase;
     bool admin_desynced; /* Shared admin queue: cleared by controller teardown. */
@@ -246,13 +247,14 @@ static void free_dram(struct device *dev,size_t bytes,void *cpu,dma_addr_t dma)
     dma_unmap_page(dev,dma,bytes,DMA_BIDIRECTIONAL);
     __free_pages(virt_to_page(cpu),get_order(bytes));
 }
+#define MFLASHKV_SLOT_FILL 0xa5
 static int alloc_slots(struct kt_target *q)
 {
     unsigned int slots=0, c;
     q->pool_bytes=(size_t)q->ep.buffer_slots*4096;
     for(c=0;(size_t)c*MFLASHKV_DATA_CHUNK_BYTES<q->pool_bytes;c++) {
         size_t bytes=chunk_bytes(q,c);
-        int ret=alloc_dram(&q->ssd->dev,bytes,0xa5,&q->data[c],&q->data_dma[c]);
+        int ret=alloc_dram(&q->ssd->dev,bytes,MFLASHKV_SLOT_FILL,&q->data[c],&q->data_dma[c]);
         if(ret)return ret;
         q->data_chunks++;
         ret=mflashkv_append_dma_slots(q->ep.data_dma,&slots,MFLASHKV_DEPTH,q->data_dma[c],bytes);
@@ -277,10 +279,11 @@ static int admin_submit(struct kt_target *t,struct nvme_command *cmd)
 {
     struct nvme_completion *cq=t->admin+PAGE_SIZE;
     unsigned long end=jiffies+msecs_to_jiffies(5000);
-    u16 cid,status;
+    u16 status;
     if(t->admin_desynced)return -EIO;
-    cid=++t->acid;
-    cmd->common.command_id=cpu_to_le16(cid);
+    /* Repeated queue resets can wrap the admin CID. Skip 0xffff as for I/O. */
+    t->acid=(t->acid+1)%0xffff;
+    cmd->common.command_id=cpu_to_le16(t->acid);
     ((struct nvme_command*)t->admin)[t->atail]=*cmd;
     dma_wmb();t->atail=(t->atail+1)%DEPTH;
     writel(t->atail,t->bar+NVME_REG_DBS);
@@ -291,14 +294,15 @@ static int admin_submit(struct kt_target *t,struct nvme_command *cmd)
         usleep_range(50,100);
     } while(1);
     dma_rmb();
-    if(le16_to_cpu(cq[t->ahead].command_id)!=cid){t->admin_desynced=true;return -EIO;}
+    if(le16_to_cpu(cq[t->ahead].command_id)!=t->acid){t->admin_desynced=true;return -EIO;}
     t->admin_result=le32_to_cpu(cq[t->ahead].result.u32);
     if(++t->ahead==DEPTH){t->ahead=0;t->aphase^=1;}
     writel(t->ahead,t->bar+NVME_REG_DBS+t->ep.db_stride);
     return (status>>1)?-EIO:0;
 }
-static int create_io_queues(struct kt_target *controller,struct kt_target *q)
+static int create_io_queues(struct kt_target *q)
 {
+    struct kt_target *controller=targets[q->index];
     struct nvme_command cmd={};
     int ret;
     cmd.create_cq.opcode=nvme_admin_create_cq;
@@ -313,7 +317,9 @@ static int create_io_queues(struct kt_target *controller,struct kt_target *q)
     cmd.create_sq.sq_flags=cpu_to_le16(mflashkv_qos_sq_flags(use_wrr,
         use_wrr?queue_priorities[q->ep.qid-1]:0));
     /* On failure the controller may still own the CQ: STOP must precede unmap. */
-    return admin_submit(controller,&cmd);
+    ret=admin_submit(controller,&cmd);
+    if(!ret)live_qps[q->index]++;
+    return ret;
 }
 static unsigned int nvme_lba_bytes(const struct nvme_id_ns *ns)
 {
@@ -415,23 +421,22 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     if((t->admin_result&65535)<queue_count-1 || (t->admin_result>>16)<queue_count-1)return -ENOSPC;
     for(j=0;j<queue_count;j++) {
         struct kt_target *q=&targets[index][j];
-        q->ssd=t->ssd;q->bar=t->bar;
+        q->index=index;q->ssd=t->ssd;q->bar=t->bar;
         q->ep.abi=MFLASHKV_ABI;q->ep.qid=j+1;
         q->ep.depth=qid_depth(j);
         q->ep.buffer_slots=q->ep.depth;q->ep.nsid=1;
         q->ep.db_stride=t->ep.db_stride;q->ep.lba_bytes=t->ep.lba_bytes;q->ep.ns_blocks=t->ep.ns_blocks;
         q->ep.buffer_kind=hbm?MFLASHKV_BUFFER_HBM:MFLASHKV_BUFFER_DRAM;
+        q->queue_bytes=MFLASHKV_QUEUE_BYTES(q->ep.depth);
         if(hbm) {
-            q->pool_bytes=MFLASHKV_DATA_BYTES;
+            q->pool_bytes=MFLASHKV_DATA_BYTES(q->ep.depth);
         } else {
-            const size_t sq_bytes=(size_t)q->ep.depth*64;
-            q->queue_bytes=sq_bytes+(size_t)q->ep.depth*16;
+            const size_t sq_bytes=MFLASHKV_SQ_BYTES(q->ep.depth);
             ret=alloc_dram(&t->ssd->dev,q->queue_bytes,0,&q->queues,&q->queues_dma);
             if(ret)return ret;
             q->sq_dma=q->queues_dma;q->cq_dma=q->queues_dma+sq_bytes;
             ret=alloc_slots(q);if(ret)return ret;
-            ret=create_io_queues(t,q);if(ret)return ret;
-            live_qps[index]++;
+            ret=create_io_queues(q);if(ret)return ret;
         }
         created[index]++;
     }
@@ -483,9 +488,9 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
 {
     struct kt_target *t;
     struct scatterlist *sg;
-    unsigned int i,slots=0;
+    unsigned int i,slots=0,pages,sq_pages,cq_pages;
     __u64 *dma;
-    size_t remaining=MFLASHKV_HBM_BYTES;
+    size_t remaining;
     int ret;
     if(!hbm || r->reserved || r->dma_buf_fd<0 || r->index>=nbdfs ||
        !r->qid || r->qid>queue_count)return -EINVAL;
@@ -494,27 +499,32 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
     for(i=0;i<queue_count;i++)
         if(targets[r->index][i].hbm_owner && targets[r->index][i].hbm_owner!=owner)return -EBUSY;
     if(t->state!=MFLASHKV_NVME_READY || t->hbm_buffer)return -EBUSY;
-    dma=kmalloc_array(MFLASHKV_HBM_PAGES,sizeof(*dma),GFP_KERNEL);
+    remaining=MFLASHKV_HBM_BYTES(t->ep.depth);
+    pages=MFLASHKV_HBM_PAGES(t->ep.depth);
+    sq_pages=MFLASHKV_SQ_BYTES(t->ep.depth)/PAGE_SIZE;
+    cq_pages=MFLASHKV_CQ_BYTES(t->ep.depth)/PAGE_SIZE;
+    dma=kmalloc_array(pages,sizeof(*dma),GFP_KERNEL);
     if(!dma)return -ENOMEM;
     t->hbm_buffer=dma_buf_get(r->dma_buf_fd);
     if(IS_ERR(t->hbm_buffer)){ret=PTR_ERR(t->hbm_buffer);t->hbm_buffer=NULL;goto free;}
-    if(t->hbm_buffer->size!=MFLASHKV_HBM_BYTES){ret=-EINVAL;goto fail;}
+    if(t->hbm_buffer->size!=remaining){ret=-EINVAL;goto fail;}
     ret=hbm_map(t->hbm_buffer,&t->ssd->dev,&t->hbm_ssd);if(ret)goto fail;
     for_each_sg(t->hbm_ssd.sgt->sgl,sg,t->hbm_ssd.sgt->nents,i) {
         size_t take=min_t(size_t,remaining,sg_dma_len(sg));
         /* Exporters may map trailing GPU-page padding beyond the logical FD. */
-        ret=mflashkv_append_dma_slots(dma,&slots,MFLASHKV_HBM_PAGES,
+        ret=mflashkv_append_dma_slots(dma,&slots,pages,
                                   sg_dma_address(sg),take);
         if(ret)goto fail;
         remaining-=take;
         if(!remaining)break;
     }
-    if(remaining || slots!=MFLASHKV_HBM_PAGES){ret=-EINVAL;goto fail;}
-    ret=mflashkv_contiguous_dma_slots(dma,slots,0,MFLASHKV_SQ_BYTES/PAGE_SIZE);
-    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,MFLASHKV_SQ_BYTES/PAGE_SIZE,MFLASHKV_CQ_BYTES/PAGE_SIZE);
+    if(remaining || slots!=pages){ret=-EINVAL;goto fail;}
+    ret=mflashkv_contiguous_dma_slots(dma,slots,0,sq_pages);
+    if(!ret)ret=mflashkv_contiguous_dma_slots(dma,slots,sq_pages,cq_pages);
     if(ret)goto fail;
-    t->sq_dma=dma[0];t->cq_dma=dma[MFLASHKV_SQ_BYTES/PAGE_SIZE];
-    memcpy(t->ep.data_dma,dma+MFLASHKV_QUEUE_BYTES/PAGE_SIZE,sizeof(t->ep.data_dma));
+    t->sq_dma=dma[0];t->cq_dma=dma[sq_pages];
+    memset(t->ep.data_dma,0,sizeof(t->ep.data_dma));
+    memcpy(t->ep.data_dma,dma+sq_pages+cq_pages,t->ep.buffer_slots*sizeof(t->ep.data_dma[0]));
     t->hbm_owner=owner;
     kfree(dma);
     return 0;
@@ -526,14 +536,35 @@ free:
     kfree(dma);return ret;
 }
 #ifdef MFLASHKV_TARGET_LOCAL
-static int prepare_hbm_queue(struct kt_target *q,unsigned int index)
+static int prepare_hbm_queue(struct kt_target *q)
 {
-    int ret;
     if(!hbm)return 0; /* DRAM queues were created at controller startup. */
     if(!q->hbm_owner)return -ENODATA;
-    ret=create_io_queues(&targets[index][0],q);
-    if(!ret)live_qps[index]++;
-    return ret;
+    return create_io_queues(q);
+}
+/* Exclusive DRAM queues only. A new claim expects zeroed queue memory and fresh
+ * head, tail and phase, so delete the NVMe pair and create it again. Deleting the
+ * SQ makes the controller finish or abort its commands before it completes. */
+static int recycle_io_queues(struct kt_target *q)
+{
+    struct kt_target *controller=targets[q->index];
+    struct nvme_command cmd={};
+    unsigned int i;
+    int ret;
+    lockdep_assert_held(&target_lock);
+    cmd.delete_queue.opcode=nvme_admin_delete_sq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    ret=admin_submit(controller,&cmd);if(ret)return ret;
+    live_qps[q->index]--;
+    memset(&cmd,0,sizeof(cmd));
+    cmd.delete_queue.opcode=nvme_admin_delete_cq;
+    cmd.delete_queue.qid=cpu_to_le16(q->ep.qid);
+    ret=admin_submit(controller,&cmd);if(ret)return ret;
+    /* No commands remain. Restore the fill used at allocation so the next claim
+     * cannot read the previous owner's blocks. */
+    for(i=0;i<q->data_chunks;i++)memset(q->data[i],MFLASHKV_SLOT_FILL,chunk_bytes(q,i));
+    memset(q->queues,0,q->queue_bytes);
+    return create_io_queues(q);
 }
 #ifdef MFLASHKV_SHARED
 #include "shared_nvme.h"
@@ -637,7 +668,7 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
         break;
     }
     case MFLASHKV_LOCAL_CLAIM:
-        ret=local_claim(f,t,r->index,(void __user *)arg);
+        ret=local_claim(f,t,(void __user *)arg);
         break;
 #endif
 #ifdef MFLASHKV_TARGET_VERBS
@@ -645,7 +676,7 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
         const char *target_hca=nssd_hcas?ssd_hcas[r->index]:hca;
         if(t->state!=MFLASHKV_NVME_READY){ret=-EBUSY;break;}
         if(!target_hca){ret=-ENODEV;break;}
-        ret=prepare_hbm_queue(t,r->index);
+        ret=prepare_hbm_queue(t);
         if(!ret)ret=transport_prepare(t,target_hca);
         if(ret)t->state=MFLASHKV_FAULTED;
         break;
@@ -685,7 +716,14 @@ static int target_release(struct inode *inode,struct file *file)
             q->state=q->state==MFLASHKV_LOCAL_RETIRED?MFLASHKV_NVME_READY:MFLASHKV_FAULTED;
         else
 #endif
-        q->state=MFLASHKV_LOCAL_RETIRED;
+        if(hbm || lifecycle!=READY)
+            q->state=MFLASHKV_LOCAL_RETIRED;
+        else {
+            int rc=recycle_io_queues(q);
+            q->state=rc?MFLASHKV_FAULTED:MFLASHKV_NVME_READY;
+            if(rc)pr_err("mflashkv_target: %s QID %u reset failed (%d); stop the target before reuse\n",
+                         bdfs[q->index],q->ep.qid,rc);
+        }
     }
 #endif
     for(i=0;i<nbdfs;i++)for(j=0;j<queue_count;j++)

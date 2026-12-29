@@ -1,7 +1,7 @@
 #pragma once
 #include "rdma.hpp"
 
-namespace mflashkv::hip::detail {
+namespace mflashkv::detail {
 // On rejection no command or payload has been posted. Write block uniqueness is
 // a caller invariant. Each request's address and lkey refer to the same registration.
 __device__ inline bool submit_wave(DeviceLink* q, const Lanes& L, Operation op, const IoRequest* req,
@@ -166,4 +166,4 @@ __device__ inline WaveResult finish_wave(DeviceLink* q, const Lanes& L, const Su
     sync();
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
-} // namespace mflashkv::hip::detail
+} // namespace mflashkv::detail

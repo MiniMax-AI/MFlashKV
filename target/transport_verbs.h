@@ -118,6 +118,7 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     struct ib_qp_attr attr={};
     struct ib_port_attr port_attr;
     union ib_gid gid;
+    const size_t sq_bytes=MFLASHKV_SQ_BYTES(t->ep.depth),cq_bytes=MFLASHKV_CQ_BYTES(t->ep.depth);
     int ret;
     if(hbm && !t->hbm_buffer)return -ENODATA;
     t->ibdev=ib_device_get_by_name(target_hca,RDMA_DRIVER_MLX5);
@@ -143,13 +144,12 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     if(!t->ep.qpn || t->ep.qpn>0xffffff)return -EPROTO;
     if(hbm) {
         ret=hbm_map(t->hbm_buffer,t->ibdev->dma_device,&t->hbm_nic);if(ret)return ret;
-        ret=prepare_hbm_mr(t,0,0,MFLASHKV_SQ_BYTES,IB_ACCESS_REMOTE_WRITE|IB_ACCESS_REMOTE_READ,&t->ep.sq);if(ret)return ret;
-        ret=prepare_hbm_mr(t,1,MFLASHKV_SQ_BYTES,MFLASHKV_CQ_BYTES,IB_ACCESS_REMOTE_READ,&t->ep.cq);if(ret)return ret;
-        ret=prepare_hbm_mr(t,2,MFLASHKV_QUEUE_BYTES,MFLASHKV_DATA_BYTES,IB_ACCESS_REMOTE_READ|IB_ACCESS_REMOTE_WRITE,&t->ep.data);
+        ret=prepare_hbm_mr(t,0,0,sq_bytes,IB_ACCESS_REMOTE_WRITE|IB_ACCESS_REMOTE_READ,&t->ep.sq);if(ret)return ret;
+        ret=prepare_hbm_mr(t,1,sq_bytes,cq_bytes,IB_ACCESS_REMOTE_READ,&t->ep.cq);if(ret)return ret;
+        ret=prepare_hbm_mr(t,2,t->queue_bytes,t->pool_bytes,IB_ACCESS_REMOTE_READ|IB_ACCESS_REMOTE_WRITE,&t->ep.data);
     }else {
-        const size_t sq_bytes=(size_t)t->ep.depth*64;
         ret=prepare_mr(t,0,t->queues,0,sq_bytes,IB_ACCESS_REMOTE_WRITE|IB_ACCESS_REMOTE_READ,false,&t->ep.sq);if(ret)return ret;
-        ret=prepare_mr(t,1,t->queues+sq_bytes,0,(size_t)t->ep.depth*16,IB_ACCESS_REMOTE_READ,false,&t->ep.cq);if(ret)return ret;
+        ret=prepare_mr(t,1,t->queues+sq_bytes,0,cq_bytes,IB_ACCESS_REMOTE_READ,false,&t->ep.cq);if(ret)return ret;
         ret=prepare_data_mr(t,&t->ep.data);
     }
     if(ret)return ret;

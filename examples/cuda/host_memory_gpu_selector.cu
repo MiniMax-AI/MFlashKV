@@ -5,7 +5,7 @@
 
 using namespace mflashkv;
 using example::check;
-namespace io = mflashkv::cuda;
+namespace io = mflashkv;
 constexpr uint32_t blocks = 16384;
 constexpr uint32_t capacity = 512;
 constexpr uint32_t words = kBlockBytes / sizeof(uint32_t);

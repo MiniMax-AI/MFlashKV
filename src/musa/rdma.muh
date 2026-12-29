@@ -1,8 +1,8 @@
 #pragma once
-#include "mflashkv/musa.hpp"
+#include "link.hpp"
 #include <musa_runtime.h>
 
-namespace mflashkv::musa {
+namespace mflashkv {
 namespace {
 inline constexpr unsigned kLanes = 32;
 inline constexpr unsigned kFusedWindow = 64;
@@ -160,4 +160,4 @@ __device__ void fail(DeviceLink& d) {
     }
 }
 } // namespace
-} // namespace mflashkv::musa
+} // namespace mflashkv

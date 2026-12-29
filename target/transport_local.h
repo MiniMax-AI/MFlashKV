@@ -20,7 +20,7 @@ static unsigned long local_sqdb(struct kt_target *q)
     return NVME_REG_DBS + 2UL * q->ep.qid * q->ep.db_stride;
 }
 
-static int local_claim(struct file *file, struct kt_target *q, unsigned int index,
+static int local_claim(struct file *file, struct kt_target *q,
                        struct mflashkv_local_claim __user *out)
 {
     int ret;
@@ -36,7 +36,7 @@ static int local_claim(struct file *file, struct kt_target *q, unsigned int inde
     if (hbm) {
         if (!q->hbm_owner || !q->has_ipc) return -ENODATA;
         if (copy_to_user(&out->ipc, &q->ipc, sizeof(q->ipc))) return -EFAULT;
-        ret = prepare_hbm_queue(q, index);
+        ret = prepare_hbm_queue(q);
         if (ret) { q->state = MFLASHKV_FAULTED; return ret; }
     }
     q->ep.sqdb.addr = offset_in_page(local_sqdb(q));

@@ -1,7 +1,7 @@
 #pragma once
 #include "queue.cuh"
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 inline constexpr unsigned kLocalReadWarps = 16;
 inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
 
@@ -29,7 +29,8 @@ __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
 }
 
 // The application page can begin at any byte address.
-__device__ inline void copy_page(const Lanes& lanes, uint8_t* dst, const uint8_t* src) {
+template <class Group>
+__device__ inline void copy_page(const Group& lanes, uint8_t* dst, const uint8_t* src) {
     if (((uintptr_t(dst) | uintptr_t(src)) & (alignof(uint4) - 1)) == 0) {
         for (uint32_t i = lanes.rank; i < kBlockBytes / sizeof(uint4); i += lanes.size)
             reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
@@ -39,19 +40,22 @@ __device__ inline void copy_page(const Lanes& lanes, uint8_t* dst, const uint8_t
     }
 }
 
-// Called by the leader after all SQ/data stores (or CQ reads) have joined the warp.
+// Called by the leader after all SQ/data stores or CQ reads have joined.
 __device__ inline void nvme_doorbell(uint64_t addr, uint32_t value) {
     asm volatile("fence.acq_rel.sys;\n\tst.global.mmio.relaxed.sys.u32 [%0], %1;" ::"l"(addr), "r"(value)
                  : "memory");
 }
 
-__device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation op, const IoRequest* req,
+template <class Group>
+__device__ inline bool post_local(DeviceLink* q, const Group& lanes, Operation op, const IoRequest* req,
                                   uint32_t n, IoStatus* results, uint32_t tail) {
     const auto& nv = q->remote.nvme;
-    bool bad = false;
-    for (uint32_t i = lanes.rank; i < n; i += lanes.size)
+    // Most waves fit in one pass. Keep the first checked ID in a register.
+    const uint64_t first_id = lanes.rank < n ? req[lanes.rank].block_id : 0;
+    bool bad = first_id >= nv.block_count;
+    for (uint32_t i = lanes.rank + lanes.size; i < n; i += lanes.size)
         bad |= req[i].block_id >= nv.block_count;
-    if (__any_sync(lanes.mask, bad) || q->state.fault)
+    if (lanes.any(bad) || q->state.fault)
         return false;
     const bool write = op == Operation::Write;
     if (write)
@@ -59,8 +63,9 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
             copy_page(lanes, slot_address(q, i), req[i].address);
     auto* sq = reinterpret_cast<nvme::Command*>(q->remote.memory.sq.addr);
     for (uint32_t i = lanes.rank; i < n; i += lanes.size) {
+        const uint64_t id = i == lanes.rank ? first_id : req[i].block_id;
         const uint32_t pos = nvme::ring_advance(q->state.nvme.sq_tail, i, nv.depth);
-        sq[pos] = block_command(q, op, i, req[i].block_id);
+        sq[pos] = block_command(q, op, i, id);
         results[i] = {IoCode::Pending};
     }
     sync(lanes);
@@ -273,4 +278,4 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, con
     sync(lanes);
     return errors ? WaveResult::NvmeError : WaveResult::Success;
 }
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail

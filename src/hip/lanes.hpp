@@ -3,7 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
-namespace mflashkv::hip::detail {
+namespace mflashkv::detail {
 inline constexpr uint32_t kLanes = 32;
 // Block-shared words the lanes of one link use to agree on a value.
 struct Scratch {
@@ -53,4 +53,4 @@ __device__ inline uint64_t now_ns(uint64_t wall_clock_hz) {
     const uint64_t ticks = wall_clock64();
     return ticks / wall_clock_hz * 1000000000ULL + ticks % wall_clock_hz * 1000000000ULL / wall_clock_hz;
 }
-} // namespace mflashkv::hip::detail
+} // namespace mflashkv::detail

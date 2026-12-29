@@ -1,10 +1,10 @@
 #pragma once
 // Device-side RDMA transport for the HIP backend, on rocm-xio's rdma-ep.
 #include "lanes.hpp"
-#include "mflashkv/hip_link.hpp"
+#include "link.hpp"
 #include <queue-pair.hpp>
 
-namespace mflashkv::hip::detail {
+namespace mflashkv::detail {
 // WQEs written between NIC doorbells. rocm-xio waits for a free SQ entry
 // before writing one, so unrung WQEs must stay well below the RNIC SQ depth.
 inline constexpr uint32_t kRingBatch = 16;
@@ -48,4 +48,4 @@ __device__ inline void rma(DeviceLink* q, bool write, mflashkv_region r, uint64_
     if (!write && ++q->state.nic.reads_in_flight >= q->rd_atomic)
         drain(q);
 }
-} // namespace mflashkv::hip::detail
+} // namespace mflashkv::detail

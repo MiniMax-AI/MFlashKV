@@ -2,7 +2,7 @@
 
 #include <cuda_runtime_api.h>
 
-namespace mflashkv::cuda {
+namespace mflashkv {
 
 // One metadata pool on the current GPU. The application owns the slot payloads.
 struct PureLRU;
@@ -35,4 +35,4 @@ LruView lru_view(const PureLRU* lru);
 [[nodiscard]] cudaError_t access_lru(PureLRU* lru, const int* keys, const int* count, int capacity,
                                      int* slots, bool* misses, int* evicted_keys, cudaStream_t stream);
 
-} // namespace mflashkv::cuda
+} // namespace mflashkv

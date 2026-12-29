@@ -21,9 +21,9 @@ int main(int argc, char** argv) {
         session.open(argv);
         example::check(
             cudaMemcpyAsync(session.page, block, sizeof(block), cudaMemcpyHostToDevice, session.stream));
-        session.run_graph([](const IoBatch* batch, cudaStream_t stream) {
-            const int rc = mflashkv::cuda::submit_batches(batch, 1, stream, Operation::Write);
-            return rc ? rc : mflashkv::cuda::finish_batches(batch, 1, stream);
+        session.run_graph([](const IoBatch* batch, Stream stream) {
+            const int rc = mflashkv::submit_batches(batch, 1, stream, Operation::Write);
+            return rc ? rc : mflashkv::finish_batches(batch, 1, stream);
         });
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
