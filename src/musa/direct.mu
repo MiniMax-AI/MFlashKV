@@ -3,6 +3,7 @@
 #include <musa_runtime.h>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <new>
 #include <sys/mman.h>
@@ -118,6 +119,9 @@ struct LocalController {
     size_t bytes{};
     bool registered{}, prepared{}, release_failed{};
     unsigned refs{};
+    unsigned qid_stride{1};
+    uint32_t doorbell_mode{0};
+    DoorbellSerializer* doorbell_serializer{};
     // The driver pins every queue until the controller-wide RELEASE.
     void* raw[kMaxQueues][4]{};
     LinkResources resources[kMaxQueues]{};
@@ -149,6 +153,16 @@ static int prepare(LocalController& c, const LocalLinkOptions& o, unsigned count
         return -ENOTSUP;
     if (o.first_block >= p.nsze || o.block_count > p.nsze - o.first_block)
         return -EINVAL;
+    if (const char* m = std::getenv("MFLASHKV_DB_MODE"))
+        c.doorbell_mode = uint32_t(std::strtoul(m, nullptr, 10));
+    if (const char* s = std::getenv("MFLASHKV_QID_STRIDE"))
+        c.qid_stride = unsigned(std::strtoul(s, nullptr, 10));
+    else if (c.doorbell_mode == 3)
+        c.qid_stride = 8;
+    if (!c.qid_stride)
+        c.qid_stride = 1;
+    if (o.qid + (count - 1) * c.qid_stride > 65535u)
+        return -EINVAL;
 
     char path[96];
     std::snprintf(path, sizeof path, "/sys/bus/pci/devices/%04x:%02x:%02x.%u/resource0", o.index >> 16,
@@ -157,7 +171,8 @@ static int prepare(LocalController& c, const LocalLinkOptions& o, unsigned count
     if (barfd < 0)
         return -errno;
     struct stat st{};
-    const uint64_t end = kBlockBytes + (((2ull * (p.qid + count - 1) + 1) << p.dstrd) + 1) * 4;
+    const uint64_t end =
+        kBlockBytes + (((2ull * (p.qid + (count - 1) * c.qid_stride) + 1) << p.dstrd) + 1) * 4;
     int rc = 0;
     if (fstat(barfd, &st))
         rc = -errno;
@@ -177,7 +192,13 @@ static int prepare(LocalController& c, const LocalLinkOptions& o, unsigned count
     if (musaHostRegister(c.bar, c.bytes, musaHostRegisterMapped | musaHostRegisterIoMemory) != musaSuccess)
         return -EIO;
     c.registered = true;
-    return musaHostGetDevicePointer(&c.doorbells, c.bar, 0) == musaSuccess ? 0 : -EIO;
+    if (musaHostGetDevicePointer(&c.doorbells, c.bar, 0) != musaSuccess)
+        return -EIO;
+    if (musaMalloc(reinterpret_cast<void**>(&c.doorbell_serializer), sizeof(DoorbellSerializer)) != musaSuccess)
+        return -ENOMEM;
+    if (musaMemset(c.doorbell_serializer, 0, sizeof(DoorbellSerializer)) != musaSuccess)
+        return -EIO;
+    return 0;
 }
 
 // VERIFY checks that the GPU wrote each mapping's nonce to every page.
@@ -194,7 +215,7 @@ static int setup_queue(IoLink& link, const LocalLinkOptions& o, unsigned i, bool
     auto& c = *r.controller;
     const auto& p = c.prep;
     Map m{};
-    m.qid = p.qid + i;
+    m.qid = p.qid + i * c.qid_stride;
     m.n = 1;
     m.len[0] = p.depth * sizeof(nvme::Command);
     m.len[1] = p.depth * sizeof(nvme::Completion);
@@ -222,6 +243,8 @@ static int setup_queue(IoLink& link, const LocalLinkOptions& o, unsigned i, bool
     DeviceLink d{};
     d.transport = LinkTransport::Local;
     d.read_only = read_only;
+    d.doorbell_serializer = c.doorbell_serializer;
+    d.doorbell_mode = c.doorbell_mode;
     d.timeout_ns = o.timeout_ns;
     d.offsets = c.offsets;
     d.ticks_per_us = o.ticks_per_us;
@@ -273,6 +296,11 @@ static int release(LocalController& c) {
     if (c.fd >= 0)
         close(c.fd);
     c.fd = -1;
+    if (c.doorbell_serializer) {
+        if (musaFree(c.doorbell_serializer) != musaSuccess)
+            return -EIO;
+        c.doorbell_serializer = nullptr;
+    }
     for (auto& queue : c.raw)
         for (auto& raw : queue) {
             if (raw && musaFree(raw) != musaSuccess)

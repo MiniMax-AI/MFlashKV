@@ -45,9 +45,35 @@ __device__ inline void copy_page(const Lanes& l, uint8_t* dst, const uint8_t* sr
             dst[j] = src[j];
     }
 }
-__device__ inline void local_doorbell(const mflashkv_region& db, uint32_t value) {
-    __threadfence_system();
+__device__ inline void local_doorbell(DeviceLink* q, const mflashkv_region& db, uint32_t value) {
+    const uint32_t mode = q ? q->doorbell_mode : 0u;
+    if (mode != 0u) {
+        // B/C/D: 32-bit atomic exchange with cache bypass. Callers issue the
+        // pre-store system fence; mode 2 additionally drains after the atomic.
+        asm volatile("LSU.ATOM_32.XCHG %0, %1, slc=byp;" ::"R"(db.addr), "R"(value) : "memory");
+        if (mode == 2u)
+            __threadfence_system();
+        return;
+    }
+    auto* serializer = q ? q->doorbell_serializer : nullptr;
+    if (!serializer) {
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(db.addr) = value;
+        return;
+    }
+    // A: serialize every local queue's doorbell store across CTAs/streams sharing
+    // this controller. Callers issue their own pre-store system fence; the fence
+    // after this single store drains it before the next queue can acquire the lock,
+    // preventing GPU posted-write merging.
+    auto* lock = reinterpret_cast<unsigned int*>(&serializer->lock);
+    while (true) {
+        if (*reinterpret_cast<volatile unsigned int*>(lock) == 0u &&
+            atomicCAS(lock, 0u, 1u) == 0u)
+            break;
+    }
     *reinterpret_cast<volatile uint32_t*>(db.addr) = value;
+    __threadfence_system();
+    atomicExch(lock, 0u);
 }
 __device__ inline bool post_local(DeviceLink* q, const Lanes& l, Operation op, const IoRequest* req,
                                   uint32_t n, IoStatus* results, uint32_t tail) {
@@ -64,7 +90,7 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& l, Operation op, c
     __threadfence_system();
     sync();
     if (!l.rank)
-        local_doorbell(mem.sqdb, tail);
+        local_doorbell(q, mem.sqdb, tail);
     return true;
 }
 
@@ -203,7 +229,8 @@ __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& l, const S
             const WaveResult result = transport_error ? WaveResult::TransportError
                                                       : (errors ? WaveResult::NvmeError : WaveResult::Success);
             if (result != WaveResult::TransportError) {
-                local_doorbell(mem.cqdb, state.cq_head);
+                __threadfence_system();
+                local_doorbell(q, mem.cqdb, state.cq_head);
                 ++q->statistics.cq_doorbells;
             }
             ls->status = static_cast<uint32_t>(result);

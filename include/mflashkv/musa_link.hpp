@@ -97,6 +97,13 @@ struct LinkStateDevice {
 struct ClockOffsets {
     uint64_t ticks[8]{};
 };
+// GPU-side serialization for local NVMe doorbell writes. All queues of a local
+// controller share one serializer; the leader thread of each queue CTA takes the
+// lock, writes one 32-bit doorbell, drains it with __threadfence_system(), and
+// releases the lock before another queue can write.
+struct DoorbellSerializer {
+    uint32_t lock = 0;
+};
 struct DeviceLink : IoLinkDevice {
     ClockOffsets offsets{};
     uint64_t link_id = 0, timeout_ns = 0;
@@ -105,6 +112,8 @@ struct DeviceLink : IoLinkDevice {
     LinkRemoteDevice remote{};
     LinkStateDevice state{};
     LinkStatistics statistics{};
+    DoorbellSerializer* doorbell_serializer = nullptr;
+    uint32_t doorbell_mode = 0; // 0=lock+fence, 1=atomic pre-only, 2=atomic pre+post, 3=atomic pre-only+stride8
     LinkTransport transport = LinkTransport::RoCE;
     bool read_only = false;
 };
