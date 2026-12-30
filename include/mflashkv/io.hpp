@@ -4,8 +4,9 @@
 #include <cerrno>
 #include <cstddef>
 
-#if (defined(MFLASHKV_BACKEND_CUDA) + defined(MFLASHKV_BACKEND_HIP) + defined(MFLASHKV_BACKEND_MUSA)) != 1
-#error "Select one GPU backend with MFLASHKV_BACKEND_CUDA, MFLASHKV_BACKEND_HIP or MFLASHKV_BACKEND_MUSA"
+#if (defined(MFLASHKV_BACKEND_CUDA) + defined(MFLASHKV_BACKEND_HIP) + defined(MFLASHKV_BACKEND_MUSA) + \
+     defined(MFLASHKV_BACKEND_SUPA)) != 1
+#error "Select one GPU backend with MFLASHKV_BACKEND_CUDA, MFLASHKV_BACKEND_HIP, MFLASHKV_BACKEND_MUSA or MFLASHKV_BACKEND_SUPA"
 #endif
 
 #if defined(MFLASHKV_BACKEND_CUDA)
@@ -43,6 +44,18 @@ struct BackendContextOptions {
 struct BackendLinkOptions {
     uint32_t max_polls = 10000000; // RNIC completion polls per wave
 };
+} // namespace mflashkv
+#elif defined(MFLASHKV_BACKEND_SUPA)
+#include "supa_compat.hpp"
+namespace mflashkv {
+using Stream = supaStream_t;
+struct BackendContextOptions {
+    int gid_index = -1;
+    uint32_t port = 1;
+    uint32_t path_mtu = 0; // bytes, zero selects the active port MTU
+    uint32_t poll_budget = 1000000; // NIC polls or consecutive NVMe polls without progress
+};
+struct BackendLinkOptions {};
 } // namespace mflashkv
 #endif
 

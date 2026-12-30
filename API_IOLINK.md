@@ -2,12 +2,12 @@
 
 Each request transfers one 4 KiB block. All backends share the [batch descriptors](include/mflashkv/batch.hpp). Host calls that return `int` report zero on success or a negative errno on failure.
 
-| | CUDA | HIP | MUSA | Ascend |
-|---|---|---|---|---|
-| Header | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
-| Namespace | `mflashkv` | `mflashkv` | `mflashkv` | `mflashkv::ascend` |
-| Native stream | `cudaStream_t` | `hipStream_t` | `musaStream_t` | `aclrtStream` |
-| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
+| | CUDA | HIP | MUSA | Ascend | SUPA |
+|---|---|---|---|---|---|
+| Header | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) | [io.hpp](include/mflashkv/io.hpp) |
+| Namespace | `mflashkv` | `mflashkv` | `mflashkv` | `mflashkv::ascend` | `mflashkv` |
+| Native stream | `cudaStream_t` | `hipStream_t` | `musaStream_t` | `aclrtStream` | `supaStream_t` |
+| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) | [Read](examples/supa/read.cc), [write](examples/supa/write.cc), [setup](examples/supa/common.hpp) |
 
 ## Requests, counts and graph replay
 
@@ -21,7 +21,7 @@ mflashkv::IoBatch batch{link.device, {d_items, d_count, capacity}, d_results};
 - `d_count` points to one device-side `uint32_t` per link. Allocate `capacity` results starting at `d_results`. Align the array to `alignof(mflashkv::IoStatus)` and reserve `capacity * sizeof(mflashkv::IoStatus)` bytes. The size and alignment are both 64 bytes, which keeps adjacent results on separate AIV cache lines. Rebuild callers migrating from the old 8-byte layout.
 - Copy the descriptors to a contiguous device array. A link can appear once per execution. The caller supplies distinct destination blocks for writes and orders reads with overlapping destination buffers.
 - Enqueue submit, any independent work, then finish on the same native stream. Submit samples each device count and issues up to `depth - 1` requests per link. Finish completes the first wave and issues the rest. A zero device count leaves its link idle. A descriptor count of zero enqueues no kernel.
-- A CUDA Graph or ACL graph can replay the same pair with different requests and counts. Update the device inputs before replay. Keep descriptors, counts and write-source pages stable through finish. Retain the referenced memory and registrations, and give the execution exclusive use of each link. Check enqueue errors, synchronize the stream or wait on its dependency, then inspect the results. Consume or copy any results you need before the next replay reuses the array.
+- A CUDA Graph, ACL graph or SUPA graph can replay the same pair with different requests and counts. Update the device inputs before replay. Keep descriptors, counts and write-source pages stable through finish. Retain the referenced memory and registrations, and give the execution exclusive use of each link. Check enqueue errors, synchronize the stream or wait on its dependency, then inspect the results. Consume or copy any results you need before the next replay reuses the array.
 
 ## Per-request results
 
@@ -44,10 +44,11 @@ Use one GPU backend per application. Compile every translation unit that include
 | `make cuda` or `make cuda-local` | `-DMFLASHKV_BACKEND_CUDA` | `libmflashkv_cuda.a` |
 | `make hip` | `-DMFLASHKV_BACKEND_HIP` | `libmflashkv_hip.a` |
 | `make musa` | `-DMFLASHKV_BACKEND_MUSA` | `libmflashkv_musa.a` |
+| `make supa` | `-DMFLASHKV_BACKEND_SUPA` | `libmflashkv_supa.so` |
 
 When upgrading, rebuild the application and library together. Replace backend-specific transport includes with `<mflashkv/io.hpp>` and use `mflashkv::` for GPU calls and types. Set option fields by name because the layout has changed. Standalone CUDA PureLRU uses `<mflashkv/lru.hpp>` and the same namespace.
 
-`mflashkv::Stream` aliases the selected runtime's stream type. This example works across the three GPU backends.
+`mflashkv::Stream` aliases the selected runtime's stream type. This example works across all four GPU backends.
 
 ```cpp
 #include <mflashkv/io.hpp>
@@ -61,17 +62,18 @@ int read_batch(const mflashkv::IoBatch* batches, uint32_t n, mflashkv::Stream st
 
 ### RoCE connection and memory
 
-Set `gpu`, `hca`, `rd_atomic` and `traffic_class` directly on `ContextOptions`. The selected backend defines the fields under `backend`. For example, set `options.backend.gid_index` on CUDA or MUSA, and `options.backend.provider` on HIP.
+Set `gpu`, `hca`, `rd_atomic` and `traffic_class` directly on `ContextOptions`. The selected backend defines the fields under `backend`. For example, set `options.backend.gid_index` on CUDA, MUSA or SUPA, and `options.backend.provider` on HIP.
 
 | Backend | `ContextOptions::backend` | `LinkOptions::backend` |
 |---|---|---|
 | CUDA | `gid_index`, `port`, `path_mtu`, `timeout_ns` | — |
 | HIP | `provider`, `nic_queue_depth`, `timeout_ns` | — |
 | MUSA | `gid_index`, `port`, `path_mtu` | `max_polls` |
+| SUPA | `gid_index`, `port`, `path_mtu`, `poll_budget` | — |
 
-1. Call `create_context` with the GPU and local HCA. CUDA and MUSA require a GID index. HIP uses XIO's port and GID selection. Serialize host calls on each context.
+1. Call `create_context` with the GPU and local HCA. CUDA, MUSA and SUPA require a GID index. HIP uses XIO's port and GID selection. Serialize host calls on each context.
 2. Pass the target endpoint to `prepare_link`, exchange the local peer with the SSD host, then call `activate_link` after the target acknowledges the connection. Each link owns one local RC queue pair and one remote NVMe queue pair.
-3. Call `register_buffer` for each payload allocation or range. Supply the corresponding address and `buffer.view.lkey` for each page. CUDA and MUSA allow multiple links to share a registration in one context. HIP currently needs one context per link and a separate registration in each context. Batch metadata requires only GPU access.
+3. Call `register_buffer` for each payload allocation or range. Supply the corresponding address and `buffer.view.lkey` for each page. CUDA, MUSA and SUPA allow multiple links to share a registration in one context. HIP currently needs one context per link and a separate registration in each context. Batch metadata requires only GPU access.
 
 ### Link diagnostics
 
@@ -163,3 +165,13 @@ Use one ordered ACL stream for the pair. One AIV worker drives each link. Finish
 Retire stream and graph users before calling `ascend::close_link`. After a successful close, release the symmetric allocations and runtime. Each new link starts from the initial NVMe queue state. Stop and reinitialize the target and export a fresh endpoint before reconnecting to a previously used queue.
 
 If `close_link` returns `-EIO`, retain the allocations and retry the remaining CPU URMA cleanup. If open or close returns `ascend::kProcessExitRequired` (`-EOWNERDEAD`), keep the symmetric HBM and target registrations alive until the owning process exits. For other setup failures that leave `link.connection` populated, call `close_link` to finish cleanup. [Ascend example](README.md#ascend)
+
+## SUPA
+
+Follow the [GPU transport](#gpu-transport) setup with `MFLASHKV_BACKEND_SUPA`. Set `options.backend.gid_index` to the RoCEv2 GID index. Each link uses one GPUNetIO-SUPA RC queue pair. The endpoint depth must be 256, 512, 1024 or 2048 and fit within `kQueueDepth`.
+
+Set `MFLASHKV_SUPA_MEM_BACKEND` before creating the context. The default is `dmabuf`. Select `peermem` for peer memory registration. Each registered range must lie within one GPU allocation and cover at least 4 KiB. Pass `buffer.view.address` and `buffer.view.lkey` in requests and `link.device` in the batch.
+
+Both read policies use the same kernel. SUPA graphs can capture submit and finish. The GPU checks NVMe completions before fetching successful reads. A failed command reports `NvmeError` and stops later waves on that link. `options.backend.poll_budget` bounds NIC polls and consecutive NVMe polls without progress. Exhaustion faults the link and marks pending requests `TransportError`.
+
+Retire graphs and finish DMA before releasing handles. Close faulted links before unregistering buffers. Alternatively, call `close_context(&context)` to release all links and registrations. Success invalidates their handles. Free application allocations only after successful cleanup. On `kProcessExitRequired`, exit the process. [SUPA examples](README.md#supa)

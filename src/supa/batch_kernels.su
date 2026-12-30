@@ -1,0 +1,301 @@
+#include "rdma_queue.hpp"
+#include <cerrno>
+#include <doca_gpunetio_device.h>
+
+namespace mflashkv {
+namespace {
+using detail::GpuLink;
+constexpr auto kExclusive = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
+constexpr auto kSystem = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_SYS;
+
+__device__ uint32_t wire_key(uint32_t key) {
+#if DOCA_GPUNETIO_VERBS_MKEY_SWAPPED == 1
+    return doca_gpu_dev_verbs_bswap32(key);
+#else
+    return key;
+#endif
+}
+
+// Every WQE occupies one WQEBB and produces one CQE, including in a burst.
+__device__ void prepare(GpuLink& q, uint64_t pi, bool write, const mflashkv_region& remote, uint64_t offset,
+                        const void* local, uint32_t key, uint32_t bytes, bool fence = false) {
+    auto flags =
+        fence ? DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE_FENCE : DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE;
+    auto* wqe = doca_gpu_dev_verbs_get_wqe_ptr(q.qp, pi);
+    const auto addr = reinterpret_cast<uintptr_t>(local);
+    const auto idx = uint16_t(pi);
+    if (write)
+        doca_gpu_dev_verbs_wqe_prepare_write(q.qp, wqe, idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE, flags,
+                                             0, remote.addr + offset, wire_key(remote.rkey), addr,
+                                             wire_key(key), bytes);
+    else
+        doca_gpu_dev_verbs_wqe_prepare_read(q.qp, wqe, idx, flags, remote.addr + offset,
+                                            wire_key(remote.rkey), addr, wire_key(key), bytes);
+}
+
+__device__ void submit(GpuLink& q, uint32_t count) {
+    q.statistics.rdma_ops += count;
+    doca_gpu_dev_verbs_submit<kExclusive, kSystem, DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB>(
+        q.qp, q.statistics.rdma_ops);
+}
+
+__device__ bool reap(GpuLink& q) {
+    auto* cq = doca_gpu_dev_verbs_qp_get_cq_sq(q.qp);
+    for (uint32_t tries = q.poll_budget; tries; --tries) {
+#if DOCA_GPUNETIO_VERSION_MAJOR >= 5
+        const int rc = doca_gpu_dev_verbs_poll_one_cq_at<kExclusive>(q.qp, q.cq_ci);
+#else
+        const int rc = doca_gpu_dev_verbs_poll_one_cq_at<kExclusive>(cq, q.cq_ci);
+#endif
+        if (rc == EBUSY)
+            continue;
+        if (rc != 0)
+            break;
+        // The SUPA provider may poll by owner bit alone. Before acknowledging
+        // the entry, check that it completed the next signaled WQE in SQ order.
+        const auto slot = q.cq_ci & (cq->cqe_num - 1);
+        auto* cqe = reinterpret_cast<doca_gpunetio_ib_mlx5_cqe64*>(cq->cqe_daddr + slot * cq->cqe_size);
+        const auto word = doca_gpu_dev_verbs_bswap32(
+            doca_gpu_dev_verbs_load_relaxed_sys_global(reinterpret_cast<uint32_t*>(&cqe->wqe_counter)));
+        const auto opcode = (word & 0xff) >> DOCA_GPUNETIO_VERBS_MLX5_CQE_OPCODE_SHIFT;
+        if (opcode != DOCA_GPUNETIO_IB_MLX5_CQE_REQ || (word >> 16) != uint16_t(q.cq_ci))
+            break;
+        ++q.cq_ci;
+        // Poll already advanced the software CI. Publish only the low 24 bits
+        // to the NIC, without truncating the software index. The provider's
+        // CQ DBREC helper in the SUPA headers contains a CUDA-only store.
+        cuda::atomic_ref<uint32_t, cuda::thread_scope_system> dbrec(*cq->dbrec);
+        dbrec.store(doca_gpu_dev_verbs_bswap32(uint32_t(q.cq_ci) & DOCA_GPUNETIO_VERBS_CQE_CI_MASK),
+                    cuda::memory_order_release);
+        return true;
+    }
+    q.fault = true;
+    return false;
+}
+
+__device__ bool transfer(GpuLink& q, bool write, const mflashkv_region& remote, uint64_t offset,
+                         const void* local, uint32_t key, uint32_t bytes) {
+    prepare(q, q.statistics.rdma_ops, write, remote, offset, local, key, bytes);
+    submit(q, 1);
+    return reap(q);
+}
+
+// Enter with no outstanding WQEs. Only payloads can share a doorbell.
+// Remote slots are contiguous in the data MR even for scattered SSD LBAs.
+// Bound each run to 128 KiB and each burst to 16 signaled WQEs or less.
+__device__ bool transfer_payloads(GpuLink& q, const IoRequest* req, const IoStatus* result, uint32_t n) {
+    constexpr uint32_t kMaxPages = 32;
+
+    for (uint32_t i = 0; i < n;) {
+        uint32_t pending = 0;
+        while (i < n && pending < q.burst_limit) {
+            // After validating the whole CQ snapshot sequence, only successful
+            // reads remain Pending. An error slot must also end a run.
+            if (result[i].code != IoCode::Pending) {
+                ++i;
+                continue;
+            }
+            const auto addr = reinterpret_cast<uintptr_t>(req[i].address);
+            uint32_t pages = 1;
+            while (pages < kMaxPages && i + pages < n && result[i + pages].code == IoCode::Pending &&
+                   req[i + pages].lkey == req[i].lkey &&
+                   reinterpret_cast<uintptr_t>(req[i + pages].address) == addr + pages * kBlockBytes)
+                ++pages;
+            prepare(q, q.statistics.rdma_ops + pending, q.op == Operation::Write, q.memory.data,
+                    uint64_t(i) * kBlockBytes, req[i].address, req[i].lkey, pages * kBlockBytes);
+            if (q.op == Operation::Read)
+                q.statistics.data_reads += pages;
+            ++pending;
+            i += pages;
+        }
+        if (pending) {
+            submit(q, pending);
+            while (q.cq_ci != q.statistics.rdma_ops)
+                if (!reap(q))
+                    return false;
+        }
+    }
+    return true;
+}
+
+__device__ void mark_pending(IoStatus* result, uint32_t n, IoCode code) {
+    for (uint32_t i = 0; i < n; ++i)
+        if (result[i].code == IoCode::Pending)
+            result[i] = {code, 0, 0, 0};
+}
+
+__device__ bool publish(GpuLink& q, const IoRequest* req, IoStatus* result, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i)
+        result[i] = {IoCode::Pending, 0, 0, 0};
+    const bool write = q.op == Operation::Write;
+    auto* s = q.storage;
+    for (uint32_t i = 0; i < n; ++i) {
+        nvme::Command cmd{};
+        nvme::fill_rw(cmd, write ? nvme::kWrite : nvme::kRead, nvme::advance_cid(q.state.next_cid, i),
+                      q.nvme.nsid, q.memory.data_dma[i], q.nvme.first_block + req[i].block_id,
+                      kBlockBytes / q.nvme.lba_bytes);
+        s->nvme_sq_staging[i] = cmd;
+    }
+    if (write && !transfer_payloads(q, req, result, n))
+        return false;
+    const uint32_t tail = q.state.sq_tail, depth = q.nvme.depth;
+    const uint32_t first = n < depth - tail ? n : depth - tail;
+    if (!transfer(q, true, q.memory.sq, tail * sizeof(nvme::Command), s->nvme_sq_staging, q.lkey,
+                  first * sizeof(nvme::Command)) ||
+        (first < n && !transfer(q, true, q.memory.sq, 0, s->nvme_sq_staging + first, q.lkey,
+                                (n - first) * sizeof(nvme::Command))))
+        return false;
+    const uint32_t next_tail = nvme::ring_advance(tail, n, depth);
+    const uint32_t last = next_tail ? next_tail - 1 : depth - 1;
+    if (!transfer(q, false, q.memory.sq, (last + 1) * sizeof(nvme::Command) - 8, s->nvme_cq_snapshot, q.lkey,
+                  8))
+        return false;
+    s->sq_doorbell_value = next_tail;
+    prepare(q, q.statistics.rdma_ops, true, q.memory.sqdb, 0, &s->sq_doorbell_value, q.lkey, 4, true);
+    submit(q, 1);
+    q.state.sq_tail = next_tail;
+    q.statistics.nvme_submitted += n;
+    ++q.statistics.sq_doorbells;
+    q.active = n;
+    return true;
+}
+
+__device__ bool drain(GpuLink& q, const IoRequest* req, IoStatus* result, bool& nvme_error) {
+    if (!reap(q)) // NIC completion for the NVMe SQ doorbell posted by publish()
+        return false;
+    const uint32_t n = q.active, depth = q.nvme.depth;
+    for (uint32_t i = 0; i < (n + 31) / 32; ++i)
+        q.seen[i] = 0;
+    auto* s = q.storage;
+    uint32_t remaining = n, stalled = 0;
+    while (remaining) {
+        ++q.statistics.cq_reads;
+        const uint32_t head = q.state.cq_head;
+        const uint32_t first = remaining < depth - head ? remaining : depth - head;
+        if (!transfer(q, false, q.memory.cq, head * sizeof(nvme::Completion), s->nvme_cq_snapshot, q.lkey,
+                      first * sizeof(nvme::Completion)) ||
+            (first < remaining && !transfer(q, false, q.memory.cq, 0, s->nvme_cq_snapshot + first, q.lkey,
+                                            (remaining - first) * sizeof(nvme::Completion))))
+            return false;
+        uint32_t taken = 0;
+        for (; taken < remaining; ++taken) {
+            auto* entry = reinterpret_cast<uint64_t*>(s->nvme_cq_snapshot + taken);
+            const uint64_t completion = doca_gpu_dev_verbs_load_relaxed_sys_global(entry + 1);
+            const uint32_t status = completion >> 48;
+            if ((status & 1) != (q.state.cq_phase ^ (head + taken >= depth)))
+                break;
+            const uint32_t sq = uint32_t(completion);
+            const uint32_t slot = nvme::cid_slot(uint16_t(completion >> 32), q.state.next_cid);
+            if ((sq >> 16) != q.nvme.qid || uint16_t(sq) >= depth || slot >= n)
+                return false;
+            const uint32_t bit = 1u << (slot % 32);
+            if (q.seen[slot / 32] & bit)
+                return false;
+            q.seen[slot / 32] |= bit;
+            if (status >> 1) {
+                result[slot] = {IoCode::NvmeError, uint8_t((status >> 9) & 7), uint8_t(status >> 1), 0};
+                nvme_error = true;
+            }
+        }
+        if (!taken) {
+            if (++stalled >= q.poll_budget)
+                return false;
+            continue;
+        }
+        stalled = 0;
+        remaining -= taken;
+        q.state.cq_head = nvme::ring_advance(head, taken, depth);
+        q.state.cq_phase ^= (head + taken >= depth);
+    }
+    if (q.op == Operation::Read && !transfer_payloads(q, req, result, n))
+        return false;
+    s->cq_doorbell_value = q.state.cq_head;
+    if (!transfer(q, true, q.memory.cqdb, 0, &s->cq_doorbell_value, q.lkey, 4))
+        return false;
+    ++q.statistics.cq_doorbells;
+    q.state.next_cid = nvme::advance_cid(q.state.next_cid, n);
+    mark_pending(result, n, IoCode::Success);
+    return true;
+}
+
+__global__ void issue(const IoBatch* batches, Operation op) {
+    const auto b = batches[blockIdx.x];
+    if (!b.requests.count)
+        return;
+    const uint32_t count = *b.requests.count;
+    const uint32_t span = count < b.requests.capacity ? count : b.requests.capacity;
+    if (!span || !b.results)
+        return;
+    auto* q = static_cast<GpuLink*>(b.link);
+    // A repeated issue ordered after an active issue must not rewrite its results.
+    // Concurrent submissions on the same link remain outside the API contract.
+    if (q && q->active)
+        return;
+    for (uint32_t i = 0; i < span; ++i)
+        b.results[i] = {q && q->fault ? IoCode::TransportError : IoCode::NotCompleted, 0, 0, 0};
+    if (!q || q->fault || !b.requests.items || count > b.requests.capacity)
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!b.requests.items[i].address || b.requests.items[i].block_id >= q->nvme.block_count)
+            return;
+    ++q->statistics.batches;
+    q->op = op;
+    const uint32_t n = nvme::wave_size(count, q->nvme.depth);
+    if (!publish(*q, b.requests.items, b.results, n)) {
+        ++q->statistics.failures;
+        mark_pending(b.results, n, IoCode::TransportError);
+    }
+}
+
+__global__ void finish(const IoBatch* batches) {
+    const auto b = batches[blockIdx.x];
+    auto* q = static_cast<GpuLink*>(b.link);
+    // Active work implies issue() accepted this batch, but finish() must still
+    // not dereference a descriptor the caller left unset.
+    if (!q || !q->active || q->fault || !b.requests.count || !b.requests.items || !b.results)
+        return;
+    const uint32_t count = *b.requests.count;
+    uint32_t first = 0;
+    while (q->active) {
+        const uint32_t n = q->active;
+        bool nvme_error = false;
+        if (!drain(*q, b.requests.items + first, b.results + first, nvme_error)) {
+            q->fault = true;
+            mark_pending(b.results + first, n, IoCode::TransportError);
+        }
+        if (q->fault || nvme_error)
+            ++q->statistics.failures;
+        q->active = 0;
+        first += n;
+        if (q->fault || nvme_error || first == count)
+            break;
+        const uint32_t next = nvme::wave_size(count - first, q->nvme.depth);
+        if (!publish(*q, b.requests.items + first, b.results + first, next)) {
+            ++q->statistics.failures;
+            mark_pending(b.results + first, next, IoCode::TransportError);
+            break;
+        }
+    }
+}
+} // namespace
+
+int submit_batches(const IoBatch* batches, uint32_t n, Stream stream, Operation op) {
+    if (!n)
+        return 0;
+    if (!batches || (op != Operation::Read && op != Operation::Write))
+        return -EINVAL;
+    issue<<<n, 1, 0, stream>>>(batches, op);
+    return supaGetLastError() == supaSuccess ? 0 : -EIO;
+}
+
+int finish_batches(const IoBatch* batches, uint32_t n, Stream stream, ReadPolicy policy) {
+    if (!n)
+        return 0;
+    if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
+        return -EINVAL;
+    // The GPU always fetches payload after the NVMe completion, so both
+    // policies map to the same kernel; the argument exists for call-site parity.
+    finish<<<n, 1, 0, stream>>>(batches);
+    return supaGetLastError() == supaSuccess ? 0 : -EIO;
+}
+} // namespace mflashkv

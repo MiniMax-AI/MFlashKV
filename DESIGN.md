@@ -15,7 +15,7 @@ Wave scheduling stays on the accelerator. Updating the requests and counts in de
 
 ## Backends
 
-CUDA, HIP and MUSA share the GPU API and target memory descriptors. Each backend defines its own options, queue state and execution flow at compile time. Applications pass the opaque `link.device` handle in `IoBatch` and enqueue work on a native stream. Ascend shares the batch descriptors and manages its own URMA connections.
+CUDA, HIP, MUSA and SUPA share the GPU API and target memory descriptors. Each backend defines its own options, queue state and execution flow at compile time. Applications pass the opaque `link.device` handle in `IoBatch` and enqueue work on a native stream. Ascend shares the batch descriptors and manages its own URMA connections.
 
 | Backend | Transport | Host API |
 |---|---|---|
@@ -23,5 +23,6 @@ CUDA, HIP and MUSA share the GPU API and target memory descriptors. Each backend
 | AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv](include/mflashkv/io.hpp) |
 | Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
+| Biren SUPA | RoCEv2 to the target on the SSD host via GPUNetIO-SUPA | [mflashkv](include/mflashkv/io.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).

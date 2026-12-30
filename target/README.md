@@ -12,11 +12,11 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | `vendor_ids` | Optional filter for all selected controllers. Omit it to allow any NVMe vendor, or supply up to 16 comma-separated PCI vendor IDs at module load. For example, `vendor_ids=0x144d,0x1cc4` allows only those two vendors. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
+Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP, MUSA or SUPA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
 
 All transports allocate DRAM data slots in physically contiguous chunks of up to 1 MiB, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds up to 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
 
-| | CUDA, HIP and MUSA / verbs | Ascend / URMA |
+| | CUDA, HIP, MUSA and SUPA / verbs | Ascend / URMA |
 |---|---|---|
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
 | `hca` | `mlx5` RoCEv2 NIC on the SSD host | CPU URMA device that exports all target segments on the Ascend host |
@@ -44,7 +44,7 @@ This experimental option supports CUDA Local with DRAM slots on one PCIe NVMe co
 
 Finish every batch and close each link before `target_ctl stop 0`. STOP restores the original polling flags and releases the block device. If a client exits without returning the queue, STOP retains DMA memory and reports `EIO`. Avoid suspend, controller reset and device removal during a session. There is no automatic recovery. After a reset or lost queue, stop using the device and reboot the test host before reuse.
 
-## CUDA, HIP and MUSA / verbs
+## CUDA, HIP, MUSA and SUPA / verbs
 
 The target uses OFED headers by default. Set `OFED=` to build against in-tree verbs headers. Supply `hca` (or `ssd_hcas`) and `gid_index` at module load for RoCE. Local access also works with both parameters omitted. `port` defaults to 1. On the initiator, CUDA and MUSA callers select the HCA and GID index. HIP callers select the HCA and rocm-xio chooses the GID on port 1.
 

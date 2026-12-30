@@ -7,6 +7,7 @@
 [![AMD HIP](https://img.shields.io/badge/AMD-HIP-ED1C24.svg?logo=amd&logoColor=white)](#hip)
 [![MUSA: mp_31](https://img.shields.io/badge/MUSA-mp__31-6741A5.svg)](#musa)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
+[![SUPA: BR2xx](https://img.shields.io/badge/SUPA-BR2xx-0F766E.svg)](#supa)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
 [Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
@@ -19,11 +20,13 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [io.hpp](include/mflashkv/io.hpp) |
 | [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
+| [Biren SUPA](#supa) | SUPA kernels drive RoCEv2 RC queue pairs through GPUNetIO-SUPA. | [io.hpp](include/mflashkv/io.hpp) |
 
-The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP and MUSA use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP, MUSA and SUPA use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## 🔥 News
 
+- **[2026/12/28]** Added the [Biren SUPA backend](#supa) for GPU-initiated NVMe reads and writes over RoCEv2.
 - **[2026/12/15]** Added [Moore Threads MUSA support](#musa) for GPU-initiated NVMe reads and writes over RoCEv2.
 - **[2026/12/15]** Added [AMD HIP support](#hip) for GPU-initiated NVMe reads and writes over RoCEv2 via [ROCm XIO](https://github.com/ROCm/rocm-xio).
 - **[2026/12/14]** Released [PureLRU](#cuda-purelru), a standalone, high-performance LRU cache manager for GPUs.
@@ -53,6 +56,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
+| SUPA initiator | Linux x86-64, Biren BR2xx GPU, C++17, SUPA SDK with BRCC, mlx5 RoCEv2, libibverbs and libmlx5 development files, and GPUNetIO-SUPA with GPU memory registration support | `make -j supa DEPTH=2048` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
 
@@ -83,7 +87,7 @@ Run commands from the repository root. Each example uses target index 0, queue I
 
 The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples run a CUDA Graph. The commands below use a remote verbs target. For an SSD on the GPU host, see [Local SSD](#local-ssd).
 
-1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read` and `write` in `build/cuda/sm_90/d256/`. For Ampere or Ada, set `ARCH` to match the GPU (e.g. `sm_80` for A100 or `sm_89` for L40S). For a space-separated list of architectures, the build generates native code for each and joins their names with `+` in the output path. PTX targets the first architecture, with a minimum of `compute_90` to preserve TMA and native DMA write ordering on Hopper and newer GPUs. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Build callers with the same `MFLASHKV_IO_DEPTH`.
+1. On the initiator, build the examples. `ARCH` defaults to `sm_90`. The default architecture and `DEPTH=256` put `libmflashkv_cuda.a`, `read` and `write` in `build/cuda/sm_90/d256/`. For Ampere or Ada, set `ARCH` to match the GPU (e.g. `sm_80` for A100 or `sm_89` for L40S). For a space-separated list of architectures, the build generates native code for each and joins their names with `+` in the output path. PTX targets the first architecture, with a minimum of `compute_90` to preserve TMA and native DMA write ordering on Hopper and newer GPUs. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Compile callers with `-DMFLASHKV_BACKEND_SUPA` and the same `MFLASHKV_IO_DEPTH`.
 
    ```sh
    ARCH=sm_90  # sm_80 for A100, sm_89 for L40S
@@ -119,7 +123,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP, MUSA or SUPA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -253,6 +257,42 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
    ```bash
    run_block build/ascend/write input.bin
    ```
+
+### SUPA
+
+The [read](examples/supa/read.cc) and [write](examples/supa/write.cc) examples replay a SUPA graph against the [verbs target](target/README.md). The GPU posts RDMA operations and processes NIC completions.
+
+1. Build the initiator. Set `SUPA_ROOT` if the SDK is outside the default search paths. The initiator supports GPUNetIO-SUPA v2 and v5. The build looks for it in `$SUPA_ROOT/br_gpunetio` by default. For a separate installation, set `GPUNETIO_ROOT` to the directory containing its matching `include/` and `lib/`. If the SDK adds its own libraries to `LD_LIBRARY_PATH`, prepend `$GPUNETIO_ROOT/lib` to that path before running the examples.
+
+   ```sh
+   make -j supa DEPTH=2048
+   ```
+
+   The default build places `libmflashkv_supa.so`, `read` and `write` in `build/supa/br2xx/d2048/`. `DEPTH` sets the maximum NVMe queue depth. Build callers with the same `MFLASHKV_IO_DEPTH`.
+
+   The default DMA-BUF path requires GPUNetIO-SUPA built with `DOCA_GPUNETIO_HAVE_MLX5DV_UMEM_DMABUF=1`. To use peer memory, load `biren_peermem` and set `MFLASHKV_SUPA_MEM_BACKEND=peermem` with a GPUNetIO-SUPA build that supports `CUDA_PEERMEM`. Registration failures propagate to the caller.
+
+2. On the SSD host, follow [CUDA step 2](#cuda) to load the DRAM-backed verbs target in Exclusive mode. Copy a fresh `target.bin` to the initiator's private run directory. Use the default `rd_atomic=16` on both sides.
+
+3. On the initiator, choose one command per connection. Use the local GPU ordinal, HCA and RoCEv2 GID index. A read saves `block.bin` in the run directory. Optionally append a 4096-byte reference file to compare the result byte for byte.
+
+   ```sh
+   build/supa/br2xx/d2048/read "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK"
+   ```
+
+   **A write overwrites the selected raw block.** Use a dedicated offline SSD and an input file of exactly 4096 bytes. Verify the contents independently after restoring the native driver.
+
+   ```sh
+   build/supa/br2xx/d2048/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. The example creates `peer.bin` and waits. Copy it to the SSD host's run directory and connect the target there. Press Enter on the initiator once the command succeeds.
+
+   ```sh
+   target/target_ctl connect 0 1 "$RUN_DIRECTORY/peer.bin"
+   ```
+
+See the [SUPA API](API_IOLINK.md#supa) for registration, batch execution and cleanup.
 
 ### Restore an exclusive SSD
 
