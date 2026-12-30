@@ -5,7 +5,7 @@ help:
 	@echo "make cuda                      Build the CUDA library and read/write examples"
 	@echo "make cuda-local                Build CUDA with local NVMe support only"
 	@echo "make lru-cuda                  Build the standalone CUDA PureLRU library"
-	@echo "make lru-hip ARCH=gfx942        Build the standalone HIP PureLRU library and its test"
+	@echo "make lru-hip                   Build the standalone HIP PureLRU library"
 	@echo "make musa                      Build the MUSA library and read/write examples"
 	@echo "make target TRANSPORT=local    Build the CUDA SSD target without RDMA dependencies"
 	@echo "make ascend                    Build the Ascend library and read/write examples"
@@ -20,11 +20,8 @@ cuda musa ascend hip:
 cuda-local:
 	$(MAKE) -C src/cuda LOCAL_ONLY=1 $(if $(BUILD),BUILD="$(abspath $(BUILD))")
 
-lru-cuda:
-	$(MAKE) -C lru/cuda $(if $(BUILD),BUILD="$(abspath $(BUILD))")
-
-lru-hip:
-	$(MAKE) -C lru/hip $(if $(BUILD),BUILD="$(abspath $(BUILD))")
+lru-cuda lru-hip:
+	$(MAKE) -C lru/$(patsubst lru-%,%,$@) $(if $(BUILD),BUILD="$(abspath $(BUILD))")
 
 ascend950: ascend
 

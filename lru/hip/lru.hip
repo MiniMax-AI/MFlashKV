@@ -1,4 +1,4 @@
-#include <mflashkv/lru/hip.hpp>
+#include <mflashkv/lru.hpp>
 #include "lru.hpp"
 
 #include <algorithm>
@@ -6,7 +6,7 @@
 #include <memory>
 #include <new>
 
-namespace mflashkv::hip {
+namespace mflashkv {
 using namespace lru_detail;
 
 struct PureLRU {
@@ -86,8 +86,7 @@ hipError_t create_lru(PureLRU** out, int num_keys, int num_slots) {
     rc = hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
     if (rc != hipSuccess)
         return rc;
-    rc =
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel, kThreads, 0);
+    rc = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel, kThreads, 0);
     if (rc != hipSuccess)
         return rc;
 
@@ -146,4 +145,4 @@ hipError_t access_lru(PureLRU* lru, const int* keys, const int* count, int capac
     void* args[] = {&p, &keys, &slots, &misses, &limit, &count};
     return hipLaunchCooperativeKernel(counted_access_kernel, ctas, kThreads, args, 0, stream);
 }
-} // namespace mflashkv::hip
+} // namespace mflashkv

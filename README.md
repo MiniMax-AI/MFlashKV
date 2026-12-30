@@ -26,7 +26,7 @@ The application owns the payload memory and chooses the link for each request. A
 
 - **[2026/12/15]** Added [Moore Threads MUSA support](#musa) for GPU-initiated NVMe reads and writes over RoCEv2.
 - **[2026/12/15]** Added [AMD HIP support](#hip) for GPU-initiated NVMe reads and writes over RoCEv2 via [ROCm XIO](https://github.com/ROCm/rocm-xio).
-- **[2026/12/14]** Released [PureLRU](#cuda-purelru), a standalone, high-performance LRU cache manager for GPUs.
+- **[2026/12/14]** Released [PureLRU](#purelru), a standalone, high-performance LRU cache manager for GPUs.
 - **[2026/12/10]** Added [GPU-initiated local NVMe I/O](#local-ssd) for NVIDIA GPUs without an RDMA NIC.
 - **[2026/12/06]** Open-sourced MFlashKV with support for [NVIDIA CUDA over RoCEv2](#cuda) and [Ascend AIV over UDMA](#ascend).
 
@@ -47,8 +47,8 @@ Run `make` to list the available targets. Each initiator target builds its libra
 
 | Component | Requirements | Command |
 |---|---|---|
-| [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
-| [HIP PureLRU](#hip-purelru) | C++17, ROCm with `hipcc`, AMD GPU with cooperative launch (CDNA or RDNA) | `make -j lru-hip ARCH=gfx942` |
+| [CUDA PureLRU](#purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
+| [HIP PureLRU](#purelru) | C++17, ROCm with `hipcc`, AMD GPU with cooperative launch (wave32 or wave64) | `make -j lru-hip ARCH=gfx942` |
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE | Linux x86-64, Ampere or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
@@ -59,31 +59,23 @@ Run `make` to list the available targets. Each initiator target builds its libra
 
 For a GPU application, include `<mflashkv/io.hpp>` and link one GPU transport library. The Makefiles select the backend for the library and examples. External callers must use the [same backend and queue depth](API_IOLINK.md#gpu-transport) and rebuild against the new header.
 
-## CUDA PureLRU
+## PureLRU
 
 [PureLRU](include/mflashkv/lru.hpp) is a standalone, high-performance LRU cache manager for GPU workloads. It tracks integer keys and physical slots on the GPU. The application owns the data and decides how to fill misses. The library builds independently of the NVMe target, network stack and inference framework.
 
-```sh
-make lru-cuda ARCH=sm_90
-```
+CUDA and HIP share `<mflashkv/lru.hpp>` and the `mflashkv` namespace. Compile the application for one backend and link its PureLRU library. Standalone CUDA applications can omit the backend flag.
 
-Include `<mflashkv/lru.hpp>` and link `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a`. The API lives in `mflashkv`.
+| Build | Application compiler flag | Library |
+|---|---|---|
+| `make lru-cuda ARCH=sm_90` | `-DMFLASHKV_BACKEND_CUDA` | `build/lru/cuda/sm_90/libmflashkv_lru_cuda.a` |
+| `make lru-hip ARCH=gfx942` | `-DMFLASHKV_BACKEND_HIP` | `build/lru/hip/gfx942/libmflashkv_lru_hip.a` |
+
+`mflashkv::Stream` and `mflashkv::LruError` alias the selected runtime's native stream and error types.
 
 1. Create an empty pool with `create_lru`. Use `seed_lru` to describe pages already in memory, in order from least to most recently used.
 2. Call `access_lru` with distinct keys and a device-side count. One cooperative kernel keeps hits in place, assigns missed keys to the oldest unreferenced slots and updates recency in input order. The same CUDA Graph can replay batches of different sizes.
 3. Use the returned slots, miss flags and optional evicted keys to move data. The directory reflects reservations immediately. Order the corresponding fills before consuming the data. Device code can query `lru_view` without updating recency.
 4. Finish outstanding work and retire graphs that reference the pool before calling `destroy_lru`.
-
-## HIP PureLRU
-
-[The HIP port](include/mflashkv/lru/hip.hpp) has the same API as the CUDA library, in `mflashkv::hip`, with `hipError_t` and `hipStream_t`. It runs on wave32 and wave64 GPUs: the CUDA 32-lane warp algorithm is kept and each wave64 holds two such groups. HIP has no named barriers, so the pair-merge stage uses block barriers.
-
-```sh
-make lru-hip ARCH=gfx942     # or gfx950, gfx1201, ...
-build/lru/hip/gfx942/test_lru [--full | --bench]
-```
-
-Link `build/lru/hip/<arch>/libmflashkv_lru_hip.a`. `test_lru` replays random batches against a host model and checks hits, victims, evicted keys, recency and the directory. HIP Graphs are not covered by the test.
 
 ## Examples
 

@@ -4,7 +4,7 @@
 #include <hip/hip_cooperative_groups.h>
 #include <hip/hip_runtime.h>
 
-namespace mflashkv::hip::lru_detail {
+namespace mflashkv::lru_detail {
 namespace cg = cooperative_groups;
 constexpr int kBlockSize = 256;
 constexpr int kThreads = 512;
@@ -490,7 +490,7 @@ __device__ __forceinline__ void access_batch(Pool p, const int* keys, int* out, 
         const int2 left = descriptor(l), right = descriptor(r);
         const int a = left.x, b = right.x, ca = left.y, cb = right.y;
         bool da = a >= 0 && !ca, db = b >= 0 && !cb;
-                const bool fits = ca && cb && ca + cb <= kBlockSize;
+        const bool fits = ca && cb && ca + cb <= kBlockSize;
         const unsigned todo = ballot32(fits);
         if (fits) {
             const bool prepend = ca < cb;
@@ -626,4 +626,4 @@ __global__ __launch_bounds__(kThreads) void counted_access_kernel(Pool p, const 
         access_batch<0>(p, keys, out, miss_mask, n, s, merges);
 }
 
-} // namespace mflashkv::hip::lru_detail
+} // namespace mflashkv::lru_detail
