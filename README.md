@@ -7,6 +7,7 @@
 [![AMD HIP](https://img.shields.io/badge/AMD-HIP-ED1C24.svg?logo=amd&logoColor=white)](#hip)
 [![MUSA: mp_31](https://img.shields.io/badge/MUSA-mp__31-6741A5.svg)](#musa)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
+[![Iluvatar: COREX](https://img.shields.io/badge/Iluvatar-COREX-0B6BCB.svg)](#iluvatar)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
 [Read the paper (PDF)](docs/MFlashKV-MiniMax.pdf)
@@ -18,9 +19,10 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 | [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
 | [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [io.hpp](include/mflashkv/io.hpp) |
 | [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
+| [Iluvatar COREX](#iluvatar) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
 
-The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP and MUSA use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns the payload memory and chooses the link for each request. All backends share the [batch descriptors](include/mflashkv/batch.hpp). CUDA, HIP, MUSA and Iluvatar use the same C++ API in `mflashkv`. Ascend provides its URMA API in `mflashkv::ascend`. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## 🔥 News
 
@@ -53,6 +55,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
+| Iluvatar initiator | Linux x86-64, Iluvatar BI-V150, COREX 5.1 with its `clang++`, a ConnectX NIC, libibverbs and libmlx5 development files with the `mlx5dv` direct-verbs API, DMA-BUF export for GPU buffer registration, and GPU mapping of the mlx5 doorbell | `make -j iluvatar DEPTH=256` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
 
@@ -119,7 +122,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP or MUSA on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA links and RoCE links from CUDA, HIP, MUSA or Iluvatar on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RoCE options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -253,6 +256,30 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
    ```bash
    run_block build/ascend/write input.bin
    ```
+
+### Iluvatar
+
+The [read](examples/iluvatar/read.cc) and [write](examples/iluvatar/write.cc) examples run a CUDA Graph on COREX over mlx5 RoCEv2 against the same DRAM-backed verbs target as CUDA.
+
+1. On the initiator, build `libmflashkv_iluvatar.a`, `read` and `write` in `build/iluvatar/d256/`. `DEPTH` selects the maximum queue depth (256, 512, 1024 or 2048, default 2048). Set `COREX` if the toolkit is not at `/usr/local/corex`, and `RDMA` if libibverbs and libmlx5 come from a staged OFED tree.
+
+   ```sh
+   make -j iluvatar DEPTH=256
+   ```
+
+2. On the SSD host, prepare the DRAM-backed verbs target as in step 2 of the [CUDA](#cuda) example and copy its endpoint to `$RUN_DIRECTORY/target.bin` on the initiator.
+
+3. On the initiator, choose one command per connection. A read saves `$RUN_DIRECTORY/block.bin`; a write overwrites the block with 4096 bytes from `$INPUT_FILE`. If built with `RDMA`, add its `libibverbs` provider directory to `LD_LIBRARY_PATH` and set `IBV_DRIVERS=mlx5`.
+
+   ```sh
+   build/iluvatar/d256/read "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK"
+   ```
+
+   ```sh
+   build/iluvatar/d256/write "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. Exchange `$RUN_DIRECTORY/peer.bin` and connect the target as in step 4 of the CUDA example, then press Enter on the initiator.
 
 ### Restore an exclusive SSD
 

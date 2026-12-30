@@ -2,12 +2,12 @@
 
 Each request transfers one 4 KiB block. All backends share the [batch descriptors](include/mflashkv/batch.hpp). Host calls that return `int` report zero on success or a negative errno on failure.
 
-| | CUDA | HIP | MUSA | Ascend |
-|---|---|---|---|---|
-| Header | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
-| Namespace | `mflashkv` | `mflashkv` | `mflashkv` | `mflashkv::ascend` |
-| Native stream | `cudaStream_t` | `hipStream_t` | `musaStream_t` | `aclrtStream` |
-| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
+| | CUDA | HIP | MUSA | Iluvatar | Ascend |
+|---|---|---|---|---|---|
+| Header | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [io.hpp](include/mflashkv/io.hpp) | [ascend.hpp](include/mflashkv/ascend.hpp) |
+| Namespace | `mflashkv` | `mflashkv` | `mflashkv` | `mflashkv` | `mflashkv::ascend` |
+| Native stream | `cudaStream_t` | `hipStream_t` | `musaStream_t` | `cudaStream_t` | `aclrtStream` |
+| Read and write examples | [Read](examples/cuda/read.cc), [write](examples/cuda/write.cc), [setup](examples/cuda/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) | [Read](examples/musa/read.cc), [write](examples/musa/write.cc), [setup](examples/musa/common.hpp) | [Read](examples/iluvatar/read.cc), [write](examples/iluvatar/write.cc), [setup](examples/iluvatar/common.hpp) | [Read](examples/ascend/read.cc), [write](examples/ascend/write.cc), [setup](examples/ascend/block_io.hpp) |
 
 ## Requests, counts and graph replay
 
@@ -44,10 +44,11 @@ Use one GPU backend per application. Compile every translation unit that include
 | `make cuda` or `make cuda-local` | `-DMFLASHKV_BACKEND_CUDA` | `libmflashkv_cuda.a` |
 | `make hip` | `-DMFLASHKV_BACKEND_HIP` | `libmflashkv_hip.a` |
 | `make musa` | `-DMFLASHKV_BACKEND_MUSA` | `libmflashkv_musa.a` |
+| `make iluvatar` | `-DMFLASHKV_BACKEND_ILUVATAR` | `libmflashkv_iluvatar.a` |
 
 When upgrading, rebuild the application and library together. Replace backend-specific transport includes with `<mflashkv/io.hpp>` and use `mflashkv::` for GPU calls and types. Set option fields by name because the layout has changed. Standalone CUDA PureLRU uses `<mflashkv/lru.hpp>` and the same namespace.
 
-`mflashkv::Stream` aliases the selected runtime's stream type. This example works across the three GPU backends.
+`mflashkv::Stream` aliases the selected runtime's stream type. This example works across the GPU backends.
 
 ```cpp
 #include <mflashkv/io.hpp>
@@ -61,21 +62,22 @@ int read_batch(const mflashkv::IoBatch* batches, uint32_t n, mflashkv::Stream st
 
 ### RoCE connection and memory
 
-Set `gpu`, `hca`, `rd_atomic` and `traffic_class` directly on `ContextOptions`. The selected backend defines the fields under `backend`. For example, set `options.backend.gid_index` on CUDA or MUSA, and `options.backend.provider` on HIP.
+Set `gpu`, `hca`, `rd_atomic` and `traffic_class` directly on `ContextOptions`. The selected backend defines the fields under `backend`. For example, set `options.backend.gid_index` on CUDA, MUSA or Iluvatar, and `options.backend.provider` on HIP.
 
 | Backend | `ContextOptions::backend` | `LinkOptions::backend` |
 |---|---|---|
 | CUDA | `gid_index`, `port`, `path_mtu`, `timeout_ns` | — |
 | HIP | `provider`, `nic_queue_depth`, `timeout_ns` | — |
 | MUSA | `gid_index`, `port`, `path_mtu` | `max_polls` |
+| Iluvatar | `gid_index`, `port`, `path_mtu`, `timeout_ns` | — |
 
-1. Call `create_context` with the GPU and local HCA. CUDA and MUSA require a GID index. HIP uses XIO's port and GID selection. Serialize host calls on each context.
+1. Call `create_context` with the GPU and local HCA. CUDA, MUSA and Iluvatar require a GID index. HIP uses XIO's port and GID selection. Serialize host calls on each context.
 2. Pass the target endpoint to `prepare_link`, exchange the local peer with the SSD host, then call `activate_link` after the target acknowledges the connection. Each link owns one local RC queue pair and one remote NVMe queue pair.
-3. Call `register_buffer` for each payload allocation or range. Supply the corresponding address and `buffer.view.lkey` for each page. CUDA and MUSA allow multiple links to share a registration in one context. HIP currently needs one context per link and a separate registration in each context. Batch metadata requires only GPU access.
+3. Call `register_buffer` for each payload allocation or range. Supply the corresponding address and `buffer.view.lkey` for each page. CUDA, MUSA and Iluvatar allow multiple links to share a registration in one context. HIP currently needs one context per link and a separate registration in each context. Batch metadata requires only GPU access.
 
 ### Link diagnostics
 
-`query_link_state` returns the host lifecycle. Use `link.device` as an opaque handle in `IoBatch`. After finish completes, read the device pointers `link.diagnostics.fault` and `link.diagnostics.statistics` in a kernel or copy their contents to the host before closing the link. A CQ head acknowledgement can fail after a request has succeeded. The [MUSA example](examples/musa/common.hpp) checks both results.
+`query_link_state` returns the host lifecycle. Use `link.device` as an opaque handle in `IoBatch`. After finish completes, read the device pointers `link.diagnostics.fault` and `link.diagnostics.statistics` in a kernel or copy their contents to the host before closing the link. A CQ head acknowledgement can fail after a request has succeeded. The [MUSA](examples/musa/common.hpp) and [Iluvatar](examples/iluvatar/common.hpp) examples check both results.
 
 ## CUDA
 
@@ -137,6 +139,12 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 ## MUSA
 
 MUSA supports RoCE with DRAM staging. Set `link_options.backend.max_polls` to bound NIC completion polls per wave. Stop submissions and retire graphs before `close_context`. Free payload memory only after cleanup succeeds.
+
+## Iluvatar
+
+Iluvatar supports RoCE on COREX (`cudaStream_t`) with a DRAM-backed verbs target. Build the application and library with `-DMFLASHKV_BACKEND_ILUVATAR` and the same `MFLASHKV_IO_DEPTH` (default 2048). Each link uses the target's queue depth, which must be supported and within this limit.
+
+`register_buffer` registers a 4 KiB-aligned range of whole pages within one caller-owned GPU allocation via DMA-BUF. Leave in-flight pages unchanged and keep the allocation live until `unregister_buffer` or `close_context` succeeds. Stop submissions and retire graphs before closing links or the context. On `kProcessExitRequired`, retain resources until process exit. Otherwise, after `-ESHUTDOWN` or a failed `close_context`, retry only `close_context`.
 
 ## Ascend
 
