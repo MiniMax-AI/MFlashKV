@@ -2,7 +2,7 @@
 #include "pending_reads.hpp"
 #include "rdma.muh"
 
-namespace mflashkv::musa {
+namespace mflashkv {
 using namespace detail;
 namespace {
 __device__ bool pages(DeviceLink& d, bool write, const IoRequest* req, uint32_t first, uint32_t n, uint8_t flags) {
@@ -221,4 +221,4 @@ __device__ bool finish_wave(DeviceLink& d, const IoRequest* req, IoStatus* out, 
         pending.settle(IoCode::Success);
     return ok;
 }} // namespace
-} // namespace mflashkv::musa
+} // namespace mflashkv

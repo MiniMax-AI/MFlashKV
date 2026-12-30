@@ -1,5 +1,5 @@
 #pragma once
-#include "mflashkv/cuda.hpp"
+#include "link.hpp"
 #include <cuda.h>
 #include <vector>
 
@@ -9,9 +9,13 @@
 #include <memory>
 #include <string>
 #include <map>
+#else
+struct ibv_mr;
+struct doca_verbs_qp;
+struct doca_verbs_cq;
 #endif
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 cudaError_t configure_finish_kernels();
 bool cuda_process_exit_required(int error);
 int import_geometry(LinkRemoteDevice&, const mflashkv_endpoint&, uint32_t ssd_id, uint64_t first,
@@ -30,6 +34,11 @@ struct HostMapping {
     uint32_t references = 0;
     bool mmio = false;
 };
+struct NicPeer {
+    uint32_t qpn = 0;
+    uint8_t gid[16]{};
+};
+
 struct LinkResources {
     IoContext* context = nullptr;
     uint64_t id = 0;
@@ -55,10 +64,10 @@ struct LinkResources {
 struct BufferResources {
     ibv_mr* mr = nullptr;
 };
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail
 
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
-namespace mflashkv::cuda {
+namespace mflashkv {
 struct IoContext {
     ContextOptions options{};
     std::string hca;
@@ -75,5 +84,5 @@ struct IoContext {
     std::vector<std::unique_ptr<detail::LinkResources>> links;
     std::vector<std::unique_ptr<detail::BufferResources>> buffers;
 };
-} // namespace mflashkv::cuda
+} // namespace mflashkv
 #endif

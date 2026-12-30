@@ -7,7 +7,7 @@ endif
 # Maximum NVMe queue depth per link. Each link uses its endpoint's depth.
 DEPTH ?= 2048
 BUILD ?= $(ROOT)/build/musa/$(ARCH)/d$(DEPTH)
-override CPPFLAGS += -I$(ROOT)/include -I$(MUSA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
+override CPPFLAGS += -DMFLASHKV_BACKEND_MUSA -I$(ROOT)/include -I$(MUSA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
 MUSA_LIBS := -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa -libverbs -lmlx5
 OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)

@@ -95,6 +95,12 @@ int main(int argc,char **argv)
     }
     const char *path = (cmd == MFLASHKV_QUERY || cmd == MFLASHKV_PREPARE) && argc == 5 ? argv[4] : NULL;
     target_ioctl(cmd, &r, path, &r.endpoint, sizeof(r.endpoint));
+    if (r.endpoint.buffer_kind == MFLASHKV_BUFFER_SHARED) {
+        printf("shared nsid=%u native_qid=%u poll_queues=%u index=%u qid=%u state=%u depth=%u buffer_slots=%u\n",
+               r.endpoint.nsid, r.endpoint.qid, r.initialized_qps, r.index, r.qid, r.state,
+               r.endpoint.depth, r.endpoint.buffer_slots);
+        return 0;
+    }
     printf("pid=%d index=%u qid=%u state=%u qpn=%u created_qps=%u initialized_qps=%u depth=%u buffer_slots=%u registered_mrs=%u setup_wrs=%u buffer=%s endpoint_bytes=%zu fd=CLOSED\n",
         getpid(),r.index,r.qid,r.state,r.endpoint.qpn,r.created_qps,r.initialized_qps,r.endpoint.depth,r.endpoint.buffer_slots,r.registered_mrs,r.setup_wrs,
         r.endpoint.buffer_kind==MFLASHKV_BUFFER_HBM?"hbm":"dram",sizeof(r.endpoint));

@@ -1,6 +1,8 @@
 # IoLink transport design
 
-MFlashKV lets an accelerator read and write 4 KiB blocks on an NVMe SSD. The Linux target owns the SSD controller and exports its queues. Each IoLink connects an accelerator to one NVMe I/O queue pair. The application chooses a link for each request and owns the payload buffers.
+MFlashKV lets an accelerator read and write 4 KiB blocks on an NVMe SSD. Each IoLink connects an accelerator to one NVMe I/O queue pair. The application chooses a link for each request and owns the payload buffers.
+
+In Exclusive mode the target owns the controller and creates the queues. In Shared mode CUDA Local borrows poll queues from the Linux NVMe driver for a dedicated partition. Both modes expose the same IoLink and batch API.
 
 ## Batch interface
 
@@ -13,13 +15,13 @@ Wave scheduling stays on the accelerator. Updating the requests and counts in de
 
 ## Backends
 
-Every backend uses the same batch descriptors in `mflashkv`. Each provides its own link setup and runs submit and finish on its native stream.
+CUDA, HIP and MUSA share the GPU API and target memory descriptors. Each backend defines its own options, queue state and execution flow at compile time. Applications pass the opaque `link.device` handle in `IoBatch` and enqueue work on a native stream. Ascend shares the batch descriptors and manages its own URMA connections.
 
 | Backend | Transport | Host API |
 |---|---|---|
-| NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv::cuda](include/mflashkv/cuda.hpp) |
-| AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv::hip](include/mflashkv/hip.hpp) |
-| Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv::musa](include/mflashkv/musa.hpp) |
+| NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
+| AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv](include/mflashkv/io.hpp) |
+| Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 
 For the public types, buffer lifetimes and error handling, see the [API guide](API_IOLINK.md).

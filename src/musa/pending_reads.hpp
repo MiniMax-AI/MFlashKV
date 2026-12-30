@@ -1,7 +1,7 @@
 #pragma once
 #include "mflashkv/batch.hpp"
 
-namespace mflashkv::musa::detail {
+namespace mflashkv::detail {
 // Only the batch leader uses this list. Entries are wave-relative slots and
 // can arrive in any order; they remain Pending until the chain is confirmed.
 struct PendingReads {
@@ -26,4 +26,4 @@ inline void fail_pending(IoStatus* results, unsigned count) {
         if (results[i].code == IoCode::Pending)
             results[i] = {IoCode::TransportError};
 }
-} // namespace mflashkv::musa::detail
+} // namespace mflashkv::detail

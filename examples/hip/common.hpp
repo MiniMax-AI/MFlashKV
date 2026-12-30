@@ -1,5 +1,5 @@
 #pragma once
-#include "mflashkv/hip.hpp"
+#include "mflashkv/io.hpp"
 #include <hip/hip_runtime.h>
 #include <charconv>
 #include <cstdio>
@@ -10,7 +10,6 @@
 
 namespace example {
 using namespace mflashkv;
-namespace io = mflashkv::hip;
 
 inline void check(int rc, const char* call) {
     if (rc)
@@ -39,10 +38,10 @@ struct Session {
     Input input{};
     Input* device = nullptr;
     uint8_t* page = nullptr;
-    io::IoContext* context = nullptr;
-    io::IoLink link;
-    io::IoBuffer buffer;
-    hipStream_t stream = nullptr;
+    IoContext* context = nullptr;
+    IoLink link;
+    IoBuffer buffer;
+    Stream stream = nullptr;
 
     // Both commands start with RUN_DIRECTORY GPU HCA BLOCK_ID.
     void open(char** argv) {
@@ -52,25 +51,25 @@ struct Session {
         const auto parsed = std::from_chars(argv[4], end, block_id);
         if (parsed.ec != std::errc{} || parsed.ptr != end)
             throw std::runtime_error("BLOCK_ID must be an unsigned decimal block number");
-        io::ContextOptions options;
+        ContextOptions options;
         options.gpu = std::stoi(argv[2]);
         options.hca = argv[3];
-        check(io::create_context(options, &context), "create_context");
+        check(create_context(options, &context), "create_context");
 
-        io::LinkOptions remote;
+        LinkOptions remote;
         std::ifstream target(dir + "/target.bin", std::ios::binary);
         if (!target.read(reinterpret_cast<char*>(&remote.endpoint), sizeof(remote.endpoint)))
             throw std::runtime_error("Cannot read " + dir + "/target.bin");
         mflashkv_endpoint peer{};
-        check(io::prepare_link(context, remote, &link, &peer), "prepare_link");
+        check(prepare_link(context, remote, &link, &peer), "prepare_link");
         save(dir + "/peer.bin", &peer, sizeof(peer));
         std::fprintf(stderr, "Connect peer.bin on the target, then press Enter.\n");
         if (std::getchar() == EOF)
             throw std::runtime_error("Missing target connection acknowledgement");
-        check(io::activate_link(&link), "activate_link");
+        check(activate_link(&link), "activate_link");
 
         check(hipMalloc(&page, kBlockBytes));
-        check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+        check(register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
         check(hipMalloc(&device, sizeof(Input)));
         input.request = {block_id, buffer.view.address, buffer.view.lkey};
         input.count = 1;
@@ -80,9 +79,9 @@ struct Session {
     }
 
     void run(Operation op) {
-        int rc = io::submit_batches(&device->batch, 1, stream, op);
+        int rc = submit_batches(&device->batch, 1, stream, op);
         if (!rc)
-            rc = io::finish_batches(&device->batch, 1, stream);
+            rc = finish_batches(&device->batch, 1, stream);
         check(rc, "submit/finish");
         check(hipMemcpyAsync(&input.result, &device->result, sizeof(IoStatus), hipMemcpyDeviceToHost,
                              stream));
@@ -93,7 +92,7 @@ struct Session {
 
     int close(int exit_code) {
         // Isolate the QP and release its registrations before freeing caller memory.
-        if (int rc = io::close_context(&context)) {
+        if (int rc = close_context(&context)) {
             std::fprintf(stderr, "close_context: %s\n", std::strerror(-rc));
             return 1;
         }

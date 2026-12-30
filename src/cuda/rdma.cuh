@@ -6,7 +6,7 @@
 #include <doca_gpunetio_dev_verbs_cq.cuh>
 #include <cerrno>
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 __device__ constexpr uint32_t mcst_blocks() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     return 1;
@@ -214,4 +214,4 @@ __device__ inline void publish_nvme_sq(DeviceLink* q, const Lanes& L, unsigned c
             false, true);
     ring(q, L);
 }
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail

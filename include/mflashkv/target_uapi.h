@@ -1,7 +1,7 @@
 #pragma once
 #include <linux/types.h>
 #include <linux/ioctl.h>
-#define MFLASHKV_ABI 6
+#define MFLASHKV_ABI 7
 /* RoCE path MTU in bytes. PREPARE offers a maximum; CONNECT returns the selection. */
 static inline int mflashkv_valid_path_mtu(__u32 bytes)
 {
@@ -9,23 +9,23 @@ static inline int mflashkv_valid_path_mtu(__u32 bytes)
 }
 #define MFLASHKV_MAX_TARGETS 8
 #define MFLASHKV_QPS 160
-/* Largest actual queue depth (256, 512, 1024 or 2048 per QID); the endpoint
- * carries one slot DMA address per entry of the largest depth. */
+/* Maximum queue depth and number of slot DMA addresses per endpoint. */
 #define MFLASHKV_DEPTH 2048
 /* DRAM payload pools are allocated in chunks of at most this many bytes. */
 #define MFLASHKV_DATA_CHUNK_BYTES (1024U * 1024U)
-#define MFLASHKV_SQ_BYTES (MFLASHKV_DEPTH * 64U)
-#define MFLASHKV_CQ_BYTES (MFLASHKV_DEPTH * 16U)
-#define MFLASHKV_QUEUE_BYTES (MFLASHKV_SQ_BYTES + MFLASHKV_CQ_BYTES)
-#define MFLASHKV_DATA_BYTES (MFLASHKV_DEPTH * 4096U)
-#define MFLASHKV_HBM_BYTES (MFLASHKV_QUEUE_BYTES + MFLASHKV_DATA_BYTES)
-#define MFLASHKV_HBM_PAGES (MFLASHKV_HBM_BYTES / 4096U)
+/* Each QID keeps its runtime depth: CQ follows SQ, then one data page per slot. */
+#define MFLASHKV_SQ_BYTES(depth) ((depth) * 64U)
+#define MFLASHKV_CQ_BYTES(depth) ((depth) * 16U)
+#define MFLASHKV_QUEUE_BYTES(depth) (MFLASHKV_SQ_BYTES(depth) + MFLASHKV_CQ_BYTES(depth))
+#define MFLASHKV_DATA_BYTES(depth) ((depth) * 4096U)
+#define MFLASHKV_HBM_BYTES(depth) (MFLASHKV_QUEUE_BYTES(depth) + MFLASHKV_DATA_BYTES(depth))
+#define MFLASHKV_HBM_PAGES(depth) (MFLASHKV_HBM_BYTES(depth) / 4096U)
 /* Snapshot only: a connected QP may fail immediately after QUERY returns. */
 enum mflashkv_target_state {
     MFLASHKV_NVME_READY=0, MFLASHKV_PREPARED=1, MFLASHKV_CONNECTED=2, MFLASHKV_FAULTED=3
 };
 struct mflashkv_region { __u64 addr; __u32 rkey, bytes; };
-enum mflashkv_buffer_kind { MFLASHKV_BUFFER_DRAM=0, MFLASHKV_BUFFER_HBM=1 };
+enum mflashkv_buffer_kind { MFLASHKV_BUFFER_DRAM=0, MFLASHKV_BUFFER_HBM=1, MFLASHKV_BUFFER_SHARED=3 };
 struct mflashkv_endpoint {
     __u32 abi, qpn;
     __u8 gid[16];

@@ -20,7 +20,7 @@ empty :=
 space := $(empty) $(empty)
 BUILD ?= $(ROOT)/build/hip/$(subst $(space),+,$(strip $(ARCH)))/d$(DEPTH)
 # Keep the public layout and SDK headers in sync with every caller.
-override CPPFLAGS += -I$(ROOT)/include $(XIO_INCLUDES) $(XIO_DEFS) -DMFLASHKV_IO_DEPTH=$(DEPTH)
+override CPPFLAGS += -DMFLASHKV_BACKEND_HIP -I$(ROOT)/include $(XIO_INCLUDES) $(XIO_DEFS) -DMFLASHKV_IO_DEPTH=$(DEPTH)
 # rocm-xio's device code is linked into the kernels at the final link (-fgpu-rdc).
 HIPFLAGS := -x hip -std=c++17 -O2 -Wall -Wextra -fPIC -fgpu-rdc $(addprefix --offload-arch=,$(ARCH)) -MMD -MP
 OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)

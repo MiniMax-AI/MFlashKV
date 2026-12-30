@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace mflashkv::cuda::lru_detail {
+namespace mflashkv::lru_detail {
 namespace cg = cooperative_groups;
 constexpr int kBlockSize = 256;
 constexpr int kThreads = 512;
@@ -593,4 +593,4 @@ __global__ __launch_bounds__(kThreads) void counted_access_kernel(Pool p, const 
         access_batch<0>(p, keys, out, miss_mask, n, s, merges);
 }
 
-} // namespace mflashkv::cuda::lru_detail
+} // namespace mflashkv::lru_detail

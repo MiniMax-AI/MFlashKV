@@ -1,5 +1,5 @@
 #pragma once
-#include "mflashkv/cuda.hpp"
+#include "mflashkv/io.hpp"
 #include <cuda_runtime.h>
 #include <charconv>
 #include <cstdio>
@@ -10,7 +10,6 @@
 
 namespace example {
 using namespace mflashkv;
-namespace io = mflashkv::cuda;
 
 inline void check(int rc, const char* call) {
     if (rc)
@@ -39,36 +38,36 @@ struct Session {
     Input input{};
     Input* device = nullptr;
     uint8_t* page = nullptr;
-    io::IoContext* context = nullptr;
-    io::IoLink link;
-    io::IoBuffer buffer;
-    cudaStream_t stream = nullptr;
+    IoContext* context = nullptr;
+    IoLink link;
+    IoBuffer buffer;
+    Stream stream = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
 
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
     void open_roce(char** argv) {
         const std::string dir = argv[1];
-        io::ContextOptions options;
+        ContextOptions options;
         options.gpu = std::stoi(argv[2]);
         options.hca = argv[3];
-        options.gid_index = std::stoi(argv[4]);
-        check(io::create_context(options, &context), "create_context");
+        options.backend.gid_index = std::stoi(argv[4]);
+        check(create_context(options, &context), "create_context");
 
-        io::LinkOptions remote;
+        LinkOptions remote;
         std::ifstream target(dir + "/target.bin", std::ios::binary);
         if (!target.read(reinterpret_cast<char*>(&remote.endpoint), sizeof(remote.endpoint)))
             throw std::runtime_error("Cannot read " + dir + "/target.bin");
         mflashkv_endpoint peer{};
-        check(io::prepare_link(context, remote, &link, &peer), "prepare_link");
+        check(prepare_link(context, remote, &link, &peer), "prepare_link");
         save(dir + "/peer.bin", &peer, sizeof(peer));
         std::fprintf(stderr, "Connect peer.bin on the target, then press Enter.\n");
         if (std::getchar() == EOF)
             throw std::runtime_error("Missing target connection acknowledgement");
-        check(io::activate_link(&link), "activate_link");
+        check(activate_link(&link), "activate_link");
 
         check(cudaMalloc(&page, kBlockBytes));
-        check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+        check(register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
     }
 #endif
 
@@ -84,11 +83,11 @@ struct Session {
     void open(char** argv) {
         const auto block_id = number<uint64_t>(argv[5]);
         if (std::strcmp(argv[1], "--local") == 0) {
-            io::LocalLinkOptions options;
+            LocalLinkOptions options;
             options.gpu = number<int>(argv[2]);
             options.index = number<uint32_t>(argv[3]);
             options.qid = number<uint32_t>(argv[4]);
-            check(io::open_local_link(options, &link), "open_local_link");
+            check(open_local_link(options, &link), "open_local_link");
             check(cudaMalloc(&page, kBlockBytes));
         } else {
 #ifdef MFLASHKV_CUDA_LOCAL_ONLY
@@ -128,10 +127,10 @@ struct Session {
         int rc;
 #ifndef MFLASHKV_CUDA_LOCAL_ONLY
         if (context)
-            rc = io::close_context(&context);
+            rc = close_context(&context);
         else
 #endif
-            rc = io::close_link(&link);
+            rc = close_link(&link);
         if (rc) {
             std::fprintf(stderr, "close: %s\n", std::strerror(-rc));
             return 1;

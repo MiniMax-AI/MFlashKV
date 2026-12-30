@@ -8,7 +8,7 @@
 #include <new>
 #include <unistd.h>
 
-namespace mflashkv::musa {
+namespace mflashkv {
 using namespace detail;
 namespace {
 void require(bool ok, int error = EIO) {
@@ -73,7 +73,7 @@ int import(const LinkOptions& o, DeviceLink& d) {
         return -ENOTSUP;
     const uint32_t depth = e.depth;
     if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
-        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.max_polls || e.lba_bytes < 512 ||
+        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.backend.max_polls || e.lba_bytes < 512 ||
         e.lba_bytes > 4096 || (e.lba_bytes & (e.lba_bytes - 1)) || !region(e.sq, depth * 64) ||
         !region(e.cq, depth * 16) || !region(e.data, depth * kBlockBytes) || !region(e.sqdb, 4) ||
         !region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
@@ -102,7 +102,7 @@ int import(const LinkOptions& o, DeviceLink& d) {
     d.cqdb = e.cqdb;
     d.qid = e.qid;
     d.nsid = e.nsid;
-    d.max_polls = o.max_polls;
+    d.max_polls = o.backend.max_polls;
     d.phase = 1;
     return 0;
 }
@@ -136,10 +136,10 @@ int synchronize(IoContext* c) {
 }
 } // namespace
 int create_context(const ContextOptions& o, IoContext** out) {
-    if (!out || *out || !o.hca || !*o.hca || o.gpu < 0 || o.gid_index < 0 || o.gid_index > 255 ||
-        !o.port || o.port > 255 ||
-        !o.rd_atomic || o.rd_atomic > 16 || (o.path_mtu && !mflashkv_valid_path_mtu(o.path_mtu)) ||
-        o.traffic_class > 255)
+    const auto& backend = o.backend;
+    if (!out || *out || !o.hca || !*o.hca || o.gpu < 0 || o.traffic_class > 255 ||
+        backend.gid_index < 0 || backend.gid_index > 255 || !backend.port || backend.port > 255 ||
+        (backend.path_mtu && !mflashkv_valid_path_mtu(backend.path_mtu)) || !o.rd_atomic || o.rd_atomic > 16)
         return -EINVAL;
     if (musaSetDevice(o.gpu) != musaSuccess)
         return -ENODEV;
@@ -255,11 +255,12 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
     memcpy(l->peer_gid.raw, o.endpoint.gid, 16);
     try {
         const auto& opt = c->options;
+        const auto& backend = opt.backend;
         ibv_port_attr port{};
         ibv_gid gid{};
-        require(!ibv_query_port(c->nic, opt.port, &port) && port.state == IBV_PORT_ACTIVE &&
+        require(!ibv_query_port(c->nic, backend.port, &port) && port.state == IBV_PORT_ACTIVE &&
                 port.link_layer == IBV_LINK_LAYER_ETHERNET &&
-                !ibv_query_gid(c->nic, opt.port, opt.gid_index, &gid));
+                !ibv_query_gid(c->nic, backend.port, backend.gid_index, &gid));
         // One chain holds a full write wave (two blocks per six pages), the SQ
         // pieces, the doorbells and the completion snapshot.
         const unsigned entries = d.depth <= 256 ? 512u : d.depth <= 512 ? 1024u : d.depth <= 1024 ? 2048u : 4096u;
@@ -318,7 +319,7 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         }
         ibv_qp_attr a{};
         a.qp_state = IBV_QPS_INIT;
-        a.port_num = opt.port;
+        a.port_num = backend.port;
         a.qp_access_flags = IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
         require(
             !ibv_modify_qp(l->qp, &a, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_PKEY_INDEX | IBV_QP_ACCESS_FLAGS));
@@ -326,14 +327,15 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
         a.dest_qp_num = l->peer_qpn;
         require(port.active_mtu >= IBV_MTU_256 && port.active_mtu <= IBV_MTU_4096, ENOTSUP);
         const unsigned active = 128u << port.active_mtu;
-        const unsigned mtu = std::min({o.endpoint.path_mtu, active, opt.path_mtu ? opt.path_mtu : active});
+        const unsigned mtu =
+            std::min({o.endpoint.path_mtu, active, backend.path_mtu ? backend.path_mtu : active});
         a.path_mtu = ibv_mtu(__builtin_ctz(mtu) - 7);
         a.max_dest_rd_atomic = opt.rd_atomic;
         a.min_rnr_timer = 12;
         a.ah_attr.is_global = 1;
-        a.ah_attr.port_num = opt.port;
+        a.ah_attr.port_num = backend.port;
         a.ah_attr.grh.hop_limit = 64;
-        a.ah_attr.grh.sgid_index = opt.gid_index;
+        a.ah_attr.grh.sgid_index = backend.gid_index;
         a.ah_attr.grh.traffic_class = opt.traffic_class;
         a.ah_attr.grh.dgid = l->peer_gid;
         require(!ibv_modify_qp(l->qp, &a,
@@ -349,18 +351,14 @@ int prepare_link(IoContext* c, const LinkOptions& o, IoLink* link, mflashkv_endp
                                IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
                                    IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC));
         l->lifecycle = LinkLifecycle::Prepared;
+        link->transport = LinkTransport::RoCE;
         link->context = c;
         link->resources = l;
         link->link_id = d.link_id;
-        link->local = {l->local, l->mr};
         link->device = l->device;
+        link->diagnostics = {&l->device->state.fault, &l->device->statistics};
         const auto& e = o.endpoint;
         auto& remote = link->remote;
-        remote.connection.peer.qpn = e.qpn;
-        remote.connection.self.qpn = d.nic.qpn;
-        memcpy(remote.connection.peer.gid, e.gid, 16);
-        memcpy(remote.connection.self.gid, gid.raw, 16);
-        remote.connection.path_mtu = mtu;
         remote.nvme = {o.ssd_id, e.nsid, e.qid, e.lba_bytes, e.ns_blocks, e.depth,
                        e.buffer_slots, d.first, d.blocks};
         remote.memory = {e.sq, e.cq, e.data, e.sqdb, e.cqdb};
@@ -454,10 +452,11 @@ int close_link(IoLink* link) {
         return rc;
     if (int rc = release_link(link->resources))
         return rc;
+    link->transport = LinkTransport::None;
     link->context = nullptr;
     link->resources = nullptr;
     link->device = nullptr;
-    link->local = {};
+    link->diagnostics = {};
     link->remote = {};
     link->link_id = 0;
     return 0;
@@ -489,4 +488,4 @@ int close_context(IoContext** holder) {
     *holder = nullptr;
     return 0;
 }
-} // namespace mflashkv::musa
+} // namespace mflashkv

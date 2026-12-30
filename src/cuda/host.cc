@@ -9,7 +9,7 @@
 #include <cstring>
 #include <limits>
 
-namespace mflashkv::cuda::detail {
+namespace mflashkv::detail {
 // Attribute objects carry no live transport resources. QP/CQ/PD/context
 // ownership stays in the retryable resource ledger below.
 template <typename T, doca_error_t (*Destroy)(T*)> struct VerbsAttribute {
@@ -212,6 +212,7 @@ static int release_link(LinkResources* r) {
 
 static void configure_nic(LinkResources* r, RdmaQueue& backend, uint32_t path_mtu) {
     auto* c = r->context;
+    const auto& nic_options = c->options.backend;
     VerbsAttribute<doca_verbs_cq_attr, doca_verbs_cq_attr_destroy> cq_attr;
     verbs_checked(doca_verbs_cq_attr_create(&cq_attr.value));
     verbs_checked(doca_verbs_cq_attr_set_external_datapath_en(cq_attr.value, 1));
@@ -242,7 +243,7 @@ static void configure_nic(LinkResources* r, RdmaQueue& backend, uint32_t path_mt
     verbs_checked(doca_verbs_qp_attr_create(&attr.value));
     auto* a = attr.value;
     verbs_checked(doca_verbs_qp_attr_set_next_state(a, DOCA_VERBS_QP_STATE_INIT));
-    verbs_checked(doca_verbs_qp_attr_set_port_num(a, c->options.port));
+    verbs_checked(doca_verbs_qp_attr_set_port_num(a, nic_options.port));
     verbs_checked(doca_verbs_qp_attr_set_pkey_index(a, 0));
     verbs_checked(doca_verbs_qp_attr_set_allow_remote_read(a, 1));
     verbs_checked(doca_verbs_qp_attr_set_allow_remote_write(a, 1));
@@ -251,7 +252,7 @@ static void configure_nic(LinkResources* r, RdmaQueue& backend, uint32_t path_mt
         DOCA_VERBS_QP_ATTR_NEXT_STATE | DOCA_VERBS_QP_ATTR_PORT_NUM | DOCA_VERBS_QP_ATTR_PKEY_INDEX |
             DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_READ | DOCA_VERBS_QP_ATTR_ALLOW_REMOTE_WRITE));
     ibv_gid gid{};
-    require(!ibv_query_gid(c->nic, c->options.port, c->options.gid_index, &gid));
+    require(!ibv_query_gid(c->nic, nic_options.port, nic_options.gid_index, &gid));
     r->self.qpn = doca_verbs_qp_get_qpn(r->qp);
     memcpy(r->self.gid, gid.raw, 16);
     VerbsAttribute<doca_verbs_ah_attr, doca_verbs_ah_attr_destroy> ah;
@@ -263,7 +264,7 @@ static void configure_nic(LinkResources* r, RdmaQueue& backend, uint32_t path_mt
     verbs_checked(doca_verbs_ah_attr_set_addr_type(ah.value, ipv4 ? DOCA_VERBS_ADDR_TYPE_IPv4
                                                                   : DOCA_VERBS_ADDR_TYPE_IPv6));
     verbs_checked(doca_verbs_ah_attr_set_gid(ah.value, remote_gid));
-    verbs_checked(doca_verbs_ah_attr_set_sgid_index(ah.value, c->options.gid_index));
+    verbs_checked(doca_verbs_ah_attr_set_sgid_index(ah.value, nic_options.gid_index));
     verbs_checked(doca_verbs_ah_attr_set_hop_limit(ah.value, 64));
     verbs_checked(doca_verbs_ah_attr_set_traffic_class(ah.value, c->options.traffic_class));
     verbs_checked(doca_verbs_qp_attr_set_ah_attr(a, ah.value));
@@ -348,9 +349,9 @@ static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
     m.cqdb = e.cqdb;
     return import_slots(q.remote, e);
 }
-} // namespace mflashkv::cuda::detail
+} // namespace mflashkv::detail
 
-namespace mflashkv::cuda {
+namespace mflashkv {
 int register_buffer(IoContext* c, void* address, size_t bytes, IoBuffer* buffer) {
     if (!c || !buffer || buffer->context || buffer->resources || bytes < kBlockBytes)
         return -EINVAL;
@@ -411,10 +412,11 @@ int unregister_buffer(IoBuffer* buffer) {
     return 0;
 }
 int create_context(const ContextOptions& options, IoContext** out) {
-    if (!out || *out || !options.hca || !*options.hca || options.gpu < 0 || options.gid_index < 0 || options.gid_index > 255 ||
-        !options.port || options.port > 255 || options.traffic_class > 255 ||
-        (options.path_mtu && !mflashkv_valid_path_mtu(options.path_mtu)) ||
-        !options.timeout_ns || options.timeout_ns > INT64_MAX || !options.rd_atomic || options.rd_atomic > 16)
+    const auto& backend = options.backend;
+    if (!out || *out || !options.hca || !*options.hca || options.gpu < 0 || options.traffic_class > 255 ||
+        backend.gid_index < 0 || backend.gid_index > 255 || !backend.port || backend.port > 255 ||
+        (backend.path_mtu && !mflashkv_valid_path_mtu(backend.path_mtu)) ||
+        !backend.timeout_ns || backend.timeout_ns > INT64_MAX || !options.rd_atomic || options.rd_atomic > 16)
         return -EINVAL;
     std::unique_ptr<IoContext> owner;
     try {
@@ -457,9 +459,9 @@ int create_context(const ContextOptions& options, IoContext** out) {
         c->nic = doca_verbs_bridge_get_ibv_ctx(c->verbs);
         detail::require(c->nic, ENODEV);
         ibv_port_attr port{};
-        detail::require(!ibv_query_port(c->nic, options.port, &port));
+        detail::require(!ibv_query_port(c->nic, backend.port, &port));
         const uint32_t active_mtu = 128U << port.active_mtu;
-        c->max_path_mtu = options.path_mtu ? std::min(active_mtu, options.path_mtu) : active_mtu;
+        c->max_path_mtu = backend.path_mtu ? std::min(active_mtu, backend.path_mtu) : active_mtu;
         detail::VerbsAttribute<doca_verbs_device_attr, doca_verbs_device_attr_free> caps;
         detail::verbs_checked(doca_verbs_query_device(c->verbs, &caps.value));
         const auto ooo = doca_verbs_device_attr_get_is_ordering_semantic_supported(
@@ -524,7 +526,7 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         backend.lkey = r->backend_mr->lkey;
         detail::checked(c, cudaMemcpy(r->backend.address, &backend, sizeof(backend), cudaMemcpyHostToDevice));
         initial.link_id = r->id;
-        initial.timeout_ns = c->options.timeout_ns;
+        initial.timeout_ns = c->options.backend.timeout_ns;
         initial.local.storage = static_cast<LocalStorage*>(r->storage.address);
         initial.local.lkey = r->storage_mr->lkey;
         initial.remote.connection = static_cast<detail::RdmaQueue*>(r->backend.address);
@@ -537,13 +539,13 @@ int prepare_link(IoContext* c, const LinkOptions& options, IoLink* link, mflashk
         link->context = c;
         link->resources = r;
         link->link_id = r->id;
-        link->local = {initial.local.storage, r->storage_mr};
-        link->remote = {{r->peer, r->self, r->qp, r->cq}, initial.remote.nvme, initial.remote.memory};
+        link->remote = {initial.remote.nvme, initial.remote.memory};
         link->device = r->device;
+        link->diagnostics = {&r->device->state.fault, &r->device->statistics};
         *peer = {};
         peer->abi = MFLASHKV_ABI;
         peer->path_mtu = path_mtu;
-        peer->qid = options.endpoint.qid;
+        peer->qid = link->remote.nvme.qid;
         peer->qpn = r->self.qpn;
         memcpy(peer->gid, r->self.gid, 16);
         return 0;
@@ -595,9 +597,9 @@ int detail::close_roce_link(IoLink* link) {
         std::find_if(c->links.begin(), c->links.end(), [r](const auto& p) { return p.get() == r; }));
     link->transport = LinkTransport::None;
     link->device = nullptr;
+    link->diagnostics = {};
     link->context = nullptr;
     link->resources = nullptr;
-    link->local = {};
     link->remote = {};
     link->link_id = 0;
     return 0;
@@ -646,4 +648,4 @@ int close_context(IoContext** holder) {
     *holder = nullptr;
     return 0;
 }
-} // namespace mflashkv::cuda
+} // namespace mflashkv

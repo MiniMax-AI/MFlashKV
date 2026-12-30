@@ -1,8 +1,8 @@
 #pragma once
-#include "mflashkv/musa.hpp"
+#include "link.hpp"
 #include <infiniband/verbs.h>
 
-namespace mflashkv::musa {
+namespace mflashkv {
 namespace detail {
 struct Mapping {
     void* base{};
@@ -45,4 +45,4 @@ struct IoContext {
     uint64_t next_link_id = 1;
     bool closing{}, process_exit_required{};
 };
-} // namespace mflashkv::musa
+} // namespace mflashkv

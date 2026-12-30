@@ -1,7 +1,7 @@
 #include "batch.muh"
 #include <cerrno>
 
-namespace mflashkv::musa {
+namespace mflashkv {
 using namespace detail;
 namespace {
 __global__ void issue(const IoBatch* batches, Operation op) {
@@ -91,7 +91,7 @@ __host__ bool on_device(const void* p) {
     return musaPointerGetAttributes(&a, p) == musaSuccess && a.type == musaMemoryTypeDevice;
 }
 } // namespace
-int submit_batches(const IoBatch* b, uint32_t n, musaStream_t s, Operation op) {
+int submit_batches(const IoBatch* b, uint32_t n, Stream s, Operation op) {
     if (!n)
         return 0;
     if (!on_device(b) || (op != Operation::Read && op != Operation::Write))
@@ -99,7 +99,7 @@ int submit_batches(const IoBatch* b, uint32_t n, musaStream_t s, Operation op) {
     issue<<<n, kLanes, 0, s>>>(b, op);
     return musaGetLastError() == musaSuccess ? 0 : -EIO;
 }
-int finish_batches(const IoBatch* b, uint32_t n, musaStream_t s, ReadPolicy policy) {
+int finish_batches(const IoBatch* b, uint32_t n, Stream s, ReadPolicy policy) {
     if (!n)
         return 0;
     if (!on_device(b) || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
@@ -108,4 +108,4 @@ int finish_batches(const IoBatch* b, uint32_t n, musaStream_t s, ReadPolicy poli
     finish<<<n, kLanes, 0, s>>>(b, policy);
     return musaGetLastError() == musaSuccess ? 0 : -EIO;
 }
-} // namespace mflashkv::musa
+} // namespace mflashkv
