@@ -86,7 +86,7 @@ cudaError_t create_lru(PureLRU** out, int num_keys, int num_slots) {
     rc = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (rc != cudaSuccess)
         return rc;
-    rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel, kThreads, 0);
+    rc = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, counted_access_kernel<false>, kThreads, 0);
     if (rc != cudaSuccess)
         return rc;
 
@@ -143,6 +143,9 @@ cudaError_t access_lru(PureLRU* lru, const int* keys, const int* count, int capa
     const int ctas = std::min(lru->max_ctas,
                               std::max((limit + kThreads - 1) / kThreads, (p.num_descriptors + 4095) / 4096));
     void* args[] = {&p, &keys, &slots, &misses, &limit, &count};
-    return cudaLaunchCooperativeKernel(counted_access_kernel, ctas, kThreads, args, 0, stream);
+    // Use the launch geometry as well as the bound: a large descriptor pool can require several CTAs.
+    if (ctas == 1 && limit <= kThreads)
+        return cudaLaunchCooperativeKernel(counted_access_kernel<true>, 1, kThreads, args, 0, stream);
+    return cudaLaunchCooperativeKernel(counted_access_kernel<false>, ctas, kThreads, args, 0, stream);
 }
 } // namespace mflashkv

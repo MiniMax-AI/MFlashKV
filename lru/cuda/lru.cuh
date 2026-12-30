@@ -241,11 +241,16 @@ __device__ __forceinline__ int2 short_cutoff(int count, int active, int misses) 
 // Detach all hits before selecting any victims, then append the entire batch
 // in input order. Cache one or four lookups per thread for common batch sizes.
 // Larger batches use the output slots and the pool scratch space for staging.
-template <int kItemsPerThread>
+template <int kItemsPerThread, bool kSingleCta = false>
 __device__ __forceinline__ void access_batch(Pool p, const int* keys, int* out, bool* miss_mask, int n,
                                              Shared& s, MergeScratch* merge_scratch) {
-    const int t = threadIdx.x, w = blockIdx.x, nw = gridDim.x;
-    const auto grid = cg::this_grid();
+    const int t = threadIdx.x, w = kSingleCta ? 0 : blockIdx.x, nw = kSingleCta ? 1 : gridDim.x;
+    const auto grid = [] {
+        if constexpr (kSingleCta)
+            return cg::this_thread_block();
+        else
+            return cg::this_grid();
+    }();
     const int active = p.control[0], free_count = p.control[1], bank = p.control[2], parity = p.control[3];
     int* order = p.order + int64_t(bank) * p.num_descriptors;
     int* next_order = p.order + int64_t(1 - bank) * p.num_descriptors;
@@ -572,6 +577,7 @@ __device__ __forceinline__ void access_batch(Pool p, const int* keys, int* out, 
 
 // The graph binds an upper bound and a device count. Every CTA reads the
 // same stream-ordered count before writing any LRU state or entering a barrier.
+template <bool kSingleCta>
 __global__ __launch_bounds__(kThreads) void counted_access_kernel(Pool p, const int* keys, int* out,
                                                                   bool* miss_mask, int limit,
                                                                   const int* valid_count) {
@@ -585,7 +591,11 @@ __global__ __launch_bounds__(kThreads) void counted_access_kernel(Pool p, const 
     __shared__ Shared s;
     __shared__ MergeScratch merges[kThreads / kBlockSize];
     const int threads = gridDim.x * kThreads;
-    if (n <= threads)
+    // For a one-block launch the block is the entire grid. Keep the same
+    // barriers and the same checked device count for captured replays.
+    if constexpr (kSingleCta)
+        access_batch<1, true>(p, keys, out, miss_mask, n, s, merges);
+    else if (n <= threads)
         access_batch<1>(p, keys, out, miss_mask, n, s, merges);
     else if (n <= threads * 4)
         access_batch<4>(p, keys, out, miss_mask, n, s, merges);
