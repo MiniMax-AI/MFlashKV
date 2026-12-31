@@ -169,6 +169,7 @@ impl RawConn {
                 if frame.len() < HDR_LEN {
                     return;
                 }
+                // Cannot panic: `frame.len() >= HDR_LEN` (12 bytes) is checked above, matching 8/2/2-byte header slices.
                 let wire_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                 let op = u16::from_be_bytes(frame[8..10].try_into().unwrap());
                 let flags = u16::from_be_bytes(frame[10..12].try_into().unwrap());

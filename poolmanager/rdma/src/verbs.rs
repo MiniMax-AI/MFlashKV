@@ -760,6 +760,7 @@ impl RcConnection {
                 };
                 *active_tx = Some(TxInProgress::new(frame, self.max_chunk_pay));
             }
+            // Cannot panic: `active_tx` was already `Some` or just initialized above (empty `local_tx` breaks out).
             let tx = active_tx.as_mut().unwrap();
             let len = (tx.frame.len() - tx.offset).min(self.max_chunk_pay);
             let start = self.tx_offset(jobs.len(), RDMA_CHUNK_HDR_LEN + len);
@@ -872,6 +873,7 @@ impl RcConnection {
             }
             let start = slot * self.stride;
             let bytes = self.rx_mr.bytes();
+            // Cannot panic: `slot < RC_DEPTH` and `item.byte_len >= RDMA_CHUNK_HDR_LEN` (12B) within `rx_mr`, matching 4/2/2/2-byte slices.
             let total_len = u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap());
             let chunk_idx = u16::from_ne_bytes(bytes[start + 4..start + 6].try_into().unwrap());
             let chunk_cnt = u16::from_ne_bytes(bytes[start + 6..start + 8].try_into().unwrap());
@@ -958,6 +960,7 @@ impl DedicatedQueue {
 
     #[inline]
     fn send(&self, frame: Bytes) -> RdmaResult<()> {
+        // Cannot panic: `frames` critical sections only mutate `RcFrames`/atomics and never panic, so the mutex is never poisoned.
         let mut frames = self.frames.lock().unwrap();
         if self.state() == CLOSED {
             return Err(RdmaError::ChannelClosed);
@@ -980,6 +983,7 @@ impl DedicatedQueue {
     // active_tx. Only bursts or a credit stall need a queue of pending frames.
     #[inline]
     fn take(&self, local: &mut VecDeque<Bytes>, active: &mut Option<TxInProgress>, max_pay: usize) {
+        // Cannot panic: `frames` critical sections never panic, so the mutex is never poisoned.
         let mut frames = self.frames.lock().unwrap();
         let Some(first) = frames.first.take() else {
             return; // Closed between the phase check and lock acquisition.
@@ -1013,6 +1017,7 @@ impl DedicatedQueue {
     }
 
     fn close(&self) {
+        // Cannot panic: `frames` critical sections never panic, so the mutex is never poisoned.
         let mut frames = self.frames.lock().unwrap();
         let prev = self.signal.state.swap(CLOSED, Ordering::SeqCst);
         frames.first = None;
@@ -1047,6 +1052,7 @@ impl RdmaChannel {
             ChannelInner::Dedicated(q) => q.close(),
             ChannelInner::Ud(s) => {
                 if s.alive.swap(false, Ordering::SeqCst) {
+                    // Cannot panic: `cmds` critical sections never panic (callbacks run unlocked), so the mutex is never poisoned.
                     let mut cmds = s.reactor.cmds.lock().unwrap();
                     if !s.reactor.shutdown.load(Ordering::SeqCst) {
                         cmds.push_back(UdReactorCmd::ClosePeer {
@@ -1070,6 +1076,7 @@ impl RdmaChannel {
                 if !s.alive.load(Ordering::SeqCst) {
                     return Err(RdmaError::ChannelClosed);
                 }
+                // Cannot panic: `s.tx` critical sections only push/pop `VecDeque<Bytes>` and never panic.
                 let mut tx = s.tx.lock().unwrap();
                 let pending = !tx.is_empty();
                 tx.push_back(frame);
@@ -1079,6 +1086,7 @@ impl RdmaChannel {
                     return Ok(());
                 }
                 drop(tx);
+                // Cannot panic: `ready` critical sections only touch `VecDeque<u32>`/atomics and never panic.
                 let mut ready = s.reactor.ready.lock().unwrap();
                 ready.push_back(s.peer_id);
                 // Publish ready work with SeqCst before checking `sleeping`;
@@ -1475,6 +1483,7 @@ fn close_ud_peer(st: &mut UdReactorLoopState, peer_id: u32) {
         return;
     };
     entry.state.alive.store(false, Ordering::SeqCst);
+    // Cannot panic: `entry.state.tx` critical sections never panic, so the mutex is never poisoned.
     entry.state.tx.lock().unwrap().clear();
     if let Some(callback) = entry.on_close.take() {
         callback();
@@ -1511,6 +1520,7 @@ fn ud_poll(device: &mut UdDevice, st: &mut UdReactorLoopState) -> RdmaResult<boo
         }
         let start = slot * device.rx_stride + UD_GRH_LEN;
         let bytes = device.rx_mr.bytes();
+        // Cannot panic: `slot` is in bounds and `wc.len() >= UD_GRH_LEN + UD_CHUNK_HDR_LEN` (56B) within `rx_mr`, matching 4/4/4/2/2-byte slices.
         let peer_id = u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap());
         let msg_id = u32::from_ne_bytes(bytes[start + 4..start + 8].try_into().unwrap());
         let total_len = u32::from_ne_bytes(bytes[start + 8..start + 12].try_into().unwrap());
@@ -1557,6 +1567,7 @@ fn ud_flush(device: &mut UdDevice, st: &mut UdReactorLoopState) -> RdmaResult<bo
             continue;
         };
         {
+            // Cannot panic: `entry.state.tx` critical sections never panic, so the mutex is never poisoned.
             let mut shared = entry.state.tx.lock().unwrap();
             // Clear under the queue lock. The next producer either publishes a
             // ready token or observes the local requeue below.
@@ -1583,6 +1594,7 @@ fn ud_flush(device: &mut UdDevice, st: &mut UdReactorLoopState) -> RdmaResult<bo
                     chunk_idx: 0,
                 });
             }
+            // Cannot panic: `entry.active_tx` was already `Some` or just initialized above (empty `local_tx` breaks out).
             let tx = entry.active_tx.as_mut().unwrap();
             let len = (tx.frame.len() - tx.offset).min(entry.peer.max_chunk_pay);
             device.sq_unsignaled += 1;
@@ -1649,6 +1661,7 @@ fn process_ud_commands(st: &mut UdReactorLoopState, shared: &UdReactorShared) {
         return;
     }
     let mut cmds = {
+        // Cannot panic: `cmds` critical sections only swap/push `VecDeque` and set atomics (callbacks run unlocked).
         let mut queue = shared.cmds.lock().unwrap();
         shared.has_cmds.store(false, Ordering::SeqCst);
         std::mem::take(&mut *queue)
@@ -1730,6 +1743,7 @@ fn ud_reactor_loop(mut device: UdDevice, shared: Arc<UdReactorShared>, poll_us: 
             }
             did_work |= ud_poll(&mut device, &mut st)?;
             if shared.has_ready.load(Ordering::SeqCst) {
+                // Cannot panic: `ready` critical sections never panic, so the mutex is never poisoned.
                 let mut ready = shared.ready.lock().unwrap();
                 shared.has_ready.store(false, Ordering::SeqCst);
                 if st.local_ready.is_empty() {
@@ -1795,6 +1809,7 @@ fn ud_reactor_loop(mut device: UdDevice, shared: Arc<UdReactorShared>, poll_us: 
     if let Err(err) = result {
         eprintln!("[pm-rdma] UD reactor stopped: {err}");
     }
+    // Cannot panic: `cmds` critical sections never panic, so the mutex is never poisoned.
     let mut cmds = shared.cmds.lock().unwrap();
     while let Some(cmd) = cmds.pop_front() {
         if let UdReactorCmd::AddPeer { ack_tx, .. } = cmd {
@@ -1881,6 +1896,7 @@ impl UdReactorWorker {
         });
         let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
         {
+            // Cannot panic: `cmds` critical sections never panic, so the mutex is never poisoned.
             let mut cmds = self.shared.cmds.lock().unwrap();
             if self.shared.shutdown.load(Ordering::SeqCst) {
                 return Err(RdmaError::ChannelClosing);
@@ -1908,6 +1924,7 @@ impl Drop for UdReactorWorker {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.wake.wake();
+        // Cannot panic: `join` is only ever locked here in `Drop` to `take()` the handle, so it is never poisoned.
         if let Some(join) = self.join.lock().unwrap().take() {
             let _ = join.join();
         }

@@ -251,6 +251,7 @@ impl OwnedRanges {
         }
         let last = self.pages.len() - 1;
         let tail = &self.pages[last].intervals;
+        // Cannot panic: `Self::PAGE` is 512, so `tail` is non-empty when `tail.len() >= Self::PAGE`.
         if tail.len() >= Self::PAGE && start > tail.last().unwrap().1 {
             let mut next = RangeSet::new();
             next.insert_range(start, end);
@@ -271,6 +272,7 @@ impl OwnedRanges {
         if start >= end {
             return;
         }
+        // Cannot panic: `OwnedRanges` invariant keeps every page in `self.pages` non-empty.
         let first = self.pages.partition_point(|p| p.intervals.last().unwrap().1 <= start);
         let after = self.pages.partition_point(|p| p.intervals[0].0 < end);
         for page in &mut self.pages[first..after] {
@@ -282,6 +284,7 @@ impl OwnedRanges {
     // An attach or recycled allocation can touch older pages. Merge all
     // intervals it bridges, including adjacency at either page boundary.
     fn insert_earlier(&mut self, start: u64, end: u64) {
+        // Cannot panic: `OwnedRanges` invariant keeps every page in `self.pages` non-empty.
         let i = self
             .pages
             .partition_point(|p| p.intervals.last().unwrap().1 < start);
@@ -428,6 +431,7 @@ impl GroupLocalPool {
         }
         if !to_extra.is_empty() {
             let mut added = 0u64;
+            // Cannot panic: `extra` mutex only guards `VecDeque<(u64, u64)>` push/pop and is never poisoned.
             let mut guard = self.extra.lock().unwrap();
             for (s, e) in to_extra {
                 added += e - s;
@@ -475,6 +479,7 @@ impl GroupLocalPool {
 
         // 1. Check recycled/extra ranges only if non-empty (zero mutex overhead on hot path).
         if self.extra_count.load(Ordering::Acquire) > 0 {
+            // Cannot panic: `extra` mutex only guards `VecDeque<(u64, u64)>` push/pop and is never poisoned.
             let mut guard = self.extra.lock().unwrap();
             let mut popped = 0u64;
             while remaining > 0 {
@@ -508,6 +513,7 @@ impl GroupLocalPool {
                     // Roll back any partial ranges popped from `extra`.
                     if !ranges.is_empty() {
                         let mut rolled = 0u64;
+                        // Cannot panic: `extra` mutex only guards `VecDeque<(u64, u64)>` push/pop and is never poisoned.
                         let mut guard = self.extra.lock().unwrap();
                         for (s, e) in ranges.into_iter().rev() {
                             rolled += e - s;

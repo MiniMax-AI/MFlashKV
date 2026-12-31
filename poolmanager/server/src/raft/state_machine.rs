@@ -89,6 +89,7 @@ impl LastAlloc {
 impl From<Vec<LastAlloc>> for AllocReplay {
     fn from(mut records: Vec<LastAlloc>) -> Self {
         match records.len() {
+            // Cannot panic: match arm guarantees `records` has length 1.
             1 => AllocReplay::One(records.pop().unwrap()),
             _ => AllocReplay::Many(Arc::new(records)),
         }
@@ -494,6 +495,7 @@ impl OwnerProgress {
     }
 
     fn claim(self: &Arc<Self>, count: u64, target: u64, now_ms: u64, session: &str, used: u64) -> Claim {
+        // Cannot panic: `state` critical sections only update `Progress` fields and never panic, so the mutex is never poisoned.
         let mut p = self.state.lock().unwrap();
         let eff = if used == 0 { p.used_units } else { used };
         // Consult replicated state before drawing any stripes if this lease may have expired.
@@ -519,6 +521,7 @@ impl OwnerProgress {
     /// The grant was submitted, refused or given up on this node. Once no grant
     /// is left, what the leader may extend is what Raft has applied.
     fn release(&self) {
+        // Cannot panic: `state` critical sections never panic, so the mutex is never poisoned.
         let mut p = self.state.lock().unwrap();
         p.inflight = p.inflight.saturating_sub(1);
         if p.inflight == 0 {
@@ -530,6 +533,7 @@ impl OwnerProgress {
     }
 
     fn set_applied(&self, owner: &OwnerState) {
+        // Cannot panic: `state` critical sections never panic, so the mutex is never poisoned.
         let mut p = self.state.lock().unwrap();
         p.applied = owner.total;
         p.lease_expire_ms = owner.lease_expire_ms;
@@ -805,11 +809,17 @@ impl PmStateData {
     }
 
     fn seal_tail(&mut self, slot: usize, used: u64, totals: &OwnerTotals) {
-        let owner = self.owners[slot].as_mut().unwrap();
+        // Ignore vacant slot: callers already verified `slot`, and a missing owner has no tail Units to reclaim.
+        let Some(owner) = self.owners.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
         let reclaim = owner.total_units.saturating_sub(used);
         let mut left = reclaim;
         while left > 0 {
-            let &(g, start, end) = owner.linear.last().unwrap();
+            // Ignore remaining `left` if recorded linear runs are exhausted early, avoiding freeing unowned ranges.
+            let Some(&(g, start, end)) = owner.linear.last() else {
+                break;
+            };
             let cut = end - left.min(end - start);
             owner.owned_group_mut(g as usize).remove_range(cut, end);
             if let Some(grp) = self.groups.get_mut(g as usize) {
@@ -821,12 +831,16 @@ impl PmStateData {
             if cut == start {
                 Arc::make_mut(&mut owner.linear).pop();
             } else {
+                // Cannot panic: `owner.linear.last()` returned `Some` above and `owner.linear` was not modified.
                 Arc::make_mut(&mut owner.linear).last_mut().unwrap().2 = cut;
             }
         }
         let mut left = reclaim;
         while left > 0 {
-            let (size, count) = owner.extent_sizes.pop().unwrap();
+            // Ignore remaining `left` if recorded extent batches are exhausted (`owner.total` is already 0).
+            let Some((size, count)) = owner.extent_sizes.pop() else {
+                break;
+            };
             let keep = (size * count).saturating_sub(left);
             left = left.saturating_sub(size * count);
             owner.total -= count;
@@ -880,8 +894,12 @@ impl PmStateData {
         now_ms >= session.expire_ms
             && uptime_ms >= session.ttl_ms.min(SESSION_FAILOVER_GRACE_MS)
             && session.owners.iter().all(|&slot| {
-                let owner = self.owners[slot as usize].as_ref().unwrap();
-                owner.sealed || owner.past_grace(now_ms, uptime_ms)
+                // Default to `true` if a slot is vacant: an already-removed owner holds no live write lease
+                // and must not block expired session reclamation.
+                self.owners
+                    .get(slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|owner| owner.sealed || owner.past_grace(now_ms, uptime_ms))
             })
     }
 
@@ -1078,6 +1096,12 @@ impl PmStateData {
                 let expire = now_ms.saturating_add(eff_ttl);
                 let slot_id = self.get_or_intern_owner(&owner_id, expire, eff_ttl);
                 let slot = slot_id as usize;
+                if self.owners.get(slot).and_then(Option::as_ref).is_none() {
+                    return PmResponse::Attached {
+                        attached_count: 0,
+                        rejected: true,
+                    };
+                }
                 let mut new_in_session = false;
                 if let Some(owner) = self.owners[slot].as_mut() {
                     if expire > owner.lease_expire_ms {
@@ -1111,7 +1135,10 @@ impl PmStateData {
                         ext_added += e - s;
                     }
                     if ext_added > 0 {
-                        self.owners[slot].as_mut().unwrap().add_extents(ext_added, 1);
+                        // Ignore impossible `None`: `self.owners.get(slot)` was verified `Some` above.
+                        if let Some(owner) = self.owners[slot].as_mut() {
+                            owner.add_extents(ext_added, 1);
+                        }
                     }
                     attached += 1;
                 }
@@ -1176,7 +1203,8 @@ impl PmStateData {
                     .into_iter()
                     .map(|(owner_id, session_id, used_units)| {
                         let Some(&slot) = self.owner_name_to_id.get(&owner_id) else { return false; };
-                        let o = self.owners[slot as usize].as_ref().unwrap();
+                        // Return `false` (per-item seal failure) if the mapped owner slot is vacant.
+                        let Some(o) = self.owners.get(slot as usize).and_then(Option::as_ref) else { return false; };
                         let Some(eff_used) = o.valid_usage(&session_id, used_units) else { return false; };
                         if o.sealed {
                             return eff_used == o.used_units;
@@ -1214,9 +1242,15 @@ impl PmStateData {
                 if term == self.active_term {
                     for owner_id in owner_ids {
                         if let Some(&slot) = self.owner_name_to_id.get(&owner_id) {
-                            let o = self.owners[slot as usize].as_ref().unwrap();
-                            if o.past_grace(now_ms, leader_uptime_ms) {
-                                self.seal_tail(slot as usize, o.used_units, totals);
+                            // Ignore vacant slots (e.g. owner concurrently released before sweep apply).
+                            if let Some(used) = self
+                                .owners
+                                .get(slot as usize)
+                                .and_then(Option::as_ref)
+                                .filter(|o| o.past_grace(now_ms, leader_uptime_ms))
+                                .map(|o| o.used_units)
+                            {
+                                self.seal_tail(slot as usize, used, totals);
                             }
                         }
                     }
@@ -1342,6 +1376,7 @@ impl SmSharedView {
 
     /// Snapshot of owners whose `lease_expire_ms <= now_ms` and past leader election grace period.
     pub fn expired_leases_past_grace(&self, now_ms: u64, leader_uptime_ms: u64) -> (Vec<String>, Vec<String>) {
+        // Cannot panic: `state` RwLock critical sections only mutate in-memory state and never panic.
         let guard = self.state.read().unwrap();
         let owners = guard
             .owners
@@ -1362,6 +1397,7 @@ impl SmSharedView {
     pub fn compute_reclaimable_abandoned(&self) -> Vec<(u32, Vec<(u64, u64)>)> {
         let mut pending = Vec::new();
         {
+            // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
             let guard = self.state.read().unwrap();
             for (gid, grp) in guard.groups.iter().enumerate() {
                 if grp.abandoned_ranges.is_empty() {
@@ -1386,6 +1422,7 @@ impl SmSharedView {
     }
 
     pub fn num_owners(&self) -> usize {
+        // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
         self.state.read().unwrap().active_owners
     }
 }
@@ -1448,6 +1485,7 @@ impl PmStateMachineStore {
                 shared
                     .num_groups
                     .store(sm_data.groups.len() as u64, Ordering::Release);
+                // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
                 *shared.state.write().unwrap() = sm_data;
                 println!(
                     "[pm_sm] restored snapshot id={} last_log={:?} owners={}",
@@ -1491,6 +1529,7 @@ impl RaftSnapshotBuilder<TypeConfig> for PmStateMachineStore {
                 let _permit = permit;
                 #[cfg(feature = "otel")]
                 let start = std::time::Instant::now();
+                // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
                 let guard = shared.state.read().unwrap();
                 #[cfg(feature = "otel")]
                 let locked = std::time::Instant::now();
@@ -1541,6 +1580,7 @@ impl RaftSnapshotBuilder<TypeConfig> for PmStateMachineStore {
             })?;
         }
 
+        // Cannot panic: `current_snapshot` RwLock only reads/replaces `Option<StoredSnapshot>` and is never poisoned.
         *self.current_snapshot.write().unwrap() = Some(stored);
 
         Ok(Snapshot {
@@ -1556,6 +1596,7 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, PmNode>), StorageError<u64>> {
+        // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
         let guard = self.shared.state.read().unwrap();
         Ok((guard.last_applied_log, guard.last_membership.clone()))
     }
@@ -1568,6 +1609,7 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
         let mut responses = Vec::new();
         #[cfg(feature = "otel")]
         let start = std::time::Instant::now();
+        // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
         let mut guard = self.shared.state.write().unwrap();
         #[cfg(feature = "otel")]
         let locked = std::time::Instant::now();
@@ -1647,6 +1689,7 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
             .num_groups
             .store(new_data.groups.len() as u64, Ordering::Release);
 
+        // Cannot panic: `state` and `current_snapshot` RwLock critical sections never panic, so neither lock is poisoned.
         *self.shared.state.write().unwrap() = new_data;
         *self.current_snapshot.write().unwrap() = Some(stored);
         Ok(())
@@ -1655,6 +1698,7 @@ impl RaftStateMachine<TypeConfig> for PmStateMachineStore {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<u64>> {
+        // Cannot panic: `current_snapshot` RwLock critical sections never panic, so the lock is never poisoned.
         let guard = self.current_snapshot.read().unwrap();
         Ok(guard.as_ref().map(|s| Snapshot {
             meta: s.meta.clone(),

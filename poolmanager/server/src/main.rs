@@ -307,6 +307,7 @@ impl AllocBatch {
             if need_bg {
                 refill(local_gid);
             }
+            // Cannot panic: `self.remaining.as_slice().first()` returned `Some` above without advancing `self.remaining`.
             let item = self.remaining.next().unwrap();
             let global_gid = to_global_group_id(local_gid, shard_id, num_shards);
             self.total += count;
@@ -538,6 +539,7 @@ impl ShardRuntime {
         let now_ms = now_unix_ms();
         let items = batch.remaining.as_slice();
         let classified = {
+            // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
             let state = self.shared.state.read().unwrap();
             classify_grows(
                 now_ms,
@@ -739,6 +741,7 @@ impl ShardRuntime {
 
         let commit_entry = PendingAllocEntry {
             items: if num_items == 1 {
+                // Cannot panic: `AllocBatch::fill` pushes `results` and `pending` in lockstep, so `pending.len() == num_items == 1`.
                 PendingItems::One(pending.pop().unwrap())
             } else {
                 PendingItems::Many(pending.into_vec())
@@ -1385,6 +1388,17 @@ fn print_usage(prog: &str) {
 const AUTO_BATCH_WAIT_US: u64 = 750;
 
 fn main() -> Result<()> {
+    // Fail fast on any panic (including spawned Tokio tasks or poisoned locks) so Raft
+    // fails over cleanly instead of leaving a replica running with broken invariants.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!(
+            "thread '{}' {info}\nstack backtrace:\n{}",
+            std::thread::current().name().unwrap_or(""),
+            std::backtrace::Backtrace::force_capture()
+        );
+        std::process::abort();
+    }));
+
     let mut node_id: u64 = 1;
     let mut listen = String::from("0.0.0.0:9527");
     let mut raft_listen: Option<String> = None;
@@ -1724,6 +1738,7 @@ fn main() -> Result<()> {
                 hint_fn,
             )?;
             let shard_units = {
+                // Cannot panic: `state` RwLock critical sections never panic, so the lock is never poisoned.
                 let mut st = h.shared.state.write().unwrap();
                 if st.active_term == 0 {
                     st.units_per_extent = units_per_extent;

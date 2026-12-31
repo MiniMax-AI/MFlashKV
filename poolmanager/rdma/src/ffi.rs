@@ -328,6 +328,7 @@ impl UdReactorShared {
     }
 
     fn wake_unconditional(&self) {
+        // Cannot panic: `ready` critical sections only touch `VecDeque`/atomics/C wake fd and never panic, so the mutex is never poisoned.
         let guard = self.ready.lock().unwrap();
         if guard.wake_ptr != 0 {
             unsafe { pm_rdma_ud_reactor_wake(guard.wake_ptr as *mut PmRdmaUdReactor) };
@@ -368,6 +369,7 @@ impl RdmaChannel {
             ChannelInner::Dedicated(q) => {
                 q.alive.store(false, Ordering::SeqCst);
                 if !q.close_req.swap(true, Ordering::SeqCst) {
+                    // Cannot panic: `q.tx` critical sections never panic, so the mutex is never poisoned.
                     let guard = q.tx.lock().unwrap();
                     if guard.wake_ptr != 0 {
                         unsafe { pm_rdma_conn_wake(guard.wake_ptr as *mut PmRdmaConn) };
@@ -377,6 +379,7 @@ impl RdmaChannel {
             ChannelInner::Ud(s) => {
                 if s.alive.swap(false, Ordering::SeqCst) {
                     {
+                        // Cannot panic: `cmds` critical sections never panic (callbacks run unlocked), so the mutex is never poisoned.
                         let mut cmds_g = s.reactor.cmds.lock().unwrap();
                         if !s.reactor.shutdown.load(Ordering::SeqCst) {
                             cmds_g.push_back(UdReactorCmd::ClosePeer {
@@ -399,6 +402,7 @@ impl RdmaChannel {
                 if !q.alive.load(Ordering::SeqCst) {
                     return Err(RdmaError::ChannelClosed);
                 }
+                // Cannot panic: `q.tx` critical sections only touch `VecDeque`/atomics/C wake fd and never panic.
                 let mut guard = q.tx.lock().unwrap();
                 if guard.wake_ptr == 0 {
                     return Err(RdmaError::ChannelClosing);
@@ -418,10 +422,12 @@ impl RdmaChannel {
                     return Err(RdmaError::ChannelClosed);
                 }
                 {
+                    // Cannot panic: `s.tx` critical sections only push/pop `VecDeque<Bytes>` and never panic.
                     let mut tx_g = s.tx.lock().unwrap();
                     tx_g.push_back(frame);
                 }
                 if !s.queued.swap(true, Ordering::SeqCst) {
+                    // Cannot panic: `ready` critical sections only touch `VecDeque`/atomics/C wake fd and never panic.
                     let mut r_g = s.reactor.ready.lock().unwrap();
                     if r_g.wake_ptr == 0 {
                         return Err(RdmaError::ChannelClosing);
@@ -540,6 +546,7 @@ where
                 }
 
                 if q_thr.has_tx.load(Ordering::SeqCst) {
+                    // Cannot panic: `q_thr.tx` critical sections never panic, so the mutex is never poisoned.
                     let mut guard = q_thr.tx.lock().unwrap();
                     if local_tx.is_empty() {
                         std::mem::swap(&mut guard.frames, &mut local_tx);
@@ -565,6 +572,7 @@ where
                             chunk_cnt: cnt,
                         });
                     }
+                    // Cannot panic: `active_tx` was already `Some` or just initialized above (empty `local_tx` breaks out).
                     let st = active_tx.as_mut().unwrap();
                     let rem = st.frame.len().saturating_sub(st.offset);
                     let clen = rem.min(max_chunk_pay);
@@ -677,6 +685,7 @@ where
 
             q_thr.alive.store(false, Ordering::SeqCst);
             {
+                // Cannot panic: `q_thr.tx` critical sections never panic, so the mutex is never poisoned.
                 let mut guard = q_thr.tx.lock().unwrap();
                 guard.wake_ptr = 0;
                 guard.frames.clear();
@@ -956,6 +965,7 @@ fn close_ud_peer(raw_r: *mut PmRdmaUdReactor, st: &mut UdReactorLoopState, peer_
     unsafe { pm_rdma_ud_reactor_unregister_peer(raw_r, entry.raw_peer) };
     entry.state.alive.store(false, Ordering::SeqCst);
     {
+        // Cannot panic: `entry.state.tx` critical sections only touch `VecDeque<Bytes>` and never panic.
         let mut tx_g = entry.state.tx.lock().unwrap();
         tx_g.clear();
     }
@@ -1027,8 +1037,13 @@ impl UdReactorWorker {
 
                     // 0. Process pending AddPeer / ClosePeer commands.
                     if sh_thr.has_cmds.load(Ordering::SeqCst) {
-                        let mut cmds_g = sh_thr.cmds.lock().unwrap();
-                        while let Some(cmd) = cmds_g.pop_front() {
+                        let mut cmds = {
+                            // Cannot panic: `cmds` critical sections only swap/push `VecDeque` and set atomics (callbacks run unlocked).
+                            let mut cmds_g = sh_thr.cmds.lock().unwrap();
+                            sh_thr.has_cmds.store(false, Ordering::SeqCst);
+                            std::mem::take(&mut *cmds_g)
+                        };
+                        while let Some(cmd) = cmds.pop_front() {
                             match cmd {
                                 UdReactorCmd::AddPeer {
                                     raw_peer,
@@ -1091,7 +1106,6 @@ impl UdReactorWorker {
                                 }
                             }
                         }
-                        sh_thr.has_cmds.store(false, Ordering::SeqCst);
                     }
 
                     // 1. Poll shared UD CQ (up to 64 WCs, 1 batched ibv_post_recv repost).
@@ -1109,6 +1123,7 @@ impl UdReactorWorker {
 
                     // 2. Pull newly ready outbound peer_ids (O(1) swap when local_ready empty).
                     if sh_thr.has_ready.load(Ordering::SeqCst) {
+                        // Cannot panic: `ready` critical sections never panic, so the mutex is never poisoned.
                         let mut rg = sh_thr.ready.lock().unwrap();
                         if st.local_ready.is_empty() {
                             std::mem::swap(&mut rg.peer_ids, &mut st.local_ready);
@@ -1134,6 +1149,7 @@ impl UdReactorWorker {
                         };
                         entry.state.queued.store(false, Ordering::SeqCst);
                         {
+                            // Cannot panic: `entry.state.tx` critical sections never panic, so the mutex is never poisoned.
                             let mut tx_g = entry.state.tx.lock().unwrap();
                             if entry.local_tx.is_empty() {
                                 std::mem::swap(&mut *tx_g, &mut entry.local_tx);
@@ -1164,6 +1180,7 @@ impl UdReactorWorker {
                                     chunk_cnt: cnt,
                                 });
                             }
+                            // Cannot panic: `entry.active_tx` was already `Some` or just initialized above (empty `local_tx` breaks out).
                             let tx = entry.active_tx.as_mut().unwrap();
                             let rem = tx.frame.len().saturating_sub(tx.offset);
                             let clen = rem.min(entry.max_chunk_pay);
@@ -1308,11 +1325,13 @@ impl UdReactorWorker {
 
                 // Clean shutdown: disable wakes, drain queued AddPeer cmds, destroy all peers & UD QP.
                 {
+                    // Cannot panic: `ready` critical sections never panic, so the mutex is never poisoned.
                     let mut rg = sh_thr.ready.lock().unwrap();
                     rg.wake_ptr = 0;
                     rg.peer_ids.clear();
                 }
                 {
+                    // Cannot panic: `cmds` critical sections never panic, so the mutex is never poisoned.
                     let mut cmds_g = sh_thr.cmds.lock().unwrap();
                     while let Some(cmd) = cmds_g.pop_front() {
                         if let UdReactorCmd::AddPeer {
@@ -1375,6 +1394,7 @@ impl UdReactorWorker {
         });
         let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
         {
+            // Cannot panic: `cmds` critical sections never panic, so the mutex is never poisoned.
             let mut cmds_g = self.shared.cmds.lock().unwrap();
             if self.shared.shutdown.load(Ordering::SeqCst) {
                 unsafe { pm_rdma_ud_peer_destroy(raw_peer.0) };
@@ -1404,6 +1424,7 @@ impl Drop for UdReactorWorker {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.wake_unconditional();
+        // Cannot panic: `join` is only ever locked here in `Drop` to `take()` the handle, so it is never poisoned.
         if let Some(jh) = self.join.lock().unwrap().take() {
             let _ = jh.join();
         }

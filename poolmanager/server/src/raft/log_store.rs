@@ -305,6 +305,7 @@ impl PmLogStore {
             let mut truncated_tail = false;
 
             while offset + REC_HDR_LEN <= raw.len() {
+                // Cannot panic: loop guard guarantees `offset + REC_HDR_LEN` (13 bytes) <= `raw.len()`, matching 8- and 4-byte slices.
                 let expected_hash =
                     u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap());
                 let magic = raw[offset + 8];
@@ -444,6 +445,7 @@ impl RaftLogReader<TypeConfig> for PmLogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<u64>> {
+        // Cannot panic: `inner` RwLock critical sections only mutate `BTreeMap`/scalar fields and never panic.
         let guard = self.inner.read().unwrap();
         let entries = guard.logs.range(range).map(|(_, e)| e.clone()).collect();
         Ok(entries)
@@ -454,6 +456,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<u64>> {
+        // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
         let guard = self.inner.read().unwrap();
         let last_log_id = guard
             .logs
@@ -486,12 +489,14 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
                 .map_err(|e| StorageIOError::write_vote(AnyError::error(e)))?
                 .map_err(|e| StorageIOError::write_vote(AnyError::error(e)))?;
         }
+        // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
         let mut guard = self.inner.write().unwrap();
         guard.vote = Some(*vote);
         Ok(())
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
+        // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
         let guard = self.inner.read().unwrap();
         Ok(guard.vote)
     }
@@ -501,6 +506,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
         committed: Option<LogId<u64>>,
     ) -> Result<(), StorageError<u64>> {
         {
+            // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
             let mut guard = self.inner.write().unwrap();
             guard.committed = committed;
         }
@@ -511,6 +517,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
+        // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
         let guard = self.inner.read().unwrap();
         Ok(guard.committed)
     }
@@ -536,6 +543,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
 
         let mut max_idx = 0u64;
         {
+            // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
             let mut guard = self.inner.write().unwrap();
             // Move entries directly into BTreeMap (zero Entry::clone!).
             for entry in vec_entries {
@@ -578,6 +586,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
                 .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
                 .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
         }
+        // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
         let mut guard = self.inner.write().unwrap();
         let keys: Vec<u64> = guard.logs.range(log_id.index..).map(|(&k, _)| k).collect();
         for k in keys {
@@ -605,6 +614,7 @@ impl RaftLogStorage<TypeConfig> for PmLogStore {
         // WAL durability and the visible purge boundary are unchanged. Unlink
         // the prefix under the lock, then free its nested batches outside it.
         let retired = {
+            // Cannot panic: `inner` RwLock critical sections never panic, so the lock is never poisoned.
             let mut guard = self.inner.write().unwrap();
             guard.last_purged_log_id = Some(log_id);
             let retained = match log_id.index.checked_add(1) {

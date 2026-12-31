@@ -169,6 +169,7 @@ where
                             if frame.len() < HDR_LEN {
                                 return;
                             }
+                            // Cannot panic: `frame.len() >= HDR_LEN` (12 bytes) is checked above, matching 8- and 2-byte header slices.
                             let req_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                             let op = u16::from_be_bytes(frame[8..10].try_into().unwrap());
                             bytes::Buf::advance(&mut frame, HDR_LEN);

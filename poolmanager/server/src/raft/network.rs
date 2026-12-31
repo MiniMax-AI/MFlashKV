@@ -102,6 +102,7 @@ impl RcReplies {
     }
 
     fn deliver(&self, id: u64, reply: PendingReply) {
+        // Cannot panic: `ReplySlot` mutex only guards `Vec` operations (`wake` and `send` run outside) and is never poisoned.
         let mut entries = self.slot(id).0.lock().unwrap();
         let Some((_, state @ ReplyState::Waiting(_))) =
             entries.iter_mut().find(|(key, _)| *key == id)
@@ -118,6 +119,7 @@ impl RcReplies {
     fn disconnect(&self) {
         let mut wake = Vec::new();
         for slot in &self.0 {
+            // Cannot panic: `ReplySlot` mutex critical sections never panic, so the mutex is never poisoned.
             slot.0.lock().unwrap().retain(|(_, state)| match state {
                 ReplyState::Ready(_) => true,
                 ReplyState::Waiting(waker) => {
@@ -147,6 +149,7 @@ impl RcReplies {
             if let Some(send) = submit.take() {
                 // Publish the actual task waker before send. A reply can race
                 // the first poll, even before the send call returns.
+                // Cannot panic: `ReplySlot` mutex critical sections never panic, so the mutex is never poisoned.
                 slot.0
                     .lock()
                     .unwrap()
@@ -155,6 +158,7 @@ impl RcReplies {
                 send()?;
                 return Poll::Pending;
             }
+            // Cannot panic: `ReplySlot` mutex critical sections never panic, so the mutex is never poisoned.
             let mut entries = slot.0.lock().unwrap();
             let Some(i) = entries.iter().position(|(key, _)| *key == id) else {
                 guard.armed = false;
@@ -184,6 +188,7 @@ struct ReplyGuard<'a> {
 impl Drop for ReplyGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            // Cannot panic: `ReplySlot` mutex critical sections never panic, so the mutex is never poisoned.
             let mut entries = self.slot.0.lock().unwrap();
             if let Some(i) = entries.iter().position(|(key, _)| *key == self.id) {
                 entries.swap_remove(i);
@@ -274,6 +279,7 @@ impl RaftPeerConn {
                 if frame.len() < HDR_LEN {
                     return;
                 }
+                // Cannot panic: `frame.len() >= HDR_LEN` (12 bytes) is checked above, matching 8- and 2-byte header slices.
                 let wire_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                 let flags = u16::from_be_bytes(frame[10..12].try_into().unwrap());
                 bytes::Buf::advance(&mut frame, HDR_LEN);
@@ -565,12 +571,14 @@ pub async fn serve_raft_rpc(
                         if frame.len() < HDR_LEN {
                             return;
                         }
+                        // Cannot panic: `frame.len() >= HDR_LEN` (12 bytes) is checked above, matching 8- and 2-byte header slices.
                         let wire_id = u64::from_be_bytes(frame[0..8].try_into().unwrap());
                         let op = u16::from_be_bytes(frame[8..10].try_into().unwrap());
                         if frame.len() < HDR_LEN + 4 {
                             let _ = ch.send(encode_empty_frame(wire_id, op, FLAG_ERR));
                             return;
                         }
+                        // Cannot panic: `frame.len() >= HDR_LEN + 4` is checked above, so the slice is 4 bytes.
                         let shard_id =
                             u32::from_be_bytes(frame[HDR_LEN..HDR_LEN + 4].try_into().unwrap())
                                 as usize;
@@ -623,6 +631,7 @@ pub async fn serve_raft_rpc(
                     let _ = tx.send(encode_empty_frame(wire_id, op, FLAG_ERR)).await;
                     continue;
                 }
+                // Cannot panic: `frame.len() >= 4` is checked above, so `split_to(4)` yields 4 bytes.
                 let shard_id =
                     u32::from_be_bytes(frame.split_to(4)[..4].try_into().unwrap()) as usize;
                 let Some(raft) = shards.get(shard_id).cloned() else {
