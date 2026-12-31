@@ -94,3 +94,12 @@ flowchart TD
   1. **A mature stackless-coroutine async ecosystem**: `async/await` provides mature, zero-cost stackless coroutines that readily support massive numbers of connections and highly concurrent multiplexing over a single connection. By comparison, C++20 coroutines lack a standardized runtime and ecosystem, making them substantially more expensive to adopt.
   2. **Fast AI auditing and assisted development**: a rigorous static type system and strong schemas (Protobuf + Rust structs), together with compile-time end-to-end refactoring checks, allow compiler-driven validation loops for AI-generated code, refactoring, and reviews. Both human reviewers and AI can focus on business state machines and protocols instead of spending effort finding hidden pointer and out-of-bounds memory issues.
   3. **RDMA zero-copy support**: direct sends and receives using memory preregistered with RDMA Verbs avoid redundant copies between kernel space and user space, reducing control-plane communication latency.
+
+---
+
+### Decision 5: Policy Cohesive Inside the Server
+* **Alternative**: decouple policy from mechanism by splitting out an external inspection process (similar to an external Kubernetes Controller) that scans state over paginated RPCs and submits version-guarded conditional deletes (CAS).
+* **Our choice**: put **cohesion and simplicity first, decoupling second**—keep lease management and space reclamation cohesive inside the Pool Manager server process, without splitting out an external policy binary or exposing internal state-scanning and optimistic-CAS RPCs.
+* **Rationale**:
+  1. **Avoid self-inflicted cross-process races and protocol bloat**: inside the server state machine, expiry checks and resource reclamation are naturally atomic; moving them out of process forces paginated reads, revision tracking, and conditional-delete protocols just to repair cross-process TOCTOU gaps, adding interface and operational complexity.
+  2. **A dedicated internal component need not pay generic platform extensibility tax**: Pool Manager has well-defined, internally controlled reclamation semantics; evolving them in-process is far simpler and safer than coordinating across separate binaries and RPC contracts.

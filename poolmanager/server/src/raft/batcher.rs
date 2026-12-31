@@ -43,6 +43,14 @@ pub struct PendingAllocItem {
     pub gen_start: u64,
     pub ttl_ms: u64,
     pub target_total: u64,
+    /// Session this grow belongs to; it is the routing key and is created or renewed by the grow.
+    pub session_id: String,
+    /// Monotonic confirmed used-Unit watermark of the owner.
+    pub used_units: u64,
+    /// 0 keeps the recorded Session TTL, or the default for a new Session.
+    pub session_ttl_ms: u64,
+    /// Extents of this grow; the ranges above are the Units they are cut from.
+    pub ext_count: u32,
 }
 
 pub enum PendingItems {
@@ -282,6 +290,10 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
                     gen_start: it.gen_start,
                     ttl_ms: it.ttl_ms,
                     target_total: it.target_total,
+                    session_id: it.session_id,
+                    used_units: it.used_units,
+                    session_ttl_ms: it.session_ttl_ms,
+                    ext_count: it.ext_count,
                 })
             }
             PendingItems::Many(vec) => {
@@ -297,6 +309,10 @@ fn seal(batch: Vec<PendingCommit>) -> SealedBatch {
                         gen_start: it.gen_start,
                         ttl_ms: it.ttl_ms,
                         target_total: it.target_total,
+                        session_id: it.session_id,
+                        used_units: it.used_units,
+                        session_ttl_ms: it.session_ttl_ms,
+                        ext_count: it.ext_count,
                     });
                 }
                 BatchItems::Many(out)
@@ -510,6 +526,7 @@ mod tests {
         };
         let entry = |owner: String| PendingAllocEntry {
             items: PendingItems::One(PendingAllocItem {
+                session_id: owner.clone(),
                 owner_id: owner,
                 group_id: 0,
                 range_start: 0,
@@ -518,6 +535,9 @@ mod tests {
                 gen_start: 0,
                 ttl_ms: 0,
                 target_total: 1,
+                used_units: 0,
+                session_ttl_ms: 0,
+                ext_count: 1,
             }),
             claims: Claims::default(),
         };
@@ -574,7 +594,7 @@ mod tests {
         let overrides = vec![
             (
                 0,
-                EntryOutcome::Replayed(AllocReplay::One(LastAlloc::from_ranges(0, &[(0, 1)], 1))),
+                EntryOutcome::Replayed(AllocReplay::One(LastAlloc::from_ranges(0, &[(0, 1)], 1, 1))),
             ),
             (2, EntryOutcome::Rejected(refused)),
         ];
@@ -612,7 +632,7 @@ mod tests {
             [
                 (
                     "a",
-                    "replayed LastAlloc { group_id: 0, range_start: 0, range_end: 1, extra_ranges: [], gen_start: 1 }".to_owned(),
+                    "replayed LastAlloc { group_id: 0, range_start: 0, range_end: 1, extra_ranges: [], gen_start: 1, ext_count: 1 }".to_owned(),
                 ),
                 ("b", "applied".to_owned()),
                 ("c", "owner \"c\": server total 1, request targets 3".to_owned()),

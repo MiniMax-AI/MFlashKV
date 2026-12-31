@@ -256,9 +256,9 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     const std::string owner_c = "smoke-owner-C-" + g_run_tag;
     // target_total is the owner total once the item is applied: 0 + count here.
     PmAllocItem items[3] = {
-        {owner_a.c_str(), 2, 1, 600, 2},
-        {owner_b.c_str(), 1, 2, 600, 1},
-        {owner_c.c_str(), 3, 3, 600, 3},
+        {owner_a.c_str(), 2, 1, 600, 2, owner_a.c_str(), 0, 600},
+        {owner_b.c_str(), 1, 2, 600, 1, owner_b.c_str(), 0, 600},
+        {owner_c.c_str(), 3, 3, 600, 3, owner_c.c_str(), 0, 600},
     };
     PmExtentDesc exts[6]{};
     uint32_t written = 0;
@@ -302,7 +302,7 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     std::printf("[smoke]    OK: retry returned identical 6 extents (replayed by target_total)\n");
 
     std::printf("[smoke] 3b. Testing a target that does not extend the owner...\n");
-    PmAllocItem skipped[1] = {{owner_a.c_str(), 2, 1, 600, 9}};
+    PmAllocItem skipped[1] = {{owner_a.c_str(), 2, 1, 600, 9, owner_a.c_str(), 0, 600}};
     written_retry = 0;
     rc = pm_client_batch_alloc_extents(cli, 0x2005ULL, skipped, 1, 2000, exts_retry, 6,
                                        &written_retry);
@@ -333,8 +333,8 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     PmExtentDesc async_exts[6]{};
     // A further grow of two owners: totals go 2 -> 4 and 1 -> 2.
     PmAllocItem grow[2] = {
-        {owner_a.c_str(), 2, 1, 600, 4},
-        {owner_b.c_str(), 1, 2, 600, 2},
+        {owner_a.c_str(), 2, 1, 600, 4, owner_a.c_str(), 0, 600},
+        {owner_b.c_str(), 1, 2, 600, 2, owner_b.c_str(), 0, 600},
     };
     rc = pm_client_batch_alloc_extents_async(
         cli, 0x3004ULL, grow, 2, 2000, async_exts, 6,
@@ -370,15 +370,16 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
 
     std::printf("[smoke] 6. Testing pm_client_release_owner & pm_client_attach_owner...\n");
     uint64_t released = 0;
-    rc = pm_client_release_owner(cli, 0x4005ULL, owner_c.c_str(), 2000, &released);
+    rc = pm_client_release_owner(cli, 0x4005ULL, owner_c.c_str(), owner_c.c_str(), 2000,
+                                 &released);
     if (rc != PM_OK || released != 3) {
         std::fprintf(stderr, "[smoke] FAIL: release_owner rc=%d released=%llu (expected 3)\n", rc,
                      static_cast<unsigned long long>(released));
         return 1;
     }
     uint32_t attached = 0;
-    rc = pm_client_attach_owner(cli, 0x4006ULL, owner_c.c_str(), 600, &exts[3], 2, 2000,
-                                &attached);
+    rc = pm_client_attach_owner(cli, 0x4006ULL, owner_c.c_str(), owner_c.c_str(), 600, 0, 600,
+                                &exts[3], 2, 2000, &attached);
     if (rc != PM_OK || attached != 2) {
         std::fprintf(stderr, "[smoke] FAIL: attach_owner rc=%d attached=%u (expected 2)\n", rc,
                      attached);
@@ -391,9 +392,13 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
     // the input positions: 1, 1, 0. The unknown owner must stay unknown, so a second renewal
     // of it still reports 0 instead of renewing an owner the first call would have created.
     const std::string owner_missing = "smoke-owner-missing-" + g_run_tag;
-    const char* renew_ids[3] = {owner_a.c_str(), owner_b.c_str(), owner_missing.c_str()};
+    PmOwnerRenewItem renew_items[3] = {
+        {owner_a.c_str(), owner_a.c_str(), 0},
+        {owner_b.c_str(), owner_b.c_str(), 0},
+        {owner_missing.c_str(), owner_missing.c_str(), 0},
+    };
     uint8_t renewed[3] = {9, 9, 9};
-    rc = pm_client_batch_renew_owners(cli, 0x4007ULL, renew_ids, 3, 2000, renewed);
+    rc = pm_client_batch_renew_owners(cli, 0x4007ULL, renew_items, 3, 2000, renewed);
     if (rc != PM_OK || renewed[0] != 1 || renewed[1] != 1 || renewed[2] != 0) {
         std::fprintf(stderr,
                      "[smoke] FAIL: batch_renew_owners rc=%d renewed=%u,%u,%u (expected 1,1,0)\n",
@@ -401,9 +406,9 @@ static int run_smoke_test(PmClientHandle* cli, PushStats& push_stats, uint32_t w
                      static_cast<unsigned>(renewed[2]));
         return 1;
     }
-    const char* missing_ids[1] = {owner_missing.c_str()};
+    PmOwnerRenewItem missing_items[1] = {{owner_missing.c_str(), owner_missing.c_str(), 0}};
     uint8_t missing_renewed[1] = {9};
-    rc = pm_client_batch_renew_owners(cli, 0x4008ULL, missing_ids, 1, 2000, missing_renewed);
+    rc = pm_client_batch_renew_owners(cli, 0x4008ULL, missing_items, 1, 2000, missing_renewed);
     if (rc != PM_OK || missing_renewed[0] != 0) {
         std::fprintf(stderr,
                      "[smoke] FAIL: unknown owner renewed (rc=%d renewed=%u); renew must never "
@@ -446,7 +451,7 @@ static void build_thread_items(uint32_t thread_idx, uint32_t batch_items, uint32
     }
     for (uint32_t b = 0; b < batch_items; ++b) {
         items[b] = PmAllocItem{owner_ids[b].c_str(), count_per_item, thread_idx + b, 600,
-                               count_per_item};
+                               count_per_item, owner_ids[b].c_str(), 0, 600};
     }
 }
 

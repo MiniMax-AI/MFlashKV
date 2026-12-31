@@ -34,11 +34,11 @@ pub fn fnv1a_64(s: &str) -> u64 {
 
 /// Deterministic static hash shard assignment for Multi-Raft (`0..num_shards`).
 #[inline]
-pub fn shard_for_owner(owner_id: &str, num_shards: usize) -> usize {
+pub fn shard_for_session(session_id: &str, num_shards: usize) -> usize {
     if num_shards <= 1 {
         0
     } else {
-        (fnv1a_64(owner_id) % num_shards as u64) as usize
+        (fnv1a_64(session_id) % num_shards as u64) as usize
     }
 }
 
@@ -46,17 +46,17 @@ pub fn shard_for_owner(owner_id: &str, num_shards: usize) -> usize {
 #[inline]
 pub fn request_shard<'a>(
     num_shards: usize,
-    mut owners: impl Iterator<Item = &'a str>,
+    mut sessions: impl Iterator<Item = &'a str>,
 ) -> Option<usize> {
     if num_shards <= 1 {
         return Some(0);
     }
-    let Some(first) = owners.next() else {
+    let Some(first) = sessions.next() else {
         return Some(0);
     };
-    let shard = shard_for_owner(first, num_shards);
-    owners
-        .all(|owner| shard_for_owner(owner, num_shards) == shard)
+    let shard = shard_for_session(first, num_shards);
+    sessions
+        .all(|session| shard_for_session(session, num_shards) == shard)
         .then_some(shard)
 }
 
@@ -222,10 +222,10 @@ mod frame_tests {
     use super::*;
 
     #[test]
-    fn owner_shard_is_independent_of_batch_composition() {
-        assert_eq!(shard_for_owner("a", 7), 5);
-        assert_eq!(shard_for_owner("a", 4), 0);
-        assert_eq!(shard_for_owner("b", 4), 1);
+    fn session_shard_is_independent_of_batch_composition() {
+        assert_eq!(shard_for_session("a", 7), 5);
+        assert_eq!(shard_for_session("a", 4), 0);
+        assert_eq!(shard_for_session("b", 4), 1);
         assert_eq!(request_shard(4, ["b"].into_iter()), Some(1));
         assert_eq!(request_shard(4, ["f", "b", "f"].into_iter()), Some(1));
         assert_eq!(request_shard(4, ["b", "f"].into_iter()), Some(1));

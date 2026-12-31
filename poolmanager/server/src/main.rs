@@ -28,12 +28,14 @@ use alloc::{PaddedAtomic, TermAllocState};
 use pm_proto::{
     proto::{
         AttachOwnerReq, AttachOwnerResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
-        BatchRenewOwnersReq, BatchRenewOwnersResp, ConfigPushEvent, ExtentAllocItem,
-        ExtentAllocResult, ExtentDescriptor, OpCode, OwnerRenewResult, PingReq, PingResp,
-        ReleaseOwnerReq, ReleaseOwnerResp, Status,
+        BatchRenewOwnersReq, BatchRenewOwnersResp, BatchRenewSessionsReq, BatchRenewSessionsResp,
+        BatchSealOwnersReq, BatchSealOwnersResp, ConfigPushEvent, ExtentAllocItem,
+        ExtentAllocResult, ExtentDescriptor, OpCode, OwnerRenewResult, OwnerSealResult, PingReq,
+        PingResp, ReleaseOwnerReq, ReleaseOwnerResp, ReleaseSessionReq, ReleaseSessionResp,
+        SessionRenewResult, Status, UnitRun,
     },
     transport::{
-        encode_empty_frame, encode_proto_frame, request_shard, shard_for_owner, FLAG_ERR,
+        encode_empty_frame, encode_proto_frame, request_shard, shard_for_session, FLAG_ERR,
         STATUS_NOT_LEADER, STATUS_OK, STATUS_OWNER_MISMATCH, STATUS_QUORUM_UNAVAILABLE,
         STATUS_RETRY_LATER,
     },
@@ -49,7 +51,7 @@ use raft::{
     start_multi_raft,
     state_machine::{
         classify_grows, AllocReplay, Claim, Claims, CompactExtent, LastAlloc, PmCommand,
-        PmResponse, OwnerTotals, SmSharedView,
+        PmResponse, OwnerTotals, SmSharedView, DEFAULT_SESSION_TTL_MS, DEFAULT_UNITS_PER_EXTENT,
     },
     PmNode, PmRaft, RaftClusterConfig,
 };
@@ -91,57 +93,74 @@ fn to_global_group_id(local_group_id: u32, shard_id: usize, num_shards: usize) -
     }
 }
 
+/// Cut the Unit ranges of one grow into its Extents, in logical order. An Extent holds
+/// `units` consecutive Units, so an Extent that straddles two ranges carries one run
+/// per range; multiple Units within one Extent need not be physically contiguous.
 #[inline]
-fn expand_last_alloc(
+fn expand_extents(
     owner_id: String,
-    item: &LastAlloc,
-    shard_id: usize,
-    num_shards: usize,
+    session_id: String,
+    global_gid: u32,
+    ranges: impl Iterator<Item = (u64, u64)>,
+    gen_start: u64,
+    ext_count: u32,
+    units: u32,
 ) -> ExtentAllocResult {
-    let global_gid = to_global_group_id(item.group_id, shard_id, num_shards);
-    let mut extents = Vec::with_capacity(item.count() as usize);
-    let mut gen_cursor = item.gen_start;
-    for idx in item.range_start..item.range_end {
-        extents.push(ExtentDescriptor {
-            stripe_group_id: global_gid,
-            base_stripe_idx: idx,
-            valid_subblocks: 0,
-            generation: gen_cursor,
-            rolling_hash: 0,
-        });
-        gen_cursor += 1;
-    }
-    for &(s, e) in &item.extra_ranges {
-        for idx in s..e {
-            extents.push(ExtentDescriptor {
-                stripe_group_id: global_gid,
-                base_stripe_idx: idx,
-                valid_subblocks: 0,
-                generation: gen_cursor,
-                rolling_hash: 0,
+    let mut extents = Vec::with_capacity(ext_count as usize);
+    let mut runs: Vec<UnitRun> = Vec::new();
+    let mut need = units.max(1);
+    for (s, e) in ranges {
+        let mut pos = s;
+        while pos < e {
+            let take = (e - pos).min(need as u64) as u32;
+            runs.push(UnitRun {
+                base_stripe_idx: pos,
+                unit_count: take,
             });
-            gen_cursor += 1;
+            pos += take as u64;
+            need -= take;
+            if need == 0 {
+                extents.push(ExtentDescriptor {
+                    stripe_group_id: global_gid,
+                    unit_runs: std::mem::take(&mut runs),
+                    generation: gen_start + extents.len() as u64,
+                    rolling_hash: 0,
+                });
+                need = units.max(1);
+            }
         }
     }
     ExtentAllocResult {
         owner_id,
         extents,
+        session_id,
     }
 }
 
 /// Expand a replayed request in item order; the descriptors equal the first response.
 #[inline]
 fn expand_replay(
-    owner_ids: &[String],
+    ids: &[(String, String)],
     replay: &AllocReplay,
     shard_id: usize,
     num_shards: usize,
+    units: u32,
 ) -> Vec<ExtentAllocResult> {
     let items = replay.as_slice();
     let mut results = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
-        let owner_id = owner_ids.get(i).cloned().unwrap_or_default();
-        results.push(expand_last_alloc(owner_id, item, shard_id, num_shards));
+        let (owner_id, session_id) = ids.get(i).cloned().unwrap_or_default();
+        let ranges = std::iter::once((item.range_start, item.range_end))
+            .chain(item.extra_ranges.iter().copied());
+        results.push(expand_extents(
+            owner_id,
+            session_id,
+            to_global_group_id(item.group_id, shard_id, num_shards),
+            ranges,
+            item.gen_start,
+            item.ext_count,
+            units,
+        ));
     }
     results
 }
@@ -152,7 +171,14 @@ fn expand_replay(
 fn claim(totals: &OwnerTotals, batch: &mut AllocBatch) -> Result<bool, BatchCommitError> {
     let now_ms = now_unix_ms();
     for item in batch.remaining.as_slice() {
-        match totals.claim(&item.owner_id, item.count as u64, item.target_total, now_ms) {
+        match totals.claim(
+            &item.owner_id,
+            item.count as u64,
+            item.target_total,
+            now_ms,
+            &item.session_id,
+            item.used_units,
+        ) {
             Claim::Granted(grant) => batch.claims.push(grant),
             Claim::InFlight => {
                 batch.claims.release_all();
@@ -206,6 +232,9 @@ fn invalid_items(items: &[ExtentAllocItem]) -> Option<&'static str> {
         if item.count > MAX_EXTENTS_PER_ITEM {
             return Some("count must not exceed 1024 extents per item");
         }
+        if item.session_id.is_empty() {
+            return Some("session_id must not be empty");
+        }
         if items[..i]
             .iter()
             .any(|seen| seen.owner_id == item.owner_id)
@@ -226,6 +255,7 @@ struct AllocBatch {
     pending: SmallVec<[PendingAllocItem; 1]>,
     results: Vec<ExtentAllocResult>,
     total: u64,
+    units: u32,
     /// The targets granted to this request. Dropped with the request unless its
     /// commit takes them over.
     claims: Claims,
@@ -238,6 +268,7 @@ impl AllocBatch {
         wire_id: u64,
         op: u16,
         req: BatchAllocExtentsReq,
+        units: u32,
         #[cfg(feature = "otel")] start: Instant,
     ) -> Self {
         let n = req.items.len();
@@ -249,6 +280,7 @@ impl AllocBatch {
             pending: SmallVec::with_capacity(n),
             results: Vec::with_capacity(n),
             total: 0,
+            units,
             claims: Claims::default(),
             #[cfg(feature = "otel")]
             start,
@@ -266,8 +298,9 @@ impl AllocBatch {
         while let Some(item) = self.remaining.as_slice().first() {
             let count = item.count as u64;
             let local_gid = (item.preferred_group_id as usize % state.groups.len()) as u32;
+            let need_units = count * self.units.max(1) as u64;
             let Some((ranges, gen_start, need_bg)) =
-                state.groups[local_gid as usize].try_alloc(count)
+                state.groups[local_gid as usize].try_alloc(need_units)
             else {
                 return Some(local_gid);
             };
@@ -277,12 +310,15 @@ impl AllocBatch {
             let item = self.remaining.next().unwrap();
             let global_gid = to_global_group_id(local_gid, shard_id, num_shards);
             self.total += count;
-            let grow = LastAlloc::from_ranges(local_gid, &ranges, gen_start);
-            self.results.push(expand_pending_item(
+            let grow = LastAlloc::from_ranges(local_gid, &ranges, gen_start, item.count);
+            self.results.push(expand_extents(
                 item.owner_id.clone(),
+                item.session_id.clone(),
                 global_gid,
-                &ranges,
+                ranges.iter().copied(),
                 gen_start,
+                item.count,
+                self.units,
             ));
 
             self.pending.push(PendingAllocItem {
@@ -294,37 +330,13 @@ impl AllocBatch {
                 gen_start,
                 ttl_ms: item.ttl_sec.saturating_mul(1000),
                 target_total: item.target_total,
+                session_id: item.session_id,
+                used_units: item.used_units,
+                session_ttl_ms: item.session_ttl_sec.saturating_mul(1000),
+                ext_count: item.count,
             });
         }
         None
-    }
-}
-
-#[inline]
-fn expand_pending_item(
-    owner_id: String,
-    global_gid: u32,
-    ranges: &[(u64, u64)],
-    gen_start: u64,
-) -> ExtentAllocResult {
-    let total: usize = ranges.iter().map(|(s, e)| (e - s) as usize).sum();
-    let mut extents = Vec::with_capacity(total);
-    let mut gen_cursor = gen_start;
-    for &(s, e) in ranges {
-        for idx in s..e {
-            extents.push(ExtentDescriptor {
-                stripe_group_id: global_gid,
-                base_stripe_idx: idx,
-                valid_subblocks: 0,
-                generation: gen_cursor,
-                rolling_hash: 0,
-            });
-            gen_cursor += 1;
-        }
-    }
-    ExtentAllocResult {
-        owner_id,
-        extents,
     }
 }
 
@@ -334,6 +346,7 @@ struct ShardRuntime {
     shard_id: usize,
     num_shards: usize,
     reserve_chunk: u64,
+    units_per_extent: u32,
     raft: PmRaft,
     shared: Arc<SmSharedView>,
     batcher: CommitBatcher,
@@ -444,6 +457,7 @@ impl ShardRuntime {
             wire_id,
             op,
             req,
+            self.units_per_extent,
             #[cfg(feature = "otel")]
             start,
         );
@@ -533,6 +547,8 @@ impl ShardRuntime {
                         state.owner(&item.owner_id),
                         item.count as u64,
                         item.target_total,
+                        item.session_id.as_str(),
+                        item.used_units,
                     )
                 }),
             )
@@ -542,13 +558,16 @@ impl ShardRuntime {
         match classified {
             Ok(None) => Ok(None),
             Ok(Some(records)) => {
-                let owner_ids: SmallVec<[String; 1]> =
-                    items.iter().map(|it| it.owner_id.clone()).collect();
+                let ids: SmallVec<[(String, String); 1]> = items
+                    .iter()
+                    .map(|it| (it.owner_id.clone(), it.session_id.clone()))
+                    .collect();
                 let results = expand_replay(
-                    &owner_ids,
+                    &ids,
                     &AllocReplay::from(records),
                     self.shard_id,
                     self.num_shards,
+                    self.units_per_extent,
                 );
                 Ok(Some(alloc_frame(
                     batch.wire_id,
@@ -732,8 +751,11 @@ impl ShardRuntime {
             results,
         };
         let ok_frame = encode_proto_frame(wire_id, op, 0, &resp);
-        let saved_owners: SmallVec<[String; 1]> =
-            resp.results.into_iter().map(|r| r.owner_id).collect();
+        let saved_ids: SmallVec<[(String, String); 1]> = resp
+            .results
+            .into_iter()
+            .map(|r| (r.owner_id, r.session_id))
+            .collect();
 
         let sink_c = sink.clone();
         let rt_c = rt_handle.clone();
@@ -754,7 +776,13 @@ impl ShardRuntime {
                         op,
                         req_id,
                         ok_status(),
-                        expand_replay(&saved_owners, &replay, sh_c.shard_id, sh_c.num_shards),
+                        expand_replay(
+                            &saved_ids,
+                            &replay,
+                            sh_c.shard_id,
+                            sh_c.num_shards,
+                            sh_c.units_per_extent,
+                        ),
                     ),
                     Err(err) => sh_c.alloc_error(wire_id, op, req_id, err),
                 };
@@ -785,6 +813,14 @@ impl ShardRuntime {
             };
             return encode_proto_frame(wire_id, op, 0, &resp);
         }
+        if req.session_id.is_empty() {
+            let resp = AttachOwnerResp {
+                req_id: req.req_id,
+                status: err_status(-1, "session_id must not be empty", None),
+                attached_count: 0,
+            };
+            return encode_proto_frame(wire_id, op, 0, &resp);
+        }
 
         let mut extents = Vec::with_capacity(req.held_extents.len());
         for e in req.held_extents {
@@ -803,8 +839,11 @@ impl ShardRuntime {
             };
             extents.push(CompactExtent {
                 stripe_group_id: local_gid,
-                base_stripe_idx: e.base_stripe_idx,
-                valid_subblocks: e.valid_subblocks,
+                unit_runs: e
+                    .unit_runs
+                    .into_iter()
+                    .map(|r| (r.base_stripe_idx, r.unit_count))
+                    .collect(),
                 generation: e.generation,
                 rolling_hash: e.rolling_hash,
             });
@@ -812,6 +851,9 @@ impl ShardRuntime {
 
         let cmd = PmCommand::AttachOwner {
             owner_id: req.owner_id,
+            session_id: req.session_id,
+            session_ttl_ms: req.session_ttl_sec.saturating_mul(1000),
+            used_units: req.used_units,
             ttl_ms: req.ttl_sec.saturating_mul(1000),
             now_ms: now_unix_ms(),
             extents,
@@ -867,8 +909,7 @@ impl ShardRuntime {
 
         let cmd = PmCommand::ReleaseOwner {
             owner_id: req.owner_id,
-            now_ms: now_unix_ms(),
-            force: true,
+            session_id: req.session_id,
         };
         let hint_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> = {
             let r = self.raft.clone();
@@ -913,9 +954,12 @@ impl ShardRuntime {
             return encode_proto_frame(wire_id, op, 0, &resp);
         }
 
-        let owner_ids = req.owner_ids;
+        let items = req.items;
         let cmd = PmCommand::RenewOwners {
-            owner_ids: owner_ids.clone(),
+            items: items
+                .iter()
+                .map(|i| (i.owner_id.clone(), i.session_id.clone(), i.used_units))
+                .collect(),
             now_ms: now_unix_ms(),
         };
         let hint_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> = {
@@ -928,10 +972,14 @@ impl ShardRuntime {
                 PmResponse::Renewed(renewed) => BatchRenewOwnersResp {
                     req_id: req.req_id,
                     status: ok_status(),
-                    results: owner_ids
+                    results: items
                         .into_iter()
                         .zip(renewed)
-                        .map(|(owner_id, renewed)| OwnerRenewResult { owner_id, renewed })
+                        .map(|(item, renewed)| OwnerRenewResult {
+                            owner_id: item.owner_id,
+                            renewed,
+                            session_id: item.session_id,
+                        })
                         .collect(),
                 },
                 _ => BatchRenewOwnersResp {
@@ -945,6 +993,32 @@ impl ShardRuntime {
                 status: self.write_error(map_raft_write_err(e, &hint_fn)),
                 results: Vec::new(),
             },
+        };
+        encode_proto_frame(wire_id, op, 0, &resp)
+    }
+
+    async fn write_cmd<R: Message>(
+        self: &Arc<Self>,
+        wire_id: u64,
+        op: u16,
+        cmd: PmCommand,
+        refused: impl FnOnce(Option<Status>) -> R,
+        answered: impl FnOnce(PmResponse) -> R,
+    ) -> Bytes {
+        if current_leader_term_if_self(&self.raft, self.node_id).is_none() {
+            return encode_proto_frame(
+                wire_id,
+                op,
+                0,
+                &refused(err_status(STATUS_NOT_LEADER, "not leader", self.leader_hint())),
+            );
+        }
+        let r = self.raft.clone();
+        let hint_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            Arc::new(move || current_leader_client_addr(&r));
+        let resp = match self.raft.client_write(cmd).await {
+            Ok(w) => answered(w.data),
+            Err(e) => refused(self.write_error(map_raft_write_err(e, &hint_fn))),
         };
         encode_proto_frame(wire_id, op, 0, &resp)
     }
@@ -1014,7 +1088,7 @@ impl PmServerState {
             // A fan-out client addresses one shard per request, so a request naming
             // owners of several shards is refused before any state is touched.
             let Some(sid) =
-                request_shard(num_shards, req.items.iter().map(|i| i.owner_id.as_str()))
+                request_shard(num_shards, req.items.iter().map(|i| i.session_id.as_str()))
             else {
                 return DispatchOutcome::Immediate(alloc_frame(
                     wire_id,
@@ -1044,8 +1118,9 @@ impl PmServerState {
             let Ok(req) = BatchRenewOwnersReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
             };
-            // One shard per request, as for allocation: no other shard's owners are touched.
-            let Some(sid) = request_shard(num_shards, req.owner_ids.iter().map(String::as_str))
+            // One shard per request, as for allocation: no other shard's sessions are touched.
+            let Some(sid) =
+                request_shard(num_shards, req.items.iter().map(|i| i.session_id.as_str()))
             else {
                 let resp = BatchRenewOwnersResp {
                     req_id: req.req_id,
@@ -1057,11 +1132,57 @@ impl PmServerState {
             self.shards[sid]
                 .handle_batch_renew_owners(wire_id, op, req)
                 .await
+        } else if op == OpCode::OpBatchSealOwners as u16 {
+            let Ok(req) = BatchSealOwnersReq::decode(body) else {
+                return encode_empty_frame(wire_id, op, FLAG_ERR);
+            };
+            let req_id = req.req_id;
+            let refused = |status| BatchSealOwnersResp { req_id, status, results: Vec::new() };
+            let Some(sid) = request_shard(num_shards, req.items.iter().map(|i| i.session_id.as_str())) else {
+                return encode_proto_frame(wire_id, op, 0, &refused(err_status(-1, CROSS_SHARD_MSG, None)));
+            };
+            let cmd = PmCommand::SealOwners {
+                items: req.items.iter().map(|i| (i.owner_id.clone(), i.session_id.clone(), i.used_units)).collect(),
+                now_ms: now_unix_ms(),
+            };
+            self.shards[sid].write_cmd(wire_id, op, cmd, refused, |data| match data {
+                PmResponse::Renewed(flags) => BatchSealOwnersResp {
+                    req_id,
+                    status: ok_status(),
+                    results: req.items.into_iter().zip(flags).map(|(i, sealed)| OwnerSealResult {
+                        owner_id: i.owner_id, session_id: i.session_id, sealed,
+                    }).collect(),
+                },
+                _ => refused(err_status(-1, "unexpected seal response", None)),
+            }).await
+        } else if op == OpCode::OpBatchRenewSessions as u16 {
+            let Ok(req) = BatchRenewSessionsReq::decode(body) else {
+                return encode_empty_frame(wire_id, op, FLAG_ERR);
+            };
+            let req_id = req.req_id;
+            let refused = |status| BatchRenewSessionsResp { req_id, status, results: Vec::new() };
+            let Some(sid) = request_shard(num_shards, req.items.iter().map(|i| i.session_id.as_str())) else {
+                return encode_proto_frame(wire_id, op, 0, &refused(err_status(-1, CROSS_SHARD_MSG, None)));
+            };
+            let cmd = PmCommand::RenewSessions {
+                items: req.items.iter().map(|i| (i.session_id.clone(), i.session_ttl_sec.saturating_mul(1000))).collect(),
+                now_ms: now_unix_ms(),
+            };
+            self.shards[sid].write_cmd(wire_id, op, cmd, refused, |data| match data {
+                PmResponse::Renewed(flags) => BatchRenewSessionsResp {
+                    req_id,
+                    status: ok_status(),
+                    results: req.items.into_iter().zip(flags).map(|(i, renewed)| SessionRenewResult {
+                        session_id: i.session_id, renewed,
+                    }).collect(),
+                },
+                _ => refused(err_status(-1, "unexpected renew sessions response", None)),
+            }).await
         } else if op == OpCode::OpAttachOwner as u16 {
             let Ok(req) = AttachOwnerReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
             };
-            let sid = shard_for_owner(&req.owner_id, num_shards);
+            let sid = shard_for_session(&req.session_id, num_shards);
             self.shards[sid]
                 .handle_attach_owner(wire_id, op, req)
                 .await
@@ -1069,10 +1190,24 @@ impl PmServerState {
             let Ok(req) = ReleaseOwnerReq::decode(body) else {
                 return encode_empty_frame(wire_id, op, FLAG_ERR);
             };
-            let sid = shard_for_owner(&req.owner_id, num_shards);
+            let sid = shard_for_session(&req.session_id, num_shards);
             self.shards[sid]
                 .handle_release_owner(wire_id, op, req)
                 .await
+        } else if op == OpCode::OpReleaseSession as u16 {
+            let Ok(req) = ReleaseSessionReq::decode(body) else {
+                return encode_empty_frame(wire_id, op, FLAG_ERR);
+            };
+            let req_id = req.req_id;
+            let sid = shard_for_session(&req.session_id, num_shards);
+            let cmd = PmCommand::ReleaseSession { session_id: req.session_id };
+            self.shards[sid].write_cmd(
+                wire_id,
+                op,
+                cmd,
+                |status| ReleaseSessionResp { req_id, status },
+                |_| ReleaseSessionResp { req_id, status: ok_status() },
+            ).await
         } else {
             eprintln!("[audit-err] wire_id={wire_id} unknown_op={op}");
             encode_empty_frame(wire_id, op, FLAG_ERR)
@@ -1231,6 +1366,8 @@ fn print_usage(prog: &str) {
          \x20 --heartbeat-ms MS              Raft heartbeat interval (default: 50)\n\
          \x20 --election-timeout-ms MIN-MAX  Raft election timeout range (default: 150-300)\n\
          \x20 --reserve-chunk N              Stripes per ReserveRanges chunk (default: 65536)\n\
+         \x20 --units-per-extent N           Units per Extent (default: 16)\n\
+         \x20 --session-ttl-ms MS            Default Session retention lease in ms (default: 3600000)\n\
          \x20 --batch-size N                 Max entries per CommitAllocs batch (default: 4096)\n\
          \x20 --batch-wait-us US|auto        Adaptive wait (RDMA: auto, TCP: 0, 0 disables)\n\
          \x20 --batch-inflight N             Max pipelined CommitAllocs writes per shard (default: 2)\n\
@@ -1266,6 +1403,8 @@ fn main() -> Result<()> {
     let mut election_min_ms: u64 = 150;
     let mut election_max_ms: u64 = 300;
     let mut reserve_chunk: u64 = 65536;
+    let mut units_per_extent: u32 = DEFAULT_UNITS_PER_EXTENT;
+    let mut session_ttl_ms: u64 = DEFAULT_SESSION_TTL_MS;
     let mut batch_size: usize = 4096;
     let mut batch_wait_us = None;
     let mut batch_inflight: usize = 2;
@@ -1385,6 +1524,20 @@ fn main() -> Result<()> {
             }
             "--reserve-chunk" if i + 1 < args.len() => {
                 reserve_chunk = args[i + 1].parse().context("invalid --reserve-chunk")?;
+                i += 2;
+            }
+            "--units-per-extent" if i + 1 < args.len() => {
+                units_per_extent = args[i + 1].parse().context("invalid --units-per-extent")?;
+                if units_per_extent == 0 {
+                    bail!("--units-per-extent must be positive");
+                }
+                i += 2;
+            }
+            "--session-ttl-ms" if i + 1 < args.len() => {
+                session_ttl_ms = args[i + 1].parse().context("invalid --session-ttl-ms")?;
+                if session_ttl_ms == 0 {
+                    bail!("--session-ttl-ms must be positive");
+                }
                 i += 2;
             }
             "--batch-size" if i + 1 < args.len() => {
@@ -1570,11 +1723,21 @@ fn main() -> Result<()> {
                 batch_inflight,
                 hint_fn,
             )?;
+            let shard_units = {
+                let mut st = h.shared.state.write().unwrap();
+                if st.active_term == 0 {
+                    st.units_per_extent = units_per_extent;
+                    st.default_session_ttl_ms = session_ttl_ms;
+                }
+                st.units_per_extent
+            };
             shard_runtimes.push(Arc::new(ShardRuntime {
                 node_id,
                 shard_id: h.shard_id,
                 num_shards,
-                reserve_chunk: reserve_chunk.max(64),
+                reserve_chunk: reserve_chunk
+                    .max(u64::from(MAX_EXTENTS_PER_ITEM) * u64::from(shard_units)),
+                units_per_extent: shard_units,
                 raft: h.raft.clone(),
                 shared: h.shared.clone(),
                 batcher,
@@ -1754,18 +1917,27 @@ fn main() -> Result<()> {
                     ticker.tick().await;
                     let now = now_unix_ms();
                     for sh in &st_scan.shards {
-                        let Some(leader_uptime) = sh.term_alloc.load().leader_uptime_ms() else {
+                        let alloc_state = sh.term_alloc.load_full();
+                        let Some(leader_uptime) = alloc_state.leader_uptime_ms() else {
                             continue;
                         };
+                        if current_leader_term_if_self(&sh.raft, sh.node_id)
+                            != Some(alloc_state.term)
+                        {
+                            continue;
+                        }
 
-                        let expired = sh.shared.expired_owners_past_grace(now, leader_uptime);
-                        for sid in expired {
+                        let (owner_ids, session_ids) =
+                            sh.shared.expired_leases_past_grace(now, leader_uptime);
+                        if !owner_ids.is_empty() || !session_ids.is_empty() {
                             let _ = sh
                                 .raft
-                                .client_write(PmCommand::ReleaseOwner {
-                                    owner_id: sid,
+                                .client_write(PmCommand::ExpireLeases {
+                                    term: alloc_state.term,
                                     now_ms: now,
-                                    force: false,
+                                    leader_uptime_ms: leader_uptime,
+                                    owner_ids,
+                                    session_ids,
                                 })
                                 .await;
                         }

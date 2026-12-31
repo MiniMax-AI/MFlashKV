@@ -23,8 +23,10 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use pm_proto::{
     proto::{
         AttachOwnerReq, AttachOwnerResp, BatchAllocExtentsReq, BatchAllocExtentsResp,
-        BatchRenewOwnersReq, BatchRenewOwnersResp, ExtentAllocResult, OpCode, OwnerRenewResult,
-        PingReq, PingResp, ReleaseOwnerReq, ReleaseOwnerResp, Status,
+        BatchRenewOwnersReq, BatchRenewOwnersResp, BatchRenewSessionsReq, BatchRenewSessionsResp,
+        BatchSealOwnersReq, BatchSealOwnersResp, ExtentAllocResult, OpCode, OwnerRenewItem,
+        OwnerRenewResult, PingReq, PingResp, ReleaseOwnerReq, ReleaseOwnerResp, ReleaseSessionReq,
+        ReleaseSessionResp, Status,
     },
     transport::*,
 };
@@ -75,6 +77,24 @@ impl HasStatus for ReleaseOwnerResp {
 }
 
 impl HasStatus for BatchRenewOwnersResp {
+    fn status_ref(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
+
+impl HasStatus for BatchSealOwnersResp {
+    fn status_ref(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
+
+impl HasStatus for BatchRenewSessionsResp {
+    fn status_ref(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+}
+
+impl HasStatus for ReleaseSessionResp {
     fn status_ref(&self) -> Option<&Status> {
         self.status.as_ref()
     }
@@ -1085,7 +1105,8 @@ impl PmClient {
         timeout: Duration,
     ) -> Result<BatchAllocExtentsResp, ClientError> {
         let ns = self.num_shards();
-        if let Some(sid) = request_shard(ns, req.items.iter().map(|item| item.owner_id.as_str())) {
+        if let Some(sid) = request_shard(ns, req.items.iter().map(|item| item.session_id.as_str()))
+        {
             return self
                 .call_on_shard(sid, OpCode::OpBatchAllocExtents as u16, req, timeout)
                 .await;
@@ -1095,7 +1116,7 @@ impl PmClient {
         let mut by_shard: HashMap<usize, Vec<(usize, pm_proto::proto::ExtentAllocItem)>> =
             HashMap::with_capacity(req.items.len());
         for (orig_idx, item) in req.items.iter().enumerate() {
-            let sid = shard_for_owner(&item.owner_id, ns);
+            let sid = shard_for_session(&item.session_id, ns);
             by_shard
                 .entry(sid)
                 .or_default()
@@ -1152,7 +1173,7 @@ impl PmClient {
         req: &ReleaseOwnerReq,
         timeout: Duration,
     ) -> Result<ReleaseOwnerResp, ClientError> {
-        let sid = shard_for_owner(&req.owner_id, self.num_shards());
+        let sid = shard_for_session(&req.session_id, self.num_shards());
         self.call_on_shard(sid, OpCode::OpReleaseOwner as u16, req, timeout)
             .await
     }
@@ -1162,7 +1183,7 @@ impl PmClient {
         req: &AttachOwnerReq,
         timeout: Duration,
     ) -> Result<AttachOwnerResp, ClientError> {
-        let sid = shard_for_owner(&req.owner_id, self.num_shards());
+        let sid = shard_for_session(&req.session_id, self.num_shards());
         self.call_on_shard(sid, OpCode::OpAttachOwner as u16, req, timeout)
             .await
     }
@@ -1182,19 +1203,19 @@ impl PmClient {
         timeout: Duration,
     ) -> Result<BatchRenewOwnersResp, ClientError> {
         let ns = self.num_shards();
-        if let Some(sid) = request_shard(ns, req.owner_ids.iter().map(String::as_str)) {
+        if let Some(sid) = request_shard(ns, req.items.iter().map(|i| i.session_id.as_str())) {
             return self
                 .call_on_shard(sid, OpCode::OpBatchRenewOwners as u16, req, timeout)
                 .await;
         }
 
-        let mut by_shard: HashMap<usize, Vec<(usize, String)>> =
-            HashMap::with_capacity(req.owner_ids.len());
-        for (orig_idx, owner) in req.owner_ids.iter().enumerate() {
+        let mut by_shard: HashMap<usize, Vec<(usize, OwnerRenewItem)>> =
+            HashMap::with_capacity(req.items.len());
+        for (orig_idx, item) in req.items.iter().enumerate() {
             by_shard
-                .entry(shard_for_owner(owner, ns))
+                .entry(shard_for_session(&item.session_id, ns))
                 .or_default()
-                .push((orig_idx, owner.clone()));
+                .push((orig_idx, item.clone()));
         }
 
         let mut futs = Vec::with_capacity(by_shard.len());
@@ -1202,7 +1223,7 @@ impl PmClient {
             let orig_indices: Vec<usize> = indexed.iter().map(|(i, _)| *i).collect();
             let sub_req = BatchRenewOwnersReq {
                 req_id: req.req_id,
-                owner_ids: indexed.into_iter().map(|(_, o)| o).collect(),
+                items: indexed.into_iter().map(|(_, o)| o).collect(),
             };
             let cli = self.clone();
             futs.push(async move {
@@ -1214,7 +1235,7 @@ impl PmClient {
         }
 
         let parts = futures::future::try_join_all(futs).await?;
-        let mut assembled: Vec<Option<OwnerRenewResult>> = vec![None; req.owner_ids.len()];
+        let mut assembled: Vec<Option<OwnerRenewResult>> = vec![None; req.items.len()];
         for (indices, resp) in parts {
             if let Some(st) = &resp.status {
                 if st.code != STATUS_OK {
@@ -1247,6 +1268,100 @@ impl PmClient {
                 .map(|o| o.unwrap_or_default())
                 .collect(),
         })
+    }
+
+    async fn call_positional_batch<'a, Req, Resp, Res>(
+        &self,
+        op: u16,
+        req: &Req,
+        sessions: impl Iterator<Item = &'a str> + Clone,
+        build: impl Fn(&[usize]) -> Req,
+        extract: impl Fn(Resp) -> Vec<Res>,
+        wrap: impl FnOnce(Vec<Res>) -> Resp,
+        timeout: Duration,
+    ) -> Result<Resp, ClientError>
+    where
+        Req: Message,
+        Resp: Message + Default + HasStatus,
+        Res: Default,
+    {
+        let ns = self.num_shards();
+        if let Some(sid) = request_shard(ns, sessions.clone()) {
+            return self.call_on_shard(sid, op, req, timeout).await;
+        }
+        let mut by_shard: HashMap<usize, Vec<usize>> = HashMap::with_capacity(8);
+        let mut total = 0usize;
+        for (idx, session) in sessions.enumerate() {
+            by_shard.entry(shard_for_session(session, ns)).or_default().push(idx);
+            total += 1;
+        }
+        let futs = by_shard.into_iter().map(|(sid, indices)| {
+            let sub_req = build(&indices);
+            async move {
+                let resp: Resp = self.call_on_shard(sid, op, &sub_req, timeout).await?;
+                Ok::<_, ClientError>((indices, resp))
+            }
+        });
+        let mut assembled: Vec<Option<Res>> = (0..total).map(|_| None).collect();
+        for (indices, resp) in futures::future::try_join_all(futs).await? {
+            if resp.status_ref().is_some_and(|st| st.code != STATUS_OK) {
+                return Ok(resp);
+            }
+            let res = extract(resp);
+            if res.len() != indices.len() {
+                return Err(ClientError::Malformed(format!(
+                    "op {op} returned {} results for {} items",
+                    res.len(),
+                    indices.len()
+                )));
+            }
+            for (idx, item) in indices.into_iter().zip(res) {
+                assembled[idx] = Some(item);
+            }
+        }
+        Ok(wrap(assembled.into_iter().map(Option::unwrap_or_default).collect()))
+    }
+
+    pub async fn call_release_session(
+        &self,
+        req: &ReleaseSessionReq,
+        timeout: Duration,
+    ) -> Result<ReleaseSessionResp, ClientError> {
+        let sid = shard_for_session(&req.session_id, self.num_shards());
+        self.call_on_shard(sid, OpCode::OpReleaseSession as u16, req, timeout)
+            .await
+    }
+
+    pub async fn call_batch_seal_owners(
+        &self,
+        req: &BatchSealOwnersReq,
+        timeout: Duration,
+    ) -> Result<BatchSealOwnersResp, ClientError> {
+        self.call_positional_batch(
+            OpCode::OpBatchSealOwners as u16,
+            req,
+            req.items.iter().map(|i| i.session_id.as_str()),
+            |idx| BatchSealOwnersReq { req_id: req.req_id, items: idx.iter().map(|&i| req.items[i].clone()).collect() },
+            |r: BatchSealOwnersResp| r.results,
+            |results| BatchSealOwnersResp { req_id: req.req_id, status: Some(Status { code: STATUS_OK, ..Default::default() }), results },
+            timeout,
+        ).await
+    }
+
+    pub async fn call_batch_renew_sessions(
+        &self,
+        req: &BatchRenewSessionsReq,
+        timeout: Duration,
+    ) -> Result<BatchRenewSessionsResp, ClientError> {
+        self.call_positional_batch(
+            OpCode::OpBatchRenewSessions as u16,
+            req,
+            req.items.iter().map(|i| i.session_id.as_str()),
+            |idx| BatchRenewSessionsReq { req_id: req.req_id, items: idx.iter().map(|&i| req.items[i].clone()).collect() },
+            |r: BatchRenewSessionsResp| r.results,
+            |results| BatchRenewSessionsResp { req_id: req.req_id, status: Some(Status { code: STATUS_OK, ..Default::default() }), results },
+            timeout,
+        ).await
     }
 }
 

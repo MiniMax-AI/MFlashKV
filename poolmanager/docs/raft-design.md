@@ -11,8 +11,8 @@ Pool Manager 管理推理 GPU 服务器池与存储池的资源。GPU 直接访�
 Raft 层主要解决五个问题：
 
 1. **高可用**：单节点故障后，由多数派选出新的 Leader 并恢复服务。
-2. **资源安全**：分配、释放和故障切换过程中，不把同一 Extent 重复分配给不同 Owner。
-3. **控制面扩展**：通过 Multi-Raft 将不同 Owner 的负载分散到多个独立分片。
+2. **资源安全**：分配、释放和故障切换过程中，不把同一存储 Unit 重复分配给不同 Owner。
+3. **控制面扩展**：通过 Multi-Raft 将不同 Session 的负载分散到多个独立分片。
 4. **故障透明**：客户端自动发现 Leader、切换连接并重试可幂等请求。
 5. **可恢复**：支持内存模式和 NVMe 持久化模式，后者可在全集群重启后恢复状态。
 
@@ -46,14 +46,15 @@ flowchart LR
 
 - 资源布局、配置版本和各 Stripe Group 的容量；
 - 已预留区间、可回收区间以及历代 Leader 留下的待整理区间；
-- Owner 的租约、持有的 Extent、当前总额度，以及最近一次增长给出的 Extent；
+- Owner 的写租约、按序持有的多个 Extent（即 Segment）、当前总额度、已确认使用的 Unit 水位，以及最近一次增长给出的一批 Extent；
+- Session 的保留租约及其关联的 Owner 集合；
 - 当前任期和 Raft 成员信息。
 
 所有状态变更都通过 Raft 日志提交并按相同顺序应用。Leader 可以将时间判断等决策写入命令，但状态机本身不读取本地时钟或随机数，从而保证各副本得到相同结果。
 
-Owner 是 PM 的隔离单元，对话不是。一个 2P2D 对话的 `P0`、`P1`、`D0`、`D1` 各有独立的 `owner_id`、租约和分配额度；释放其中一个不会释放其他 Owner。每个 Owner 批量预分配 Extent 并在本地消费，低水位时才向 PM 补货。该客户端预分配和 Leader 的 Raft 区间预留是两层不同的机制。
+Owner 是 PM 的单写者隔离单元，对话（Session）不是分配键。一个 2P2D 对话的 `P0`、`P1`、`D0`、`D1` 各有独立的 `owner_id`、写租约和分配额度，同时通过 `session_id` 归属同一 Session。每个 Unit 固定大小且自身物理连续；每个 Extent 对应一个 Segment（由固定数量的多个 Unit 组成，多个 Unit 之间不要求物理连续）。Owner 按 Extent 批量预分配并在本地逐个 Unit 顺序消费，构成其线性地址空间，低水位时才向 PM 补货。该客户端预分配和 Leader 的 Raft 区间预留是两层不同的机制。
 
-客户端按 `owner_id` 将请求路由到对应分片。单分片请求直接发往该分片 Leader；包含多个 Owner 的分配或续租请求在需要时拆分并并行发送，再按原请求顺序组装结果。调用方不能把多分片批量操作视为一个原子事务。
+客户端按 `session_id` 将请求路由到对应分片，同一 Session 下的多个 Owner 均落在同一分片内。单分片请求直接发往该分片 Leader；跨分片批量请求在需要时拆分并并行发送，再按原请求顺序组装结果。调用方不能把多分片批量操作视为一个原子事务。
 
 ## 4. 分配路径：区间预留与批量提交
 
@@ -96,7 +97,7 @@ Leader 先通过 Raft 为各 Stripe Group 预留一段区间，再在本地完�
 |---|---|---|
 | `Ping` | Fast 本地拓扑心跳 | 任意节点返回本地观测视图，不检查多数派 |
 | `QuorumPing` | Strong 心跳 | 分片 0 Leader 确认多数派后读取配置版本；其他分片的 Leader 地址仍是路由提示 |
-| `BatchAllocExtents`、`AttachOwner`、`ReleaseOwner`、`BatchRenewOwners` | Strong 资源操作 | 所涉分片分别经多数派提交并应用后回复 |
+| `BatchAllocExtents`、`AttachOwner`、`ReleaseOwner`、`BatchRenewOwners`、`BatchSealOwners`、`ReleaseSession`、`BatchRenewSessions` | Strong 资源操作 | 所涉分片分别经多数派提交并应用后回复 |
 
 两种心跳都不写 Raft 日志，也不续租。`QuorumPing` 是读屏障，不能用它的性能数字代替 Strong 分配的写入性能。
 
@@ -116,14 +117,14 @@ Leader 先通过 Raft 为各 Stripe Group 预留一段区间，再在本地完�
 
 这里的代价是故障切换可能暂时浪费部分预留空间。系统以后台回收换取热路径性能和切换期间的资源安全。
 
-## 6. Owner 生命周期与回收
+## 6. Owner 与 Session 生命周期及回收
 
-- **创建与续租**：新分配或重新挂载会创建或续租 Owner。仍活跃但暂时不补货的 Owner 通过 `BatchRenewOwners` 用原 TTL 续租。已过期或未知的 Owner 返回未续租，不会被重新创建。
-- **主动释放**：`ReleaseOwner` 经 Raft 提交，只有指定 Owner 的资源回到可回收集合。
-- **过期回收**：Leader 判断租约过期后提交回收命令；状态机应用时再次检查是否已经续租。新 Leader 上任后提供扫描宽限期。
-- **重新挂载**：`AttachOwner` 显式上报要重新挂载的 Extent，并使旧增长重放失效。挂载与分配使用相同 Owner 分片规则。
+- **创建、续租与水位**：新分配或重新挂载会创建或续租 Owner，并自动创建或续期所属 Session（无写期间也可通过 `BatchRenewSessions` 续期 Session）。活跃写期间，客户端通过分配或 `BatchRenewOwners` 续期写租约并单调推进已确认使用的 Unit 水位（初始为 `0`）。已封口、已过期或未知的 Owner 返回未续租，不会被重新创建。
+- **写租约结束（回收尾部未使用 Unit）**：客户端调用 `BatchSealOwners` 主动封口，或分片 Leader 在宽限期后判定写租约到期并经状态机复核确认后，Owner 封口禁写，将其线性地址空间尾部 Extent（Segment）中所有未使用的完整 Unit 退回可回收集合，已用前缀保留至 Session 结束。
+- **Session 过期（整体删除）**：上层显式调用 `ReleaseSession`，或分片 Leader 判定 Session 保留租约到期（不早于任一关联 Owner 的写租约）并经状态机复核确认后，在单分片内整体删除该 Session 及其名下全部 Owner 的剩余资源。`ReleaseOwner` 仍可单独释放指定 Owner。
+- **重新挂载**：`AttachOwner` 显式上报要重新挂载的多个有序 Extent，开启新写租约并使旧增长重放失效。
 
-回收后的资源不会绕过 Raft 直接复用，而是在后续区间预留中重新进入 Leader 的可分配集合。后台回收按应用时仍处于废弃状态的范围处理，不能把扫描后已重新预留的区间再次放回可回收集合。
+各分片当前 Leader 兼任该分片唯一的活跃定时巡检者，Leader 切换后由新 Leader 自动接管；超期判定必须作为显式命令经 Raft 多数派提交才生效（防止孤立旧主误删），且新 Leader 上任后通过切主宽限期屏蔽跨机时钟漂移并为客户端重连续期留出窗口。回收后的资源不会绕过 Raft 直接复用，而是在后续区间预留中重新进入 Leader 的可分配集合。后台回收按应用时仍处于废弃状态的范围处理，不能把扫描后已重新预留的区间再次放回可回收集合。
 
 ## 7. 配置同步与持久化
 
@@ -146,7 +147,7 @@ Leader 在当选和资源布局变化后发送配置推送。客户端同时通�
 
 | 设计选择 | 收益 | 代价或边界 |
 |---|---|---|
-| Multi-Raft 静态分片 | 提升并行度，隔离不同 Owner 的共识负载 | 分片数启动时固定；不支持跨分片原子事务 |
+| Multi-Raft 静态分片 | 提升并行度，隔离不同 Session 的共识负载；同一 Session 内的多个 Owner 同分片原子整删 | 分片数启动时固定；不支持跨分片原子事务 |
 | 区间预留 | 热路径无需逐 Extent 走 Raft | 切主后可能暂时留下未使用区间 |
 | 批量归属提交 | 降低日志数量与复制开销 | 需要平衡批量大小、流水线深度和尾延迟 |
 | 本地拓扑心跳 | 不等多数派，适合高频发现和对账 | 可能过时，需多数派确认时使用 `QuorumPing` |

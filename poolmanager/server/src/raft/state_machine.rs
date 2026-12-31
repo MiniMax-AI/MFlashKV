@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
@@ -22,22 +22,17 @@ use crate::alloc::{OwnedRanges, RangeSet, ReservedGroupChunk};
 use crate::raft::{PmNode, TypeConfig};
 
 pub const DEFAULT_GROUP_CAPACITY: u64 = 1u64 << 48;
+pub const DEFAULT_UNITS_PER_EXTENT: u32 = 16;
+pub const DEFAULT_SESSION_TTL_MS: u64 = 3_600_000;
+pub const SESSION_FAILOVER_GRACE_MS: u64 = 30_000;
 
 /// Compact wire-independent extent representation (used by `AttachOwner`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactExtent {
     pub stripe_group_id: u32,
-    pub base_stripe_idx: u64,
-    pub valid_subblocks: u32,
+    pub unit_runs: Vec<(u64, u32)>,
     pub generation: u64,
     pub rolling_hash: u64,
-}
-
-/// Extents in a grow held as a primary range followed by any further ranges.
-#[inline]
-fn grow_count(range_start: u64, range_end: u64, extra_ranges: &[(u64, u64)]) -> u64 {
-    let extra: u64 = extra_ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
-    range_end.saturating_sub(range_start) + extra
 }
 
 /// The extents granted by a owner's latest grow. Kept with the owner so a
@@ -50,11 +45,12 @@ pub struct LastAlloc {
     pub range_end: u64,
     pub extra_ranges: Vec<(u64, u64)>,
     pub gen_start: u64,
+    pub ext_count: u32,
 }
 
 impl LastAlloc {
     #[inline]
-    pub fn from_ranges(group_id: u32, ranges: &[(u64, u64)], gen_start: u64) -> Self {
+    pub fn from_ranges(group_id: u32, ranges: &[(u64, u64)], gen_start: u64, ext_count: u32) -> Self {
         match ranges {
             [] => Self {
                 group_id,
@@ -62,6 +58,7 @@ impl LastAlloc {
                 range_end: 0,
                 extra_ranges: Vec::new(),
                 gen_start,
+                ext_count,
             },
             [(s, e)] => Self {
                 group_id,
@@ -69,6 +66,7 @@ impl LastAlloc {
                 range_end: *e,
                 extra_ranges: Vec::new(),
                 gen_start,
+                ext_count,
             },
             [(s, e), rest @ ..] => Self {
                 group_id,
@@ -76,6 +74,7 @@ impl LastAlloc {
                 range_end: *e,
                 extra_ranges: rest.to_vec(),
                 gen_start,
+                ext_count,
             },
         }
     }
@@ -83,7 +82,7 @@ impl LastAlloc {
     /// Extents in this grow.
     #[inline]
     pub fn count(&self) -> u64 {
-        grow_count(self.range_start, self.range_end, &self.extra_ranges)
+        u64::from(self.ext_count)
     }
 }
 
@@ -124,6 +123,10 @@ pub struct CompactBatchItem {
     pub extra_ranges: Vec<(u64, u64)>,
     pub gen_start: u64,
     pub ttl_ms: u64,
+    pub ext_count: u32,
+    pub session_id: String,
+    pub session_ttl_ms: u64,
+    pub used_units: u64,
     /// Owner total this grow ends at; it is what makes the request idempotent.
     pub target_total: u64,
 }
@@ -132,7 +135,7 @@ impl CompactBatchItem {
     /// Extents in this grow.
     #[inline]
     pub fn count(&self) -> u64 {
-        grow_count(self.range_start, self.range_end, &self.extra_ranges)
+        u64::from(self.ext_count)
     }
 
     #[inline]
@@ -143,6 +146,7 @@ impl CompactBatchItem {
             range_end: self.range_end,
             extra_ranges: self.extra_ranges.clone(),
             gen_start: self.gen_start,
+            ext_count: self.ext_count,
         }
     }
 }
@@ -217,19 +221,21 @@ pub enum PmCommand {
     /// Failover reconciliation: attach client-held extents to an owner.
     AttachOwner {
         owner_id: String,
+        session_id: String,
+        session_ttl_ms: u64,
+        used_units: u64,
         ttl_ms: u64,
         now_ms: u64,
         extents: Vec<CompactExtent>,
     },
-    /// Release an owner (explicit client close with `force = true`, or leader-detected lease expiry).
+    /// Explicitly release an owner under its session.
     ReleaseOwner {
         owner_id: String,
-        now_ms: u64,
-        force: bool,
+        session_id: String,
     },
-    /// Extend the lease of every named owner that still holds one, in request order.
+    /// Extend the write lease of every named live unsealed owner, in request order.
     RenewOwners {
-        owner_ids: Vec<String>,
+        items: Vec<(String, String, u64)>,
         now_ms: u64,
     },
     /// Reclaim unowned stripes from previously abandoned leader reservation segments back into `free_list`.
@@ -241,6 +247,14 @@ pub enum PmCommand {
         add_groups: Vec<u64>,
         reason: String,
     },
+    /// End the write lease of named owners and reclaim unused tail Units.
+    SealOwners { items: Vec<(String, String, u64)>, now_ms: u64 },
+    /// Extend the retention lease of named sessions without renewing owner write leases.
+    RenewSessions { items: Vec<(String, u64)>, now_ms: u64 },
+    /// Delete a session and every owner under it.
+    ReleaseSession { session_id: String },
+    /// Leader-driven active expiry sweep for owner write leases and session retention leases.
+    ExpireLeases { term: u64, now_ms: u64, leader_uptime_ms: u64, owner_ids: Vec<String>, session_ids: Vec<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,8 +300,14 @@ pub struct OwnerState {
     // copies its own group's intervals, outside the snapshot read section.
     pub owned: Vec<Arc<OwnedRanges>>,
     /// Extents granted since the owner was created or attached. Ownership
-    /// only grows until the whole owner is released.
+    /// only grows until the owner is sealed or released.
     pub total: u64,
+    pub session_id: String,
+    pub sealed: bool,
+    pub used_units: u64,
+    pub total_units: u64,
+    linear: Arc<Vec<(u32, u64, u64)>>,
+    extent_sizes: Vec<(u64, u64)>,
     /// The latest grow, replayed when the request that produced it is retried.
     pub last: Option<LastAlloc>,
 }
@@ -301,6 +321,7 @@ impl OwnerState {
             owned: vec![Arc::new(OwnedRanges::default()); num_groups],
             total: 0,
             last: None,
+            ..Self::default()
         }
     }
 
@@ -332,7 +353,48 @@ impl OwnerState {
     /// A lease was granted and is still running at `now_ms`, so it may be extended.
     #[inline]
     fn lease_live_at(&self, now_ms: u64) -> bool {
-        self.lease_expire_ms != 0 && now_ms < self.lease_expire_ms
+        !self.sealed && self.lease_expire_ms != 0 && now_ms < self.lease_expire_ms
+    }
+
+    #[inline]
+    fn can_write(&self, now_ms: u64) -> bool {
+        !self.sealed && !self.lease_expired_at(now_ms)
+    }
+
+    #[inline]
+    fn valid_usage(&self, session_id: &str, used: u64) -> Option<u64> {
+        let eff = if used == 0 { self.used_units } else { used };
+        ((self.session_id.is_empty() || self.session_id == session_id)
+            && (self.used_units..=self.total_units).contains(&eff))
+        .then_some(eff)
+    }
+
+    #[inline]
+    fn past_grace(&self, now_ms: u64, uptime: u64) -> bool {
+        !self.sealed && self.lease_expired_at(now_ms) && uptime >= self.ttl_ms
+    }
+
+    fn append_run(&mut self, group: u32, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.owned_group_mut(group as usize).insert_range(start, end);
+        let linear = Arc::make_mut(&mut self.linear);
+        if let Some((_, _, tail)) = linear.last_mut().filter(|(g, _, e)| *g == group && *e == start) {
+            *tail = end;
+        } else {
+            linear.push((group, start, end));
+        }
+        self.total_units += end - start;
+    }
+
+    fn add_extents(&mut self, units: u64, count: u64) {
+        if let Some((_, n)) = self.extent_sizes.last_mut().filter(|(size, _)| *size == units) {
+            *n += count;
+        } else {
+            self.extent_sizes.push((units, count));
+        }
+        self.total += count;
     }
 }
 
@@ -345,11 +407,11 @@ impl OwnerState {
 /// count confirms it is the same.
 pub fn classify_grows<'a>(
     now_ms: u64,
-    grows: impl ExactSizeIterator<Item = (&'a str, Option<&'a OwnerState>, u64, u64)>,
+    grows: impl ExactSizeIterator<Item = (&'a str, Option<&'a OwnerState>, u64, u64, &'a str, u64)>,
 ) -> Result<Option<Vec<LastAlloc>>, OwnerMismatch> {
     let mut records = Vec::new();
     let mut fresh = false;
-    for (owner, state, count, target) in grows {
+    for (owner, state, count, target, session, used) in grows {
         let total = state.map_or(0, |s| s.total);
         let mismatch = || OwnerMismatch {
             owner: owner.to_owned(),
@@ -357,7 +419,7 @@ pub fn classify_grows<'a>(
             target_total: target,
         };
         // An expired lease cannot be replayed and is never implicitly renewed.
-        if state.map_or(false, |s| s.lease_expired_at(now_ms)) {
+        if session.is_empty() || !state.map_or(used == 0, |s| s.can_write(now_ms) && s.valid_usage(session, used).is_some()) {
             return Err(mismatch());
         }
         if Some(target) == total.checked_add(count) {
@@ -408,6 +470,10 @@ pub struct OwnerProgress {
 struct Progress {
     applied: u64,
     lease_expire_ms: u64,
+    session_id: String,
+    sealed: bool,
+    used_units: u64,
+    total_units: u64,
     /// Highest target this node granted and has not given up.
     reserved: u64,
     /// Grants between `applied` and `reserved` still in flight.
@@ -422,18 +488,26 @@ impl OwnerProgress {
                 lease_expire_ms,
                 reserved: applied,
                 inflight: 0,
+                ..Progress::default()
             }),
         }
     }
 
-    fn claim(self: &Arc<Self>, count: u64, target: u64, now_ms: u64) -> Claim {
+    fn claim(self: &Arc<Self>, count: u64, target: u64, now_ms: u64, session: &str, used: u64) -> Claim {
         let mut p = self.state.lock().unwrap();
+        let eff = if used == 0 { p.used_units } else { used };
         // Consult replicated state before drawing any stripes if this lease may have expired.
-        if target <= p.applied || (p.lease_expire_ms != 0 && now_ms >= p.lease_expire_ms) {
+        if target <= p.applied || p.sealed || (p.lease_expire_ms != 0 && now_ms >= p.lease_expire_ms)
+            || (!p.session_id.is_empty() && p.session_id != session)
+            || !(p.used_units..=p.total_units).contains(&eff)
+        {
             Claim::CheckState
         } else if target <= p.reserved {
             Claim::InFlight
         } else if Some(target) == p.reserved.checked_add(count) {
+            if p.session_id.is_empty() {
+                session.clone_into(&mut p.session_id);
+            }
             p.reserved = target;
             p.inflight += 1;
             Claim::Granted(self.clone())
@@ -449,14 +523,21 @@ impl OwnerProgress {
         p.inflight = p.inflight.saturating_sub(1);
         if p.inflight == 0 {
             p.reserved = p.applied;
+            if p.lease_expire_ms == 0 {
+                p.session_id.clear();
+            }
         }
     }
 
-    fn set_applied(&self, total: u64, lease_expire_ms: u64) {
+    fn set_applied(&self, owner: &OwnerState) {
         let mut p = self.state.lock().unwrap();
-        p.applied = total;
-        p.lease_expire_ms = lease_expire_ms;
-        p.reserved = p.reserved.max(total);
+        p.applied = owner.total;
+        p.lease_expire_ms = owner.lease_expire_ms;
+        p.session_id.clone_from(&owner.session_id);
+        p.sealed = owner.sealed;
+        p.used_units = owner.used_units;
+        p.total_units = owner.total_units;
+        p.reserved = if p.inflight == 0 { owner.total } else { p.reserved.max(owner.total) };
     }
 }
 
@@ -491,33 +572,33 @@ pub struct OwnerTotals {
 }
 
 impl OwnerTotals {
-    pub fn claim(&self, owner: &str, count: u64, target: u64, now_ms: u64) -> Claim {
+    pub fn claim(&self, owner: &str, count: u64, target: u64, now_ms: u64, session: &str, used: u64) -> Claim {
+        if session.is_empty() {
+            return Claim::CheckState;
+        }
         if let Some(progress) = self.owners.get(owner) {
-            return progress.value().claim(count, target, now_ms);
+            return progress.value().claim(count, target, now_ms, session, used);
         }
         // An owner this node has not seen holds nothing, so its first grow starts from zero.
-        if target != count {
+        if target != count || used != 0 {
             return Claim::CheckState;
         }
         match self.owners.entry(owner.to_owned()) {
-            DashEntry::Occupied(e) => e.get().claim(count, target, now_ms),
+            DashEntry::Occupied(e) => e.get().claim(count, target, now_ms, session, used),
             DashEntry::Vacant(v) => v
                 .insert(Arc::new(OwnerProgress::new(0, 0)))
-                .claim(count, target, now_ms),
+                .claim(count, target, now_ms, session, used),
         }
     }
 
     /// Mirror the total and lease expiration that Raft has just applied.
-    pub fn applied(&self, owner: &str, total: u64, lease_expire_ms: u64) {
-        if let Some(progress) = self.owners.get(owner) {
-            return progress.set_applied(total, lease_expire_ms);
+    pub fn applied(&self, owner: &OwnerState) {
+        if let Some(progress) = self.owners.get(&owner.name) {
+            return progress.set_applied(owner);
         }
-        match self.owners.entry(owner.to_owned()) {
-            DashEntry::Occupied(e) => e.get().set_applied(total, lease_expire_ms),
-            DashEntry::Vacant(v) => {
-                v.insert(Arc::new(OwnerProgress::new(total, lease_expire_ms)));
-            }
-        }
+        let p = Arc::new(OwnerProgress::new(0, 0));
+        p.set_applied(owner);
+        self.owners.entry(owner.name.clone()).or_insert(p).set_applied(owner);
     }
 
     pub fn forget(&self, owner: &str) {
@@ -527,11 +608,24 @@ impl OwnerTotals {
     pub fn rebuild(&self, data: &PmStateData) {
         self.owners.clear();
         for owner in data.owners.iter().flatten() {
-            self.owners.insert(
-                owner.name.clone(),
-                Arc::new(OwnerProgress::new(owner.total, owner.lease_expire_ms)),
-            );
+            self.applied(owner);
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SessionState {
+    pub ttl_ms: u64,
+    pub expire_ms: u64,
+    pub owners: BTreeSet<u32>,
+}
+
+impl SessionState {
+    fn renew(&mut self, now_ms: u64, ttl_ms: u64) {
+        if ttl_ms != 0 {
+            self.ttl_ms = ttl_ms;
+        }
+        self.expire_ms = self.expire_ms.max(now_ms.saturating_add(self.ttl_ms));
     }
 }
 
@@ -548,6 +642,9 @@ pub struct PmStateData {
     pub owners: Vec<Option<OwnerState>>,
     pub free_owner_slots: Vec<u32>,
     pub active_owners: usize,
+    pub sessions: HashMap<String, SessionState>,
+    pub units_per_extent: u32,
+    pub default_session_ttl_ms: u64,
 }
 
 impl PmStateData {
@@ -576,6 +673,9 @@ impl PmStateData {
             owners: Vec::with_capacity(256),
             free_owner_slots: Vec::new(),
             active_owners: 0,
+            sessions: HashMap::new(),
+            units_per_extent: DEFAULT_UNITS_PER_EXTENT,
+            default_session_ttl_ms: DEFAULT_SESSION_TTL_MS,
         }
     }
 
@@ -616,7 +716,7 @@ impl PmStateData {
     /// before any state changes, so a refused attach leaves every owner as it was:
     /// a stripe another owner still holds, or one the live term has reserved for the
     /// local allocation pool, is not transferable.
-    fn attach_admissible(&self, owner_id: &str, extents: &[CompactExtent]) -> bool {
+    fn attach_admissible(&self, owner_id: &str, extents: &[CompactExtent]) -> Option<Vec<Vec<(u64, u64)>>> {
         let mut groups: Vec<u32> = extents.iter().map(|e| e.stripe_group_id).collect();
         groups.sort_unstable();
         groups.dedup();
@@ -642,30 +742,147 @@ impl PmStateData {
         }
 
         let mine = self.owner(owner_id);
-        extents.iter().all(|ext| {
+        let mut seen: HashMap<u32, RangeSet> = HashMap::new();
+        let mut added = Vec::with_capacity(extents.len());
+        for ext in extents {
             let g = ext.stripe_group_id;
-            let idx = ext.base_stripe_idx;
-            let Some(grp) = self.groups.get(g as usize) else {
-                return false;
-            };
-            if idx >= grp.reserved_hi {
-                return false;
+            let grp = self.groups.get(g as usize)?;
+            if ext.unit_runs.is_empty() {
+                return None;
             }
-            if held_elsewhere.get(&g).map_or(false, |set| set.contains(idx)) {
-                return false;
+            let seen_g = seen.entry(g).or_default();
+            let my_owned = mine.and_then(|owner| owner.owned.get(g as usize));
+            let other_set = held_elsewhere.get(&g);
+            let mut ext_runs = Vec::new();
+            for &(start, count) in &ext.unit_runs {
+                let end = start.checked_add(u64::from(count))?;
+                if count == 0 || end > grp.reserved_hi || seen_g.insert_range(start, end) != u64::from(count) {
+                    return None;
+                }
+                if count == 1 && my_owned.is_some_and(|o| o.contains(start)) {
+                    if other_set.is_some_and(|s| s.contains(start)) {
+                        return None;
+                    }
+                    continue;
+                }
+                let mut missing = RangeSet::new();
+                missing.insert_range(start, end);
+                if other_set.is_some_and(|set| !missing.intersection(set).is_empty()) {
+                    return None;
+                }
+                if let Some(owned) = my_owned {
+                    for page in owned.pages() {
+                        missing.subtract(page);
+                    }
+                }
+                if !missing.intersection(&grp.current_term_reserved).is_empty() {
+                    return None;
+                }
+                ext_runs.extend(missing.iter());
+                missing.subtract(&grp.free_list);
+                missing.subtract(&grp.abandoned_ranges);
+                if !missing.is_empty() {
+                    return None;
+                }
             }
-            // What this owner already holds stays with it.
-            if mine
-                .and_then(|owner| owner.owned.get(g as usize))
-                .map_or(false, |owned| owned.contains(idx))
-            {
-                return true;
+            added.push(ext_runs);
+        }
+        Some(added)
+    }
+
+    fn touch_session(&mut self, id: &str, slot: Option<u32>, now_ms: u64, ttl_ms: u64, write_expire_ms: u64) {
+        let default_ttl = self.default_session_ttl_ms.max(1);
+        let session = self.sessions.entry(id.to_owned()).or_insert_with(|| SessionState {
+            ttl_ms: default_ttl,
+            expire_ms: 0,
+            owners: BTreeSet::new(),
+        });
+        if let Some(slot) = slot {
+            session.owners.insert(slot);
+        }
+        session.renew(now_ms, ttl_ms);
+        session.expire_ms = session.expire_ms.max(write_expire_ms);
+    }
+
+    fn seal_tail(&mut self, slot: usize, used: u64, totals: &OwnerTotals) {
+        let owner = self.owners[slot].as_mut().unwrap();
+        let reclaim = owner.total_units.saturating_sub(used);
+        let mut left = reclaim;
+        while left > 0 {
+            let &(g, start, end) = owner.linear.last().unwrap();
+            let cut = end - left.min(end - start);
+            owner.owned_group_mut(g as usize).remove_range(cut, end);
+            if let Some(grp) = self.groups.get_mut(g as usize) {
+                grp.current_term_reserved.remove_range(cut, end);
+                grp.abandoned_ranges.remove_range(cut, end);
+                grp.free_list.insert_range(cut, end);
             }
-            // Anything else must be transferable: free or abandoned, and outside
-            // the reservation the live term is still handing out.
-            !grp.current_term_reserved.contains(idx)
-                && (grp.free_list.contains(idx) || grp.abandoned_ranges.contains(idx))
-        })
+            left -= end - cut;
+            if cut == start {
+                Arc::make_mut(&mut owner.linear).pop();
+            } else {
+                Arc::make_mut(&mut owner.linear).last_mut().unwrap().2 = cut;
+            }
+        }
+        let mut left = reclaim;
+        while left > 0 {
+            let (size, count) = owner.extent_sizes.pop().unwrap();
+            let keep = (size * count).saturating_sub(left);
+            left = left.saturating_sub(size * count);
+            owner.total -= count;
+            if keep / size > 0 {
+                owner.add_extents(size, keep / size);
+            }
+            if keep % size > 0 {
+                owner.add_extents(keep % size, 1);
+            }
+        }
+        owner.total_units = used;
+        owner.used_units = used;
+        owner.sealed = true;
+        owner.last = None;
+        totals.applied(owner);
+    }
+
+    fn remove_owner(&mut self, slot: u32, totals: &OwnerTotals) -> u64 {
+        let Some(owner) = self.owners[slot as usize].take() else { return 0; };
+        self.owner_name_to_id.remove(&owner.name);
+        totals.forget(&owner.name);
+        self.free_owner_slots.push(slot);
+        self.active_owners = self.active_owners.saturating_sub(1);
+        if let Some(session) = self.sessions.get_mut(&owner.session_id) {
+            session.owners.remove(&slot);
+        }
+        let released = owner.total;
+        for (gid, rs) in owner.owned.into_iter().enumerate() {
+            if !rs.is_empty() {
+                if let Some(grp) = self.groups.get_mut(gid) {
+                    for page in rs.pages() {
+                        grp.current_term_reserved.subtract(page);
+                        grp.abandoned_ranges.subtract(page);
+                        grp.free_list.merge_from(page);
+                    }
+                }
+            }
+        }
+        released
+    }
+
+    fn remove_session(&mut self, id: &str, totals: &OwnerTotals) {
+        if let Some(session) = self.sessions.remove(id) {
+            for slot in session.owners {
+                self.remove_owner(slot, totals);
+            }
+        }
+    }
+
+    fn session_past_grace(&self, session: &SessionState, now_ms: u64, uptime_ms: u64) -> bool {
+        now_ms >= session.expire_ms
+            && uptime_ms >= session.ttl_ms.min(SESSION_FAILOVER_GRACE_MS)
+            && session.owners.iter().all(|&slot| {
+                let owner = self.owners[slot as usize].as_ref().unwrap();
+                owner.sealed || owner.past_grace(now_ms, uptime_ms)
+            })
     }
 
     /// Take ownership of every item of a request already classified as new.
@@ -673,32 +890,41 @@ impl PmStateData {
         &mut self,
         items: &[CompactBatchItem],
         owner_table: &[String],
-        oid_map: &[u32],
+        oid_map: &mut [Option<u32>],
         now_ms: u64,
         totals: &OwnerTotals,
     ) {
         let n_groups = self.groups.len();
+        let units_per_ext = u64::from(self.units_per_extent.max(1));
         // Zero-String, O(1) array-indexed application loop.
         for item in items {
             // Use 0 for initial expire/ttl so the exact per-item TTL (including
             // short TTLs < 600s) is set rather than clamping to the 600s default.
             let ttl_ms = if item.ttl_ms == 0 { 600_000 } else { item.ttl_ms };
-            let slot = oid_map[item.owner_idx as usize] as usize;
+            let idx = item.owner_idx as usize;
+            let slot_id = *oid_map[idx].get_or_insert_with(|| self.get_or_intern_owner(&owner_table[idx], 0, 0));
             let gidx = item.group_id as usize;
-            let name = &owner_table[item.owner_idx as usize];
 
-            if let Some(owner) = self.owners[slot].as_mut() {
+            if let Some(owner) = self.owners[slot_id as usize].as_mut() {
+                let new_in_session = owner.session_id.is_empty();
+                if new_in_session {
+                    owner.session_id.clone_from(&item.session_id);
+                }
                 owner.renew(now_ms.saturating_add(ttl_ms), ttl_ms);
-                let owned_rs = owner.owned_group_mut(gidx);
-                owned_rs.insert_range(item.range_start, item.range_end);
+                if item.used_units != 0 {
+                    owner.used_units = item.used_units;
+                }
+                owner.append_run(item.group_id, item.range_start, item.range_end);
                 for &(s, e) in &item.extra_ranges {
-                    owned_rs.insert_range(s, e);
+                    owner.append_run(item.group_id, s, e);
                 }
                 if item.count() > 0 {
-                    owner.total = item.target_total;
+                    owner.add_extents(units_per_ext, item.count());
                     owner.last = Some(item.to_last_alloc());
                 }
-                totals.applied(name, owner.total, owner.lease_expire_ms);
+                let expire_ms = owner.lease_expire_ms;
+                totals.applied(owner);
+                self.touch_session(&item.session_id, new_in_session.then_some(slot_id), now_ms, item.session_ttl_ms, expire_ms);
             }
 
             // Recycled stripes may still be listed as free or abandoned.
@@ -784,29 +1010,30 @@ impl PmStateData {
                 entries,
                 now_ms,
             } => {
-                // Intern every name once so each item finds its owner by index.
-                let mut oid_map = Vec::with_capacity(owner_table.len());
-                for name in owner_table.iter() {
-                    let id = self.get_or_intern_owner(name, 0, 0);
-                    oid_map.push(id);
-                }
+                // Lookup existing slots; intern new owners only when an entry is accepted.
+                let mut oid_map: Vec<Option<u32>> = owner_table
+                    .iter()
+                    .map(|name| self.owner_name_to_id.get(name).copied())
+                    .collect();
 
                 let mut overrides = Vec::new();
                 for (idx, entry) in entries.iter().enumerate() {
                     let items = entry.items.as_slice();
                     let grows = items.iter().map(|item| {
-                        let owner =
-                            self.owners[oid_map[item.owner_idx as usize] as usize].as_ref();
+                        let owner = oid_map[item.owner_idx as usize]
+                            .and_then(|id| self.owners[id as usize].as_ref());
                         (
                             owner_table[item.owner_idx as usize].as_str(),
                             owner,
                             item.count(),
                             item.target_total,
+                            item.session_id.as_str(),
+                            item.used_units,
                         )
                     });
                     let outcome = match classify_grows(now_ms, grows) {
                         Ok(None) => {
-                            self.grow_owners(items, &owner_table, &oid_map, now_ms, totals);
+                            self.grow_owners(items, &owner_table, &mut oid_map, now_ms, totals);
                             None
                         }
                         Ok(Some(records)) => {
@@ -824,50 +1051,78 @@ impl PmStateData {
 
             PmCommand::AttachOwner {
                 owner_id,
+                session_id,
+                session_ttl_ms,
+                used_units,
                 ttl_ms,
                 now_ms,
                 extents,
             } => {
-                if !self.attach_admissible(&owner_id, &extents) {
+                let mine = self.owner(&owner_id);
+                let (prev_used, prev_units) = mine.map_or((0, 0), |o| (o.used_units, o.total_units));
+                let eff_used = if used_units == 0 { prev_used } else { used_units };
+                let Some(added) = (!session_id.is_empty()
+                    && !mine.is_some_and(|o| !o.session_id.is_empty() && o.session_id != session_id)
+                    && eff_used >= prev_used)
+                    .then(|| self.attach_admissible(&owner_id, &extents))
+                    .flatten()
+                    .filter(|added| eff_used <= prev_units + added.iter().flatten().map(|&(s, e)| e - s).sum::<u64>())
+                else {
                     return PmResponse::Attached {
                         attached_count: 0,
                         rejected: true,
                     };
-                }
+                };
 
                 let eff_ttl = if ttl_ms == 0 { 600_000 } else { ttl_ms };
                 let expire = now_ms.saturating_add(eff_ttl);
-                let slot = self.get_or_intern_owner(&owner_id, expire, eff_ttl) as usize;
+                let slot_id = self.get_or_intern_owner(&owner_id, expire, eff_ttl);
+                let slot = slot_id as usize;
+                let mut new_in_session = false;
                 if let Some(owner) = self.owners[slot].as_mut() {
                     if expire > owner.lease_expire_ms {
                         owner.lease_expire_ms = expire;
                     }
                     owner.ttl_ms = eff_ttl;
+                    new_in_session = owner.session_id.is_empty();
+                    if new_in_session {
+                        owner.session_id.clone_from(&session_id);
+                    }
+                    owner.sealed = false;
+                    owner.used_units = eff_used;
                 }
 
                 let mut attached = 0u32;
-                for ext in extents {
+                for (ext, runs) in extents.into_iter().zip(added) {
                     let g = ext.stripe_group_id as usize;
-                    let idx = ext.base_stripe_idx;
-                    if let Some(owner) = self.owners[slot].as_mut() {
-                        owner.owned_group_mut(g).insert_range(idx, idx + 1);
+                    let mut ext_added = 0u64;
+                    for (s, e) in runs {
+                        if let Some(owner) = self.owners[slot].as_mut() {
+                            owner.append_run(g as u32, s, e);
+                        }
+                        if let Some(grp) = self.groups.get_mut(g) {
+                            if !grp.free_list.is_empty() {
+                                grp.free_list.remove_range(s, e);
+                            }
+                            if !grp.abandoned_ranges.is_empty() {
+                                grp.abandoned_ranges.remove_range(s, e);
+                            }
+                        }
+                        ext_added += e - s;
                     }
-                    if let Some(grp) = self.groups.get_mut(g) {
-                        if !grp.free_list.is_empty() {
-                            grp.free_list.remove_range(idx, idx + 1);
-                        }
-                        if !grp.abandoned_ranges.is_empty() {
-                            grp.abandoned_ranges.remove_range(idx, idx + 1);
-                        }
+                    if ext_added > 0 {
+                        self.owners[slot].as_mut().unwrap().add_extents(ext_added, 1);
                     }
                     attached += 1;
                 }
                 // An attached owner starts a new sequence of grows: its total is
                 // what it holds now, and no earlier grow can be replayed.
                 if let Some(owner) = self.owners[slot].as_mut() {
-                    owner.total = owner.owned.iter().map(|rs| rs.len()).sum();
+                    owner.total_units = owner.owned.iter().map(|rs| rs.len()).sum();
                     owner.last = None;
-                    totals.applied(&owner_id, owner.total, owner.lease_expire_ms);
+                    let owner_expire = owner.lease_expire_ms;
+                    totals.applied(owner);
+                    self.touch_session(&session_id, new_in_session.then_some(slot_id), now_ms, session_ttl_ms, owner_expire);
                 }
                 PmResponse::Attached {
                     attached_count: attached,
@@ -877,51 +1132,27 @@ impl PmStateData {
 
             PmCommand::ReleaseOwner {
                 owner_id,
-                now_ms,
-                force,
+                session_id,
             } => {
                 let Some(&slot) = self.owner_name_to_id.get(&owner_id) else {
                     return PmResponse::Released(0);
                 };
-                let should_release = match &self.owners[slot as usize] {
-                    Some(owner) => force || now_ms >= owner.lease_expire_ms,
-                    None => false,
-                };
-                if !should_release {
+                if !self.owners[slot as usize].as_ref().is_some_and(|o| o.session_id == session_id) {
                     return PmResponse::Released(0);
                 }
-                self.owner_name_to_id.remove(&owner_id);
-                totals.forget(&owner_id);
-                let Some(owner) = self.owners[slot as usize].take() else {
-                    return PmResponse::Released(0);
-                };
-                self.free_owner_slots.push(slot);
-                self.active_owners = self.active_owners.saturating_sub(1);
-
-                let mut released = 0u64;
-                for (gid, rs) in owner.owned.into_iter().enumerate() {
-                    if rs.is_empty() {
-                        continue;
-                    }
-                    released += rs.len();
-                    if let Some(grp) = self.groups.get_mut(gid) {
-                        for page in rs.pages() {
-                            // These stripes can be reserved again only from the free list.
-                            grp.current_term_reserved.subtract(page);
-                            grp.abandoned_ranges.subtract(page);
-                            grp.free_list.merge_from(page);
-                        }
-                    }
-                }
-                PmResponse::Released(released)
+                PmResponse::Released(self.remove_owner(slot, totals))
             }
 
-            PmCommand::RenewOwners { owner_ids, now_ms } => {
+            PmCommand::RenewOwners { items, now_ms } => {
                 // Only an owner that exists and still holds a live lease is
                 // extended, by the TTL it was last granted, in request order.
-                let mut renewed = Vec::with_capacity(owner_ids.len());
-                for owner_id in &owner_ids {
-                    let Some(owner) = self.owner_mut(owner_id) else {
+                let mut renewed = Vec::with_capacity(items.len());
+                for (owner_id, session_id, used_units) in items {
+                    let Some(owner) = self.owner_mut(&owner_id) else {
+                        renewed.push(false);
+                        continue;
+                    };
+                    let Some(eff_used) = owner.valid_usage(&session_id, used_units) else {
                         renewed.push(false);
                         continue;
                     };
@@ -930,11 +1161,72 @@ impl PmStateData {
                         continue;
                     }
                     let ttl_ms = owner.ttl_ms;
+                    owner.used_units = eff_used;
                     owner.renew(now_ms.saturating_add(ttl_ms), ttl_ms);
-                    totals.applied(owner_id, owner.total, owner.lease_expire_ms);
+                    let expire_ms = owner.lease_expire_ms;
+                    totals.applied(owner);
+                    self.touch_session(&session_id, None, now_ms, 0, expire_ms);
                     renewed.push(true);
                 }
                 PmResponse::Renewed(renewed)
+            }
+
+            PmCommand::SealOwners { items, now_ms } => PmResponse::Renewed(
+                items
+                    .into_iter()
+                    .map(|(owner_id, session_id, used_units)| {
+                        let Some(&slot) = self.owner_name_to_id.get(&owner_id) else { return false; };
+                        let o = self.owners[slot as usize].as_ref().unwrap();
+                        let Some(eff_used) = o.valid_usage(&session_id, used_units) else { return false; };
+                        if o.sealed {
+                            return eff_used == o.used_units;
+                        }
+                        if !o.can_write(now_ms) {
+                            return false;
+                        }
+                        self.seal_tail(slot as usize, eff_used, totals);
+                        self.touch_session(&session_id, None, now_ms, 0, 0);
+                        true
+                    })
+                    .collect(),
+            ),
+
+            PmCommand::RenewSessions { items, now_ms } => PmResponse::Renewed(
+                items
+                    .into_iter()
+                    .map(|(session_id, ttl_ms)| {
+                        let Some(s) = self.sessions.get_mut(&session_id) else { return false; };
+                        if now_ms >= s.expire_ms {
+                            return false;
+                        }
+                        s.renew(now_ms, ttl_ms);
+                        true
+                    })
+                    .collect(),
+            ),
+
+            PmCommand::ReleaseSession { session_id } => {
+                self.remove_session(&session_id, totals);
+                PmResponse::Empty
+            }
+
+            PmCommand::ExpireLeases { term, now_ms, leader_uptime_ms, owner_ids, session_ids } => {
+                if term == self.active_term {
+                    for owner_id in owner_ids {
+                        if let Some(&slot) = self.owner_name_to_id.get(&owner_id) {
+                            let o = self.owners[slot as usize].as_ref().unwrap();
+                            if o.past_grace(now_ms, leader_uptime_ms) {
+                                self.seal_tail(slot as usize, o.used_units, totals);
+                            }
+                        }
+                    }
+                    for session_id in session_ids {
+                        if self.sessions.get(&session_id).is_some_and(|s| self.session_past_grace(s, now_ms, leader_uptime_ms)) {
+                            self.remove_session(&session_id, totals);
+                        }
+                    }
+                }
+                PmResponse::Empty
             }
 
             PmCommand::ReclaimAbandoned { ranges } => {
@@ -1049,15 +1341,20 @@ impl SmSharedView {
     }
 
     /// Snapshot of owners whose `lease_expire_ms <= now_ms` and past leader election grace period.
-    pub fn expired_owners_past_grace(&self, now_ms: u64, leader_uptime_ms: u64) -> Vec<String> {
+    pub fn expired_leases_past_grace(&self, now_ms: u64, leader_uptime_ms: u64) -> (Vec<String>, Vec<String>) {
         let guard = self.state.read().unwrap();
-        guard
+        let owners = guard
             .owners
             .iter()
             .flatten()
-            .filter(|s| now_ms >= s.lease_expire_ms && leader_uptime_ms >= s.ttl_ms)
+            .filter(|s| s.past_grace(now_ms, leader_uptime_ms))
             .map(|s| s.name.clone())
-            .collect()
+            .collect();
+        let sessions = guard.sessions.iter()
+            .filter(|(_, s)| guard.session_past_grace(s, now_ms, leader_uptime_ms))
+            .map(|(id, _)| id.clone())
+            .collect();
+        (owners, sessions)
     }
 
     /// Copy a consistent view, then release the read lock before the expensive
@@ -1397,9 +1694,13 @@ mod tests {
             extra_ranges: vec![(9, 12)],
             gen_start: 11,
             ttl_ms: 5000,
+            ext_count: 2,
+            session_id: "session".into(),
+            session_ttl_ms: 3000,
+            used_units: 7,
             target_total: 17,
         };
-        assert_eq!(item.count(), 6);
+        assert_eq!(item.count(), 2);
         let entry = CompactCommitEntry {
             items: BatchItems::Many(vec![item.clone()]),
         };
@@ -1476,7 +1777,7 @@ mod tests {
         target: u64,
         now_ms: u64,
     ) -> Result<Option<Vec<LastAlloc>>, OwnerMismatch> {
-        classify_grows(now_ms, std::iter::once(("s", held, count, target)))
+        classify_grows(now_ms, std::iter::once(("s", held, count, target, "s", 0)))
     }
 
     #[test]
@@ -1492,7 +1793,7 @@ mod tests {
             })
         );
 
-        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000);
+        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000, 4);
         let mut held = OwnerState {
             total: 4,
             last: Some(first.clone()),
@@ -1531,24 +1832,24 @@ mod tests {
         let a = OwnerState {
             name: "a".into(),
             total: 2,
-            last: Some(LastAlloc::from_ranges(0, &[(0, 2)], 1)),
+            last: Some(LastAlloc::from_ranges(0, &[(0, 2)], 1, 2)),
             ..Default::default()
         };
         let b = OwnerState {
             name: "b".into(),
             total: 1,
-            last: Some(LastAlloc::from_ranges(1, &[(0, 1)], 2)),
+            last: Some(LastAlloc::from_ranges(1, &[(0, 1)], 2, 1)),
             ..Default::default()
         };
         let replay = vec![a.last.clone().unwrap(), b.last.clone().unwrap()];
-        let both = [("a", Some(&a), 2, 2), ("b", Some(&b), 1, 1)];
+        let both = [("a", Some(&a), 2, 2, "s", 0), ("b", Some(&b), 1, 1, "s", 0)];
         assert_eq!(classify_grows(0, both.into_iter()), Ok(Some(replay)));
-        let next = [("a", Some(&a), 3, 5), ("b", Some(&b), 1, 2)];
+        let next = [("a", Some(&a), 3, 5, "s", 0), ("b", Some(&b), 1, 2, "s", 0)];
         assert_eq!(classify_grows(0, next.into_iter()), Ok(None));
         // Half applied requests change nothing.
-        let replayed_then_new = [("a", Some(&a), 2, 2), ("b", Some(&b), 1, 2)];
+        let replayed_then_new = [("a", Some(&a), 2, 2, "s", 0), ("b", Some(&b), 1, 2, "s", 0)];
         assert!(classify_grows(0, replayed_then_new.into_iter()).is_err());
-        let new_then_replayed = [("a", Some(&a), 3, 5), ("b", Some(&b), 1, 1)];
+        let new_then_replayed = [("a", Some(&a), 3, 5, "s", 0), ("b", Some(&b), 1, 1, "s", 0)];
         assert!(classify_grows(0, new_then_replayed.into_iter()).is_err());
     }
 
@@ -1563,7 +1864,7 @@ mod tests {
     #[test]
     fn a_grant_is_held_until_its_commit_is_answered() {
         let totals = OwnerTotals::default();
-        let claim = |count, target| totals.claim("s", count, target, 1);
+        let claim = |count, target| totals.claim("s", count, target, 1, "session", 0);
         // An owner this node has not seen can only be grown from zero.
         assert_eq!(claim_kind(claim(3, 8)), "check state");
         let mut first = Claims::default();
@@ -1579,12 +1880,12 @@ mod tests {
         assert_eq!(claim_kind(claim(2, 9)), "check state");
 
         // Raft applies the first grow; the leader then answers its request.
-        totals.applied("s", 3, 2);
+        totals.applied(&OwnerState { name: "s".into(), session_id: "session".into(), total: 3, lease_expire_ms: 2, ..Default::default() });
         drop(first);
         assert_eq!(claim_kind(claim(3, 3)), "check state");
         // The second never committed. Once it is given up, only what Raft holds may be extended.
         drop(second);
-        assert_eq!(claim_kind(totals.claim("s", 2, 5, 2)), "check state");
+        assert_eq!(claim_kind(totals.claim("s", 2, 5, 2, "session", 0)), "check state");
         assert_eq!(claim_kind(claim(2, 5)), "granted");
 
         totals.forget("s");
@@ -1597,6 +1898,7 @@ mod tests {
         let shared = SmSharedView::new_for_shard(0, 1, 2);
         let totals = &shared.totals;
         let mut data = PmStateData::new_for_shard(0, 1, 2);
+        data.units_per_extent = 1;
 
         let reserve = |data: &mut PmStateData, term: u64, want: u64| match data.apply_command(
             PmCommand::ReserveRanges {
@@ -1620,6 +1922,10 @@ mod tests {
                     extra_ranges: Vec::new(),
                     gen_start: 1000 + target - count,
                     ttl_ms: 5000,
+                    ext_count: count as u32,
+                    session_id: "session".into(),
+                    session_ttl_ms: 0,
+                    used_units: 0,
                     target_total: target,
                 }),
             };
@@ -1653,10 +1959,10 @@ mod tests {
             (owner.total, owner.lease_expire_ms, owner.ttl_ms),
             (4, 6000, 5000)
         );
-        assert_eq!(claim_kind(totals.claim("owner-1", 1, 1, 1000)), "check state");
+        assert_eq!(claim_kind(totals.claim("owner-1", 1, 1, 1000, "session", 0)), "check state");
 
         // 3. The same grow is retried: the original extents come back and nothing is taken twice.
-        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000);
+        let first = LastAlloc::from_ranges(0, &[(0, 4)], 1000, 4);
         assert_eq!(
             grow(&mut data, 4, 4, 1100),
             Ok(Some(AllocReplay::One(first.clone())))
@@ -1692,8 +1998,7 @@ mod tests {
         let extents = [0, 1]
             .map(|idx| CompactExtent {
                 stripe_group_id: 0,
-                base_stripe_idx: idx,
-                valid_subblocks: 0,
+                unit_runs: vec![(idx, 1)],
                 generation: 1000 + idx,
                 rolling_hash: 0,
             })
@@ -1701,6 +2006,9 @@ mod tests {
         let attached = data.apply_command(
             PmCommand::AttachOwner {
                 owner_id: "owner-1".into(),
+                session_id: "session".into(),
+                session_ttl_ms: 0,
+                used_units: 0,
                 ttl_ms: 5000,
                 now_ms: 1400,
                 extents,
@@ -1729,8 +2037,7 @@ mod tests {
         let released = data.apply_command(
             PmCommand::ReleaseOwner {
                 owner_id: "owner-1".into(),
-                now_ms: 2000,
-                force: true,
+                session_id: "session".into(),
             },
             totals,
             None,
@@ -1739,7 +2046,7 @@ mod tests {
             panic!("expected Released(10), got {released:?}")
         };
         assert!(data.groups[0].abandoned_ranges.is_empty());
-        assert!(matches!(totals.claim("owner-1", 1, 1, 2000), Claim::Granted(_)));
+        assert!(matches!(totals.claim("owner-1", 1, 1, 2000, "session", 0), Claim::Granted(_)));
 
         // 8. The next reserve pops [0, 6) from free_list.
         let chunks = reserve(&mut data, 2, 6);
@@ -1753,6 +2060,7 @@ mod tests {
     fn owners_renew_replay_release_and_attach_in_isolation() {
         let totals = OwnerTotals::default();
         let mut data = PmStateData::new_for_shard(0, 1, 1);
+        data.units_per_extent = 1;
 
         let grow = |data: &mut PmStateData,
                     owner: &str,
@@ -1769,6 +2077,10 @@ mod tests {
                     extra_ranges: Vec::new(),
                     gen_start: 1000 + start,
                     ttl_ms: 5_000,
+                    ext_count: (end - start) as u32,
+                    session_id: "session".into(),
+                    session_ttl_ms: 0,
+                    used_units: 0,
                     target_total: target,
                 }),
             };
@@ -1793,7 +2105,7 @@ mod tests {
         let renew = |data: &mut PmStateData, owner_ids: &[&str], now_ms: u64| {
             match data.apply_command(
                 PmCommand::RenewOwners {
-                    owner_ids: owner_ids.iter().map(|id| (*id).to_owned()).collect(),
+                    items: owner_ids.iter().map(|id| ((*id).to_owned(), "session".into(), 0)).collect(),
                     now_ms,
                 },
                 &totals,
@@ -1808,8 +2120,7 @@ mod tests {
                 .iter()
                 .map(|&idx| CompactExtent {
                     stripe_group_id: 0,
-                    base_stripe_idx: idx,
-                    valid_subblocks: 0,
+                    unit_runs: vec![(idx, 1)],
                     generation: 1000 + idx,
                     rolling_hash: 0,
                 })
@@ -1817,6 +2128,9 @@ mod tests {
             match data.apply_command(
                 PmCommand::AttachOwner {
                     owner_id: owner.to_owned(),
+                    session_id: "session".into(),
+                    session_ttl_ms: 0,
+                    used_units: 0,
                     ttl_ms: 5_000,
                     now_ms,
                     extents,
@@ -1883,11 +2197,11 @@ mod tests {
 
         // At the original expiry only the renewed Owner can draw a reservation.
         let mut claims = Claims::default();
-        let Claim::Granted(renewed) = totals.claim("D1", 4, 8, 6_000) else {
+        let Claim::Granted(renewed) = totals.claim("D1", 4, 8, 6_000, "session", 0) else {
             panic!("renewed owner cannot grow");
         };
         claims.push(renewed);
-        assert!(matches!(totals.claim("D0", 4, 8, 6_000), Claim::CheckState));
+        assert!(matches!(totals.claim("D0", 4, 8, 6_000, "session", 0), Claim::CheckState));
         drop(claims);
 
         // An expired owner replays nothing, grows nothing, and keeps its TTL.
@@ -1901,7 +2215,8 @@ mod tests {
             Ok(Some(AllocReplay::One(LastAlloc::from_ranges(
                 0,
                 &[(0, 4)],
-                1000
+                1000,
+                4
             ))))
         );
         assert_eq!(state(&data, "P0"), (4, 11_000, 5_000, 4));
@@ -1924,8 +2239,7 @@ mod tests {
         let PmResponse::Released(4) = data.apply_command(
             PmCommand::ReleaseOwner {
                 owner_id: "P0".into(),
-                now_ms: 7_000,
-                force: true,
+                session_id: "session".into(),
             },
             &totals,
             None,
@@ -1966,12 +2280,14 @@ mod tests {
         assert!(matches!(
             apply(PmCommand::AttachOwner {
                 owner_id: "owner".into(),
+                session_id: "session".into(),
+                session_ttl_ms: 0,
+                used_units: 0,
                 ttl_ms: 5_000,
                 now_ms: 1,
                 extents: vec![CompactExtent {
                     stripe_group_id: 0,
-                    base_stripe_idx: 0,
-                    valid_subblocks: 0,
+                    unit_runs: vec![(0, 1)],
                     generation: 1000,
                     rolling_hash: 0,
                 }],
@@ -1984,8 +2300,7 @@ mod tests {
         assert!(matches!(
             apply(PmCommand::ReleaseOwner {
                 owner_id: "owner".into(),
-                now_ms: 2,
-                force: true,
+                session_id: "session".into(),
             }),
             PmResponse::Released(1)
         ));
@@ -1998,5 +2313,67 @@ mod tests {
             panic!("expected Reserved");
         };
         assert_eq!(after[0].free_ranges, [(1, 8)]);
+    }
+
+    #[test]
+    fn seal_recycles_logical_tail_and_session_expiry_caps_failover_grace() {
+        let totals = OwnerTotals::default();
+        let mut data = PmStateData::new_for_shard(0, 1, 1);
+        data.units_per_extent = 4;
+        let apply = |data: &mut PmStateData, cmd| data.apply_command(cmd, &totals, None);
+        apply(&mut data, PmCommand::ReserveRanges { term: 1, requests: vec![(0, 20)] });
+        let grow = |owner_idx, range_start, range_end, extra_ranges, ext_count, target, used| CompactCommitEntry {
+            items: BatchItems::One(CompactBatchItem {
+                owner_idx, group_id: 0, range_start, range_end, extra_ranges,
+                gen_start: 1000 + range_start, ttl_ms: 10, ext_count,
+                session_id: "chat".into(), session_ttl_ms: 0, used_units: used, target_total: target,
+            }),
+        };
+        let commit = PmCommand::CommitAllocs {
+            owner_table: Arc::new(vec!["a".into(), "b".into()]),
+            entries: Arc::new(vec![grow(0, 8, 11, vec![(0, 5)], 2, 2, 0), grow(1, 12, 16, vec![], 1, 1, 0)]),
+            now_ms: 100,
+        };
+        assert!(matches!(apply(&mut data, commit), PmResponse::Committed { overrides } if overrides.is_empty()));
+
+        // Advancing used_units to 4, then passing used_units = 0 on renew/grow keeps 4.
+        assert!(matches!(apply(&mut data, PmCommand::RenewOwners { items: vec![("a".into(), "chat".into(), 4)], now_ms: 102 }), PmResponse::Renewed(f) if f == [true]));
+        assert!(matches!(apply(&mut data, PmCommand::RenewOwners { items: vec![("a".into(), "chat".into(), 0)], now_ms: 103 }), PmResponse::Renewed(f) if f == [true]));
+        assert!(matches!(totals.claim("a", 1, 3, 104, "chat", 0), Claim::Granted(_)));
+        totals.applied(data.owner("a").unwrap());
+        let grow_keep = PmCommand::CommitAllocs {
+            owner_table: Arc::new(vec!["a".into()]),
+            entries: Arc::new(vec![grow(0, 16, 20, vec![], 1, 3, 0)]),
+            now_ms: 104,
+        };
+        assert!(matches!(apply(&mut data, grow_keep), PmResponse::Committed { overrides } if overrides.is_empty()));
+        assert_eq!(data.owner("a").unwrap().used_units, 4);
+        for (session, used) in [("wrong", 4), ("chat", 3), ("chat", 13)] {
+            assert!(classify_grows(105, [("a", data.owner("a"), 1, 4, session, used)].into_iter()).is_err());
+        }
+
+        // Sealing "a" at 5 retains logical prefix [8..11) + [0..2) and recycles [2..5) + [16..20).
+        for (used, expected) in [(5, true), (5, true), (0, true), (6, false)] {
+            let cmd = PmCommand::SealOwners { items: vec![("a".into(), "chat".into(), used)], now_ms: 105 };
+            assert!(matches!(apply(&mut data, cmd), PmResponse::Renewed(f) if f == [expected]));
+        }
+        assert!(data.owner("a").unwrap().owned[0].iter().eq([(0, 2), (8, 11)]));
+        assert_eq!(data.groups[0].free_list.to_vec(), [(2, 5), (16, 20)]);
+
+        // Failover to term 2: write-lease expiry seals "b", and 1-hour session caps failover grace at 30s.
+        apply(&mut data, PmCommand::ReserveRanges { term: 2, requests: vec![] });
+        let expire = |now_ms, leader_uptime_ms| PmCommand::ExpireLeases {
+            term: 2, now_ms, leader_uptime_ms, owner_ids: vec!["b".into()], session_ids: vec!["chat".into()],
+        };
+        apply(&mut data, expire(111, 9));
+        assert!(!data.owner("b").unwrap().sealed);
+        apply(&mut data, expire(111, 10));
+        assert!(data.owner("b").unwrap().sealed);
+        let expired_at = 105 + DEFAULT_SESSION_TTL_MS;
+        apply(&mut data, expire(expired_at, SESSION_FAILOVER_GRACE_MS - 1));
+        assert!(data.sessions.contains_key("chat"));
+        apply(&mut data, expire(expired_at, SESSION_FAILOVER_GRACE_MS));
+        assert!(!data.sessions.contains_key("chat") && data.owner("a").is_none() && data.owner("b").is_none());
+        assert_eq!(data.groups[0].free_list.to_vec(), [(0, 5), (8, 11), (12, 20)]);
     }
 }

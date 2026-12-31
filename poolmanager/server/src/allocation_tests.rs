@@ -1,6 +1,9 @@
 use super::*;
 use crate::alloc::ReservedGroupChunk;
 
+/// Units per Extent of every request built here.
+const UNITS: u32 = 4;
+
 fn chunk(group_id: u32, hi_start: u64, hi_end: u64) -> ReservedGroupChunk {
     ReservedGroupChunk {
         group_id,
@@ -18,6 +21,9 @@ fn item(owner: &str, group: u32, count: u32, target: u64) -> ExtentAllocItem {
         count,
         ttl_sec: 30,
         target_total: target,
+        session_id: format!("sess-{owner}"),
+        used_units: 0,
+        session_ttl_sec: 0,
     }
 }
 
@@ -37,9 +43,24 @@ fn request(items: Vec<ExtentAllocItem>) -> AllocBatch {
         1,
         OpCode::OpBatchAllocExtents as u16,
         BatchAllocExtentsReq { req_id: 1, items },
+        UNITS,
         #[cfg(feature = "otel")]
         Instant::now(),
     )
+}
+
+/// The Unit runs of one result's extents, in logical order.
+fn runs(result: &ExtentAllocResult) -> Vec<Vec<(u64, u32)>> {
+    result
+        .extents
+        .iter()
+        .map(|e| {
+            e.unit_runs
+                .iter()
+                .map(|r| (r.base_stripe_idx, r.unit_count))
+                .collect()
+        })
+        .collect()
 }
 
 /// What the leader concluded: every target granted, one maybe applied, or a repeat.
@@ -55,65 +76,88 @@ fn verdict(result: Result<bool, BatchCommitError>) -> &'static str {
 fn resume_at_first_unallocated_item_after_refill() {
     let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 64)], 0);
     let pool = &state.groups[0];
-    let mut batch = batch(&[(0, 32), (0, 33)]);
+    let mut batch = batch(&[(0, 5), (0, 12)]);
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), Some(0));
-    assert_eq!(pool.available(), 32);
+    assert_eq!(pool.available(), 44);
     pool.install_chunk(&chunk(0, 64, 128));
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
-    // A subsequent queue wait must not consume any more stripes.
+    // A subsequent queue wait must not consume any more units.
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
-    assert_eq!(batch.total, 65);
-    assert_eq!(pool.available(), 63);
+    assert_eq!(batch.total, 17);
+    assert_eq!(pool.available(), 60);
     assert_eq!(batch.pending.len(), 2);
     assert_eq!(batch.results.len(), 2);
-    for (i, (start, end)) in [(0, 32), (32, 65)].into_iter().enumerate() {
+    // The pool advances by Units, so the second grow starts where the first ended.
+    for (i, (start, end, gen)) in [(0, 20, 1000), (20, 68, 1020)].into_iter().enumerate() {
         let p = &batch.pending[i];
         assert_eq!(
-            (p.range_start, p.range_end, p.gen_start),
-            (start, end, 1000 + start)
+            (p.range_start, p.range_end, p.gen_start, p.ext_count),
+            (start, end, gen, if i == 0 { 5 } else { 12 })
         );
         let result = &batch.results[i];
         assert_eq!(result.owner_id, format!("s{i}"));
-        assert!(result
-            .extents
-            .iter()
-            .map(|e| e.base_stripe_idx)
-            .eq(start..end));
+        assert_eq!(result.session_id, format!("sess-s{i}"));
+        assert_eq!(result.extents.len(), if i == 0 { 5 } else { 12 });
+        assert!(runs(result).into_iter().flatten()
+            .eq((start..end).step_by(UNITS as usize).map(|idx| (idx, UNITS))));
     }
 }
 
 #[test]
 fn waiting_for_another_group_keeps_the_first_reservation() {
-    let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 4), chunk(1, 0, 0)], 0);
+    let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 8), chunk(1, 0, 0)], 0);
     let mut batch = batch(&[(0, 1), (1, 1)]);
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), Some(1));
     // A different request can advance the first group's cursor in the meantime.
     assert_eq!(
         state.groups[0].try_alloc(1).unwrap().0.as_slice(),
-        &[(1, 2)]
+        &[(4, 5)]
     );
     state.groups[1].install_chunk(&chunk(1, 0, 4));
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
-    assert_eq!(state.groups[0].available(), 2);
-    assert_eq!(state.groups[1].available(), 3);
+    assert_eq!(state.groups[0].available(), 3);
+    assert_eq!(state.groups[1].available(), 0);
     assert_eq!(batch.pending[0].range_start, 0);
     assert_eq!(batch.pending[1].group_id, 1);
 }
 
 /// A batch that has drawn from one group and then finds the next one empty keeps
-/// what it drew while it waits: group 0 has four stripes, group 1 none, and a
-/// request for one stripe from each leaves group 0 with three, not two.
+/// what it drew while it waits: group 0 has eight units, group 1 none, and a
+/// request for one extent from each leaves group 0 with four, not zero.
 #[test]
-fn a_request_waiting_for_an_empty_group_keeps_the_stripe_it_drew() {
-    let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 4), chunk(1, 0, 0)], 0);
+fn a_request_waiting_for_an_empty_group_keeps_the_units_it_drew() {
+    let state = TermAllocState::from_chunks(1, &[chunk(0, 0, 8), chunk(1, 0, 0)], 0);
     let mut batch = batch(&[(0, 1), (1, 1)]);
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), Some(1));
     state.groups[1].install_chunk(&chunk(1, 0, 4));
     assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
-    assert_eq!(batch.results[0].extents[0].base_stripe_idx, 0);
-    assert_eq!(batch.results[1].extents[0].base_stripe_idx, 0);
-    assert_eq!(state.groups[0].available(), 3);
-    assert_eq!(state.groups[1].available(), 3);
+    assert_eq!(runs(&batch.results[0]), [vec![(0, UNITS)]]);
+    assert_eq!(runs(&batch.results[1]), [vec![(0, UNITS)]]);
+    assert_eq!(state.groups[0].available(), 4);
+    assert_eq!(state.groups[1].available(), 0);
+}
+
+/// An Extent whose Units straddle a recycled range and the fresh tail keeps one run
+/// per source range, and no Unit is dropped or repeated by the split.
+#[test]
+fn an_extent_that_straddles_two_ranges_keeps_one_run_per_range() {
+    let mut fragmented = chunk(0, 100, 105);
+    fragmented.free_ranges = vec![(2, 5)];
+    let state = TermAllocState::from_chunks(1, &[fragmented], 0);
+    let mut batch = request(vec![item("a", 0, 2, 2)]);
+    assert_eq!(batch.fill(&state, 0, 1, |_| {}), None);
+    // Units 2..5 then 100..105, cut into two Extents of four Units each.
+    assert_eq!(
+        runs(&batch.results[0]),
+        [vec![(2, 3), (100, 1)], vec![(101, 4)]]
+    );
+    assert!(batch.results[0]
+        .extents
+        .iter()
+        .map(|e| e.generation)
+        .eq([1100, 1101]));
+    assert_eq!(batch.pending[0].ext_count, 2);
+    assert_eq!(state.groups[0].available(), 0);
 }
 
 #[test]
@@ -134,6 +178,13 @@ fn items_the_target_rule_cannot_express_are_refused() {
     assert_eq!(
         invalid_items(&[item("a", 0, 1, 1), item("a", 0, 1, 2)]),
         Some("items must name distinct owners")
+    );
+    // The session is the routing key and the retention lease holder: it cannot be empty.
+    let mut anonymous = item("a", 0, 1, 1);
+    anonymous.session_id.clear();
+    assert_eq!(
+        invalid_items(&[anonymous]),
+        Some("session_id must not be empty")
     );
 }
 

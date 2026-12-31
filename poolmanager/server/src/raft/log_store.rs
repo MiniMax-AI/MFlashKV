@@ -16,7 +16,7 @@ use twox_hash::XxHash3_64;
 
 use crate::raft::TypeConfig;
 
-const REC_APPEND: u8 = 0xA1;
+const REC_APPEND: u8 = 0xA5; // Session/Unit command encoding.
 const REC_TRUNCATE: u8 = 0xA2;
 const REC_PURGE: u8 = 0xA3;
 const REC_COMMITTED: u8 = 0xA4;
@@ -322,6 +322,8 @@ impl PmLogStore {
                 let payload = &raw[offset + REC_HDR_LEN..end];
 
                 match magic {
+                    0xA1 => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                        "pre-session PM WAL format; use a new empty data directory")),
                     REC_APPEND => {
                         let Ok(entries) = bincode::deserialize::<Vec<Entry<TypeConfig>>>(payload)
                         else {

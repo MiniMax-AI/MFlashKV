@@ -23,7 +23,9 @@ typedef enum PmStatus {
 } PmStatus;
 
 /*
- * 32-byte naturally aligned POD descriptor.
+ * 32-byte naturally aligned POD descriptor: one physically contiguous run of Units of an
+ * Extent, in the Extent's logical order. `valid_subblocks` is the Unit count of this run, so a
+ * fragmented Extent covers several consecutive descriptors.
  * Can be written directly into pinned host memory and copied via cudaMemcpyAsync to GPU HBM.
  */
 typedef struct __attribute__((aligned(8))) PmExtentDesc {
@@ -46,6 +48,11 @@ static_assert(sizeof(PmExtentDesc) == 32, "PmExtentDesc must be 32 bytes");
  * An owner has one writer with at most one unconfirmed request, and every retry resends
  * the same `count` and `target_total`: the server then returns the extents of that grow
  * instead of allocating again. After a timeout the caller may repeat the item unchanged.
+ *
+ * `session_id` is the routing key: every owner of one session lands on the same Raft shard.
+ * `used_units` is the owner's monotonic confirmed used-Unit watermark (0 until it consumes
+ * Units). `session_ttl_sec` == 0 keeps the recorded session TTL, or the server default for a
+ * new session.
  */
 typedef struct PmAllocItem {
     const char* owner_id;
@@ -53,7 +60,30 @@ typedef struct PmAllocItem {
     uint32_t preferred_group_id;
     uint64_t ttl_sec;
     uint64_t target_total;
+    const char* session_id;
+    uint64_t used_units;
+    uint64_t session_ttl_sec;
 } PmAllocItem;
+
+/* One item of `pm_client_batch_renew_owners`: renew the write lease of `owner_id`. */
+typedef struct PmOwnerRenewItem {
+    const char* owner_id;
+    const char* session_id;
+    uint64_t used_units;
+} PmOwnerRenewItem;
+
+/* One item of `pm_client_batch_seal_owners`: end the write lease of `owner_id`. */
+typedef struct PmOwnerSealItem {
+    const char* owner_id;
+    const char* session_id;
+    uint64_t used_units;
+} PmOwnerSealItem;
+
+/* One item of `pm_client_batch_renew_sessions`: renew the retention of `session_id`. */
+typedef struct PmSessionRenewItem {
+    const char* session_id;
+    uint64_t session_ttl_sec;
+} PmSessionRenewItem;
 
 /*
  * Server Push callback (invoked on Rust background I/O thread when frame wire_id == 0 arrives).
@@ -131,9 +161,16 @@ int32_t pm_client_quorum_ping(
  * Synchronous batch extent allocation interface:
  * Allocates extents for `num_items` items in a single RPC. See PmAllocItem for the
  * per-owner contract that makes a retry return the same extents.
- * Results are flattened in exact `items[0..num_items)` order into caller's `out_buf`
- * (`out_cap` must be >= sum of `items[i].count`), achieving zero cross-FFI malloc
- * and allowing one single `cudaMemcpyAsync` to upload the whole batch to GPU HBM.
+ * Results are flattened in exact `items[0..num_items)` order into caller's `out_buf`,
+ * one descriptor per Unit run, achieving zero cross-FFI malloc and allowing one single
+ * `cudaMemcpyAsync` to upload the whole batch to GPU HBM.
+ *
+ * `out_cap` must cover the total run count of the reply, which can exceed the requested
+ * sum of `items[i].count` when the server answers with fragmented Extents; size the buffer
+ * for the worst case and treat `PM_ERR_BUF_TOO_SMALL` as a capacity problem, not a failure
+ * of the grow: the reply is checked against `out_cap` before the first write, so `out_buf`
+ * is left untouched, but the allocation may already be committed on the server. Repeating
+ * the same items with a larger buffer replays that grow instead of allocating again.
  */
 int32_t pm_client_batch_alloc_extents(
     PmClientHandle* handle,
@@ -163,43 +200,93 @@ int32_t pm_client_batch_alloc_extents_async(
 );
 
 /*
- * Renew the leases of `num_owners` owners in one call.
- * A live, unexpired owner is renewed with the TTL recorded for it; an unknown or expired
- * owner yields 0 and is never recreated. `out_renewed[i]` answers `owner_ids[i]` in the exact
- * input order: 1 = renewed, 0 = not renewed. The request is grouped by owner shard and fanned
- * out when necessary, so there is no cross-shard atomicity: on any non-`PM_OK` return
- * `out_renewed` must not be read. `num_owners == 0` renews nothing and returns `PM_OK`
- * without an RPC.
+ * Renew the write leases of `num_items` owners in one call, advancing each owner's confirmed
+ * used-Unit watermark. A live, unsealed owner is renewed with the TTL recorded for it; an
+ * unknown, expired, or sealed owner yields 0 and is never recreated. `out_renewed[i]` answers
+ * `items[i]` in the exact input order: 1 = renewed, 0 = not renewed. The request is grouped by
+ * session shard and fanned out when necessary, so there is no cross-shard atomicity: on any
+ * non-`PM_OK` return `out_renewed` must not be read. `num_items == 0` renews nothing and
+ * returns `PM_OK` without an RPC.
  */
 int32_t pm_client_batch_renew_owners(
     PmClientHandle* handle,
     uint64_t req_id,
-    const char* const* owner_ids,
-    uint32_t num_owners,
+    const PmOwnerRenewItem* items,
+    uint32_t num_items,
+    uint32_t timeout_ms,
+    uint8_t* out_renewed
+);
+
+/*
+ * Seal `num_items` owners in one call: end their write leases and reclaim every complete Unit
+ * from their confirmed used-Unit watermark onward. `out_sealed[i]` answers `items[i]` in the
+ * exact input order: 1 = sealed, 0 = not sealed. Sealing is idempotent: an owner already
+ * sealed at the same watermark, including one the leader sealed on lease expiry, yields 1; an
+ * unknown owner, an expired one not yet sealed, or a different watermark yields 0. Same
+ * grouping / fan-out and `num_items == 0` contract as `pm_client_batch_renew_owners`.
+ */
+int32_t pm_client_batch_seal_owners(
+    PmClientHandle* handle,
+    uint64_t req_id,
+    const PmOwnerSealItem* items,
+    uint32_t num_items,
+    uint32_t timeout_ms,
+    uint8_t* out_sealed
+);
+
+/*
+ * Renew the retention of `num_items` sessions in one call, without renewing the write lease of
+ * any owner under them. An unknown or expired session yields 0 and is never recreated.
+ * `out_renewed[i]` answers `items[i]` in the exact input order: 1 = renewed, 0 = not renewed.
+ * Same grouping / fan-out and `num_items == 0` contract as `pm_client_batch_renew_owners`.
+ */
+int32_t pm_client_batch_renew_sessions(
+    PmClientHandle* handle,
+    uint64_t req_id,
+    const PmSessionRenewItem* items,
+    uint32_t num_items,
     uint32_t timeout_ms,
     uint8_t* out_renewed
 );
 
 /*
  * Explicitly release an owner and recycle all extents it holds back to the pool.
+ * `session_id` is the routing key of the owner.
  */
 int32_t pm_client_release_owner(
     PmClientHandle* handle,
     uint64_t req_id,
     const char* owner_id,
+    const char* session_id,
     uint32_t timeout_ms,
     uint64_t* out_released_extents
 );
 
 /*
- * Reattach extents to an owner on its Raft leader. Extents held by another owner
- * or available for allocation from the active leader's reservation are rejected.
+ * Delete a session and every owner under it on its Raft leader.
+ */
+int32_t pm_client_release_session(
+    PmClientHandle* handle,
+    uint64_t req_id,
+    const char* session_id,
+    uint32_t timeout_ms
+);
+
+/*
+ * Reattach extents to an owner on its Raft leader, opening a new write lease under `session_id`
+ * and setting the confirmed used-Unit watermark of the attached extents. Extents held by
+ * another owner or available for allocation from the active leader's reservation are rejected.
+ * Consecutive descriptors sharing `stripe_group_id` and `generation` are the ordered Unit runs
+ * of one Extent; `out_attached_count` counts the Extents the server accepted.
  */
 int32_t pm_client_attach_owner(
     PmClientHandle* handle,
     uint64_t req_id,
     const char* owner_id,
+    const char* session_id,
     uint64_t ttl_sec,
+    uint64_t used_units,
+    uint64_t session_ttl_sec,
     const PmExtentDesc* extents,
     uint32_t num_extents,
     uint32_t timeout_ms,

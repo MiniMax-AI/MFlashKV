@@ -267,6 +267,18 @@ impl OwnedRanges {
         self.insert_earlier(start, end);
     }
 
+    pub fn remove_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let first = self.pages.partition_point(|p| p.intervals.last().unwrap().1 <= start);
+        let after = self.pages.partition_point(|p| p.intervals[0].0 < end);
+        for page in &mut self.pages[first..after] {
+            Arc::make_mut(page).remove_range(start, end);
+        }
+        self.pages.retain(|p| !p.is_empty());
+    }
+
     // An attach or recycled allocation can touch older pages. Merge all
     // intervals it bridges, including adjacency at either page boundary.
     fn insert_earlier(&mut self, start: u64, end: u64) {
