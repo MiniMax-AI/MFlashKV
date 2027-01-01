@@ -16,7 +16,7 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 | Initiator | Data path | Public API |
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | CUDA kernels drive local NVMe queues directly or use DOCA GPUNetIO for RoCEv2 or InfiniBand. | [io.hpp](include/mflashkv/io.hpp) |
-| [AMD HIP](#hip) | HIP kernels drive RoCEv2 RC queue pairs through [ROCm XIO](https://github.com/ROCm/rocm-xio). | [io.hpp](include/mflashkv/io.hpp) |
+| [AMD HIP](#hip) | HIP kernels drive local NVMe queues directly or use [ROCm XIO](https://github.com/ROCm/rocm-xio) for RoCEv2. | [io.hpp](include/mflashkv/io.hpp) |
 | [Moore Threads MUSA](#musa) | A GPU kernel drives an mlx5 RoCEv2 RC queue pair directly. | [io.hpp](include/mflashkv/io.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [ascend.hpp](include/mflashkv/ascend.hpp) |
 
@@ -50,11 +50,13 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | [CUDA PureLRU](#cuda-purelru) | C++17, CUDA Toolkit 12.2 or later, Hopper or newer GPU | `make -j lru-cuda` |
 | CUDA local | Linux x86-64, Ampere or newer GPU, C++17, CUDA Toolkit 12.2 or later, GPU access to the SSD doorbell | `make -j cuda-local DEPTH=256` |
 | CUDA with RoCE or InfiniBand | Linux x86-64, Ampere or newer GPU, RoCEv2 or InfiniBand NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit 12.2 or later, DOCA 3.4 or later, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
-| HIP initiator | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
+| HIP local | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, GPU access to the SSD doorbell | `make -j hip-local DEPTH=256` |
+| HIP with RoCE | Linux x86-64, AMD GPU with ROCm and `hipcc`, C++17, a built [ROCm/rocm-xio](https://github.com/ROCm/rocm-xio) tree with the RDMA provider for the local RoCEv2 NIC, and DMA-BUF export of GPU memory for NIC registration | `make -j hip XIO=$ROCM_XIO DEPTH=256` |
 | MUSA initiator | Linux x86-64, MTT S5000 (`mp_31`), MUSA Toolkit with `mcc`, C++17, mlx5 RoCEv2, libibverbs and libmlx5 development files, GPU memory registration (peer memory or DMA-BUF), and GPU mapping of the mlx5 doorbell | `make -j musa DEPTH=256` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
+| HIP HBM target | Verbs or local target requirements plus ROCm, `hipcc` and the HSA runtime | `make target-hbm-hip` |
 
 For a GPU application, include `<mflashkv/io.hpp>` and link one GPU transport library. The Makefiles select the backend for the library and examples. External callers must use the [same backend and queue depth](API_IOLINK.md#gpu-transport) and rebuild against the new header.
 
@@ -119,7 +121,7 @@ The [read](examples/cuda/read.cc) and [write](examples/cuda/write.cc) examples r
 
 #### Local SSD
 
-The default target (`TRANSPORT=verbs`) serves local CUDA links and RDMA links on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RDMA options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
+The default target (`TRANSPORT=verbs`) serves local CUDA or HIP links and RDMA links on separate QIDs of the same SSD. For example, load it with `queue_count=2` and the RDMA options above, open QID 1 with `mflashkv::open_local_link`, and export QID 2 with `target/target_ctl prepare 0 2 "$RUN_DIRECTORY/target.bin"`. For local access alone, omit the HCA and GID parameters. The commands below also build without RDMA dependencies.
 
 On the GPU host, use the same exclusive SSD setup described above. The target chooses the staging memory. The GPU writes the NVMe SQ and rings the SSD doorbell. For reads, `finish` uses 16 warps to copy staging slots to the requested addresses. Each warp loads a 4 KiB page into shared memory using `cp.async` on Ampere and Ada or TMA on Hopper and newer GPUs.
 
@@ -156,9 +158,33 @@ Close all links before STOP. It restores Linux polling. Controller reset and rec
 
 ### HIP
 
+#### Local NVMe
+
+HIP Local supports Exclusive mode with DRAM or HBM staging. Follow the [Exclusive setup](#examples) on the GPU host. The local-only build needs neither rocm-xio nor an RDMA NIC.
+
+```sh
+ARCH=gfx950  # select the architecture of your GPU
+make -j hip-local ARCH="$ARCH" DEPTH=256
+make target TRANSPORT=local
+sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
+sudo "build/hip-local/$ARCH/d256/read" --local "$GPU" 0 1 "$BLOCK" output.bin
+```
+
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` with a 4096-byte input file. With DRAM staging, closing a link makes its QID reusable once the queue resets successfully.
+
+For HBM staging, build with `make target-hbm-hip TRANSPORT=local` and load the module with `hbm=1`. Start the fine-grained HBM owner in a separate terminal and wait for `HBM READY`.
+
+```sh
+sudo env HSA_FORCE_FINE_GRAIN_PCIE=1 target/target_hbm_hip "$GPU" 0 1
+```
+
+Use the same GPU for the owner and the local link. Close the link before [stopping the target](#restore-an-exclusive-ssd). Reinitialize the target before reusing an HBM QID. See [HIP memory requirements](API_IOLINK.md#hip).
+
+#### RoCE
+
 The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use the same remote verbs target as CUDA. The SSD host requires an `mlx5` NIC. On the initiator, the [HIP backend](https://github.com/MiniMax-AI/MFlashKV/pull/8) was tested with `mlx5` on hardware and `ionic` in emulation.
 
-1. On the initiator, build rocm-xio with the provider for the local NIC. For `mlx5`, use [`7c40284`](https://github.com/ROCm/rocm-xio/pull/243) or later. Set `ROCM_XIO` to the root of the built tree. `XIO` defaults to `~/rocm-xio` and the provider defines are read from its `build/CMakeCache.txt`. `ARCH` defaults to `native` and takes a space-separated list of GPU architectures. The defaults and `DEPTH=256` put `libmflashkv_hip.a`, `read` and `write` in `build/hip/native/d256/`.
+1. On the initiator, build rocm-xio with the provider for the local NIC. We recommend [`0a7c944`](https://github.com/ROCm/rocm-xio/commit/0a7c94415e6a3f0b6097eda15008c25eb831a473) or later. This revision includes the `mlx5` fix and fetches NVMe headers from Linux v6.11 by default. Set `ROCM_XIO` to the root of the built tree. `XIO` defaults to `~/rocm-xio` and the provider defines are read from its `build/CMakeCache.txt`. `ARCH` defaults to `native` and takes a space-separated list of GPU architectures. The defaults and `DEPTH=256` put `libmflashkv_hip.a`, `read` and `write` in `build/hip/native/d256/`.
 
    ```sh
    make -j hip XIO="$ROCM_XIO" DEPTH=256

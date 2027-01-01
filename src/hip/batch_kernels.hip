@@ -1,9 +1,29 @@
 #include "link.hpp"
+#include "local.hpp"
+#ifndef MFLASHKV_HIP_LOCAL_ONLY
 #include "batch.hpp"
+#endif
 #include <hip/hip_runtime.h>
 
 namespace mflashkv {
 namespace {
+__device__ bool submit(DeviceLink* q, const detail::Lanes& lanes, Operation op, const IoRequest* items,
+                       uint32_t n, IoStatus* results) {
+#ifndef MFLASHKV_HIP_LOCAL_ONLY
+    if (q->remote.connection)
+        return detail::submit_wave(q, lanes, op, items, n, results);
+#endif
+    return detail::submit_local(q, lanes, op, items, n, results);
+}
+__device__ detail::WaveResult complete(DeviceLink* q, const detail::Lanes& lanes, const SubmitState& wave,
+                                       const IoRequest* items, IoStatus* results, uint32_t* seen) {
+#ifndef MFLASHKV_HIP_LOCAL_ONLY
+    if (q->remote.connection)
+        return detail::finish_wave(q, lanes, wave, items, results, seen);
+#endif
+    return detail::finish_local(q, lanes, wave, items, results, seen);
+}
+
 __global__ void issue(const IoBatch* batches, Operation op) {
     __shared__ detail::Scratch scratch;
     const auto b = batches[blockIdx.x];
@@ -16,15 +36,14 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         q->state.submit.count = 0;
     detail::sync();
     uint32_t issued = 0;
-    if (wave && count <= b.requests.capacity &&
-        detail::submit_wave(q, lanes, op, b.requests.items, wave, b.results))
+    if (wave && count <= b.requests.capacity && submit(q, lanes, op, b.requests.items, wave, b.results))
         issued = wave;
     const auto code = q->state.fault ? IoCode::TransportError : IoCode::NotCompleted;
     for (size_t i = size_t(issued) + lanes.rank; i < limit; i += lanes.size)
         b.results[i] = {code, 0, 0, 0};
 }
 
-__global__ void finish(const IoBatch* batches) {
+__global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* batches) {
     __shared__ uint32_t seen[(kQueueDepth + 31) / 32];
     __shared__ detail::Scratch scratch;
     const auto b = batches[blockIdx.x];
@@ -37,7 +56,7 @@ __global__ void finish(const IoBatch* batches) {
     uint32_t first = 0;
     for (;;) {
         auto* results = b.results + first;
-        const auto status = detail::finish_wave(q, lanes, wave, b.requests.items + first, results, seen);
+        const auto status = complete(q, lanes, wave, b.requests.items + first, results, seen);
         if (status == detail::WaveResult::TransportError) {
             if (!lanes.rank) {
                 q->state.fault = 1;
@@ -51,7 +70,7 @@ __global__ void finish(const IoBatch* batches) {
         if (status != detail::WaveResult::Success || first == total)
             break;
         const uint32_t next = nvme::wave_size(total - first, q->remote.nvme.depth);
-        if (!detail::submit_wave(q, lanes, wave.op, b.requests.items + first, next, b.results + first))
+        if (!submit(q, lanes, wave.op, b.requests.items + first, next, b.results + first))
             break;
         wave = q->state.submit;
     }
@@ -83,7 +102,7 @@ int finish_batches(const IoBatch* batches, uint32_t n, Stream stream, ReadPolicy
         return 0;
     if (!batches || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
         return -EINVAL;
-    finish<<<n, detail::kLanes, 0, stream>>>(batches);
+    finish<<<n, detail::kFinishThreads, 0, stream>>>(batches);
     return launch_status(hipGetLastError());
 }
 } // namespace mflashkv

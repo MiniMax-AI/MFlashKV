@@ -42,7 +42,7 @@ Use one GPU backend per application. Compile every translation unit that include
 | Build | Compiler flag | Library |
 |---|---|---|
 | `make cuda` or `make cuda-local` | `-DMFLASHKV_BACKEND_CUDA` | `libmflashkv_cuda.a` |
-| `make hip` | `-DMFLASHKV_BACKEND_HIP` | `libmflashkv_hip.a` |
+| `make hip` or `make hip-local` | `-DMFLASHKV_BACKEND_HIP` | `libmflashkv_hip.a` |
 | `make musa` | `-DMFLASHKV_BACKEND_MUSA` | `libmflashkv_musa.a` |
 
 When upgrading, rebuild the application and library together. Replace backend-specific transport includes with `<mflashkv/io.hpp>` and use `mflashkv::` for GPU calls and types. Set option fields by name because the layout has changed. Standalone CUDA PureLRU uses `<mflashkv/lru.hpp>` and the same namespace.
@@ -122,15 +122,24 @@ A faulted Shared link returns `-EIO` on close. Retrying cannot return the queue 
 
 ## HIP
 
+HIP submits the first wave with 32 threads per link. Finish always launches 512 threads per link, including for RoCE. Both read policies check the CQ first and fetch only successful reads. A full HIP build can mix local and RoCE links in the same batch array.
+
+### Local NVMe
+
+`open_local_link(options, &link)` claims an Exclusive QID and returns a ready link with `link.context == nullptr`. Use GPU addresses and zero keys for requests. The library maps the doorbell and any DRAM queues and slots with `hipHostRegister`. Sixteen groups of 32 threads copy completed read pages in parallel. Retire graph references and call `close_link(&link)` for each local link.
+
+HBM staging uses HIP IPC on the owner's GPU. It requires SSD peer DMA and a platform where the GPU can observe the SSD's payload writes after acquiring the corresponding completion. Verify this ordering on the intended GPU and PCIe topology. Shared mode is CUDA-only.
+
+### RoCE
+
 HIP uses ROCm XIO to drive a GPU-resident queue pair connected to the verbs target.
 
 | | HIP behavior |
 |---|---|
 | Links per context | rocm-xio opens one protection domain and one RC queue pair per context. A context carries one link in its lifetime. A second `prepare_link` returns `-EBUSY`. Open one context per link and register payload memory in the context of the link that uses it. |
 | Local address | `create_context` takes the HCA name and an optional provider name. rocm-xio selects the RoCEv2 GID on port 1 and connects at the port's active MTU, so `prepare_link` returns `-ENOTSUP` for a target whose path MTU limit is lower. |
-| NIC work | One 32-thread block serves each link. Lane 0 sends the payload in one RDMA write if all pages in a write wave are contiguous and share an `lkey`. Otherwise it sends one write per page. |
+| NIC work | Lane 0 sends the payload in one RDMA write if all pages in a write wave are contiguous and share an `lkey`. Otherwise it sends one write per page. |
 | Submission | `submit_batches` enqueues the kernel and returns. The kernel waits for payload and SQ writes to complete before ringing the NVMe doorbell. |
-| Read policy | `Fused` and `Pipelined` both read the CQ first and fetch pages for successful NVMe commands. |
 | Timeout | Each wave has an NVMe completion deadline. XIO waits for NIC completions without a deadline, so a NIC that stops completing blocks the kernel. |
 | Failures | rocm-xio aborts the process when it cannot open the RDMA device or connect the queue pair. `-EOWNERDEAD` is not used. |
 

@@ -152,7 +152,7 @@ struct IoLink {
 [[nodiscard]] int prepare_link(IoContext*, const LinkOptions&, IoLink*, mflashkv_endpoint* local_peer);
 // Activate after the target acknowledges peer connection.
 [[nodiscard]] int activate_link(IoLink*);
-#if defined(MFLASHKV_BACKEND_CUDA)
+#if defined(MFLASHKV_BACKEND_CUDA) || defined(MFLASHKV_BACKEND_HIP)
 // Local links are ready on open. Requests use application GPU addresses and zero lkeys.
 [[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
 #endif
