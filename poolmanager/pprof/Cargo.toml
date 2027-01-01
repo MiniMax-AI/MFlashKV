@@ -1,0 +1,20 @@
+[package]
+name = "pm-pprof"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Shared jemalloc + HTTP pprof (/debug/pprof/heap) support for PM server and client"
+
+[lib]
+name = "pm_pprof"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+jemalloc_pprof = { workspace = true }

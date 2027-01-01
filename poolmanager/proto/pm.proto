@@ -1,0 +1,198 @@
+syntax = "proto3";
+package kvcache.pm.v1;
+
+enum OpCode {
+  OP_UNSPECIFIED = 0;
+  OP_PING = 1;                   // Fast topology heartbeat: local view, no quorum check
+  OP_BATCH_ALLOC_EXTENTS = 2;    // Strong: reply only after the allocations are committed
+  OP_ATTACH_OWNER = 3;           // Strong: reattach extents to an owner
+  OP_RELEASE_OWNER = 4;          // Strong: release all extents held by an owner
+  OP_QUORUM_PING = 5;            // Strong heartbeat: shard 0 leader checks a quorum before replying
+  OP_BATCH_RENEW_OWNERS = 6;     // Strong: renew live owners using their recorded TTL
+  OP_BATCH_SEAL_OWNERS = 7;      // Strong: seal live owners and reclaim unused tail Units
+  OP_RELEASE_SESSION = 8;        // Strong: delete a Session and all its Owners
+  OP_BATCH_RENEW_SESSIONS = 9;  // Strong: renew Sessions without renewing Owner write leases
+  OP_CONFIG_PUSH = 100;          // Server -> Client one-way broadcast (frame header wire_id == 0)
+
+  // Internal RPC between Raft nodes (dedicated Raft port, reusing the 12B frame header and length-delimited codec with bincode payloads)
+  OP_RAFT_APPEND = 200;
+  OP_RAFT_VOTE = 201;
+  OP_RAFT_INSTALL_SNAPSHOT = 202;
+}
+
+message Status {
+  int32 code = 1;         // 0 = OK, 10 = NOT_LEADER, 11 = RETRY_LATER, 12 = OWNER_MISMATCH, 13 = QUORUM_UNAVAILABLE
+  string message = 2;
+  string leader_hint = 3; // Leader service address (host:port) when the status is NOT_LEADER
+}
+
+message PingReq {
+  uint64 req_id = 1;   // Request ID for cross-component debugging and auditing; if the client passes 0, a globally unique ID is generated automatically
+  string node_id = 2;
+  uint64 local_config_version = 3;
+}
+
+message PingResp {
+  uint64 req_id = 1;                  // Echo the request req_id unchanged
+  Status status = 2;
+  uint64 server_config_version = 3;   // QuorumPing reads shard 0's quorum-confirmed configuration
+  int64 server_time_ms = 4;
+  uint32 num_shards = 5;              // Number of Multi-Raft shards; 0 or 1 means a single shard
+  repeated string shard_leaders = 6;  // Routing hints from the serving node, not quorum-confirmed for other shards
+}
+
+message UnitRun {
+  uint64 base_stripe_idx = 1;
+  uint32 unit_count = 2;         // Consecutive fixed-size Units, each physically contiguous
+}
+
+message ExtentDescriptor {
+  uint32 stripe_group_id = 1;
+  repeated UnitRun unit_runs = 2; // Segment's Units in logical order; newly allocated Segments have a fixed Unit count
+  uint64 generation = 4;
+  uint64 rolling_hash = 5;
+}
+
+message ExtentAllocItem {
+  string owner_id = 1;           // Unique allocation owner; not the enclosing conversation ID
+  uint32 count = 2;              // Number of large extents to add to this owner (1..1024)
+  uint32 preferred_group_id = 3; // Preferred stripe group for affinity
+  uint64 ttl_sec = 4;            // Owner lease TTL for newly applied growth; 0 uses the default
+  // Owner's total extent count once this item is applied; must equal the server's current
+  // total + count. An owner has one writer; a live owner's last growth can be replayed by
+  // resending the same count and target_total. Replay does not extend the lease.
+  uint64 target_total = 5;
+  string session_id = 6;         // Routing key; newly applied growth creates or renews this Session
+  uint64 used_units = 7;         // Monotonic confirmed used-Unit watermark; initially 0
+  uint64 session_ttl_sec = 8;    // 0 uses the recorded TTL, or the default for a new Session
+}
+
+message ExtentAllocResult {
+  string owner_id = 1;
+  repeated ExtentDescriptor extents = 2;
+  string session_id = 3;
+}
+
+message BatchAllocExtentsReq {
+  uint64 req_id = 1;                   // Request ID for debugging and auditing
+  repeated ExtentAllocItem items = 2;  // Batch allocation items (1..N); each names a distinct owner
+}
+
+message BatchAllocExtentsResp {
+  uint64 req_id = 1;                      // Echo the request req_id unchanged
+  Status status = 2;
+  repeated ExtentAllocResult results = 3; // One-to-one correspondence with request items, in the same order
+}
+
+message AttachOwnerReq {
+  uint64 req_id = 1;
+  reserved 2;
+  reserved "client_id";
+  string owner_id = 3;
+  uint64 ttl_sec = 4;
+  repeated ExtentDescriptor held_extents = 5;
+  string session_id = 6;         // Routing key; attach creates or renews this Session
+  uint64 used_units = 7;         // Confirmed used-Unit watermark for the attached Extents
+  uint64 session_ttl_sec = 8;    // 0 uses the recorded TTL, or the default for a new Session
+}
+
+message AttachOwnerResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  uint32 attached_count = 3;
+}
+
+message ReleaseOwnerReq {
+  uint64 req_id = 1;
+  string owner_id = 2;
+  string session_id = 3;
+}
+
+message ReleaseOwnerResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  uint64 released_extents = 3;
+}
+
+message OwnerRenewItem {
+  string owner_id = 1;
+  string session_id = 2;        // Routing key; successful Owner renewal also renews this Session
+  uint64 used_units = 3;        // Monotonic confirmed used-Unit watermark
+}
+
+message BatchRenewOwnersReq {
+  uint64 req_id = 1;
+  repeated OwnerRenewItem items = 2; // The client splits this list by Session shard when necessary
+}
+
+message OwnerRenewResult {
+  string owner_id = 1;
+  bool renewed = 2;             // False for an unknown, expired, or sealed owner; never recreates it
+  string session_id = 3;
+}
+
+message BatchRenewOwnersResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  repeated OwnerRenewResult results = 3; // Same order as items
+}
+
+message OwnerSealItem {
+  string owner_id = 1;
+  string session_id = 2;        // Routing key; sealing a live Owner also renews this Session
+  uint64 used_units = 3;        // Final monotonic confirmed used-Unit watermark
+}
+
+message BatchSealOwnersReq {
+  uint64 req_id = 1;
+  repeated OwnerSealItem items = 2; // Reclaim complete Units from each live Owner's confirmed used_units onward
+}
+
+message OwnerSealResult {
+  string owner_id = 1;
+  string session_id = 2;
+  bool sealed = 3;
+}
+
+message BatchSealOwnersResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  repeated OwnerSealResult results = 3; // Same order as items
+}
+
+message ReleaseSessionReq {
+  uint64 req_id = 1;
+  string session_id = 2;
+}
+
+message ReleaseSessionResp {
+  uint64 req_id = 1;
+  Status status = 2;
+}
+
+message SessionRenewItem {
+  string session_id = 1;
+  uint64 session_ttl_sec = 2;    // 0 uses the recorded TTL; retention cannot end before any Owner write lease
+}
+
+message BatchRenewSessionsReq {
+  uint64 req_id = 1;
+  repeated SessionRenewItem items = 2;
+}
+
+message SessionRenewResult {
+  string session_id = 1;
+  bool renewed = 2;
+}
+
+message BatchRenewSessionsResp {
+  uint64 req_id = 1;
+  Status status = 2;
+  repeated SessionRenewResult results = 3; // Same order as items
+}
+
+message ConfigPushEvent {
+  uint64 req_id = 1;   // Server-generated audit ID for the broadcast event
+  uint64 config_version = 2;
+  string reason = 3;
+}
