@@ -45,7 +45,7 @@ Use one GPU backend per application. Compile every translation unit that include
 | `make hip` or `make hip-local` | `-DMFLASHKV_BACKEND_HIP` | `libmflashkv_hip.a` |
 | `make musa` | `-DMFLASHKV_BACKEND_MUSA` | `libmflashkv_musa.a` |
 
-When upgrading, rebuild the application and library together. Replace backend-specific transport includes with `<mflashkv/io.hpp>` and use `mflashkv::` for GPU calls and types. Set option fields by name because the layout has changed. Standalone CUDA PureLRU uses `<mflashkv/lru.hpp>` and the same namespace.
+When upgrading, rebuild the application and library together. Replace backend-specific transport includes with `<mflashkv/io.hpp>` and use `mflashkv::` for GPU calls and types. Set option fields by name because the layout has changed. [Standalone PureLRU](README.md#purelru) uses `<mflashkv/lru.hpp>` and the same namespace for CUDA and HIP.
 
 `mflashkv::Stream` aliases the selected runtime's stream type. This example works across the three GPU backends.
 
