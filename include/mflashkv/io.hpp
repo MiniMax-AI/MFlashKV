@@ -62,7 +62,7 @@ inline constexpr uint32_t kMaxWaveRequests = kQueueDepth - 1;
 inline constexpr int kProcessExitRequired = -EOWNERDEAD;
 
 enum class ReadPolicy : uint32_t { Fused, Pipelined };
-enum class LinkTransport : uint32_t { None, RoCE, Local };
+enum class LinkTransport : uint32_t { None, RoCE, Local, HostMemory };
 enum class LinkLifecycle : uint32_t { Empty, Prepared, Ready, Closing, RecoveryRequired };
 
 struct ContextOptions {
@@ -78,6 +78,13 @@ struct LocalLinkOptions {
     uint32_t index = 0, qid = 1;
     uint64_t first_block = 0, block_count = 0;
     uint64_t timeout_ns = 5000000000ULL;
+};
+// Caller-owned host DRAM holding block_count consecutive 4 KiB blocks; block_id 0 is at address.
+// The range stays allocated until close_link and is not resized or remapped while the link is open.
+struct HostMemoryLinkOptions {
+    int gpu = 0;
+    void* address = nullptr; // 16-byte aligned
+    uint64_t block_count = 0;
 };
 struct LinkOptions {
     uint32_t ssd_id = 0;
@@ -111,6 +118,7 @@ struct RemoteNvme {
 };
 struct RemoteMemory {
     // GPU addresses on local links and RNIC addresses and keys on remote links.
+    // Host memory links use only data.addr: the CUDA address of block 0 of the mapped host range.
     mflashkv_region sq{}, cq{}, data{}, sqdb{}, cqdb{};
     uint64_t data_dma[kQueueDepth]{}; // SSD DMA addresses of the staging slots
     uint32_t buffer_kind = 0;
@@ -131,8 +139,9 @@ struct LinkDiagnostics {
 };
 
 // Library-managed host handle. Only device goes into IoBatch.
+// A host memory link owns only its CUDA registration of the caller's range.
 struct IoLink {
-    IoContext* context = nullptr; // nullptr for local links
+    IoContext* context = nullptr; // nullptr for local and host memory links
     uint64_t link_id = 0;
     LinkTransport transport = LinkTransport::None;
     LinkRemote remote{};
@@ -155,6 +164,11 @@ struct IoLink {
 #if defined(MFLASHKV_BACKEND_CUDA) || defined(MFLASHKV_BACKEND_HIP)
 // Local links are ready on open. Requests use application GPU addresses and zero lkeys.
 [[nodiscard]] int open_local_link(const LocalLinkOptions&, IoLink*);
+// Serve reads and writes from host DRAM over PCIe, without an SSD, target module or RDMA NIC.
+// Requests use application GPU addresses and zero lkeys. Memory already pinned with CUDA, including
+// any range inside a cudaHostAlloc or cudaHostRegister allocation such as a view of a pinned
+// PyTorch tensor, is used as is and stays pinned after close_link.
+[[nodiscard]] int open_host_memory_link(const HostMemoryLinkOptions&, IoLink*);
 #endif
 [[nodiscard]] int query_link_state(const IoLink*, LinkLifecycle*);
 // Retire graph references and finish all DMA before closing or unregistering.
