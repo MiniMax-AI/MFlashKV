@@ -112,15 +112,13 @@ static u32 target_state(struct kt_target *t)
     }
     return atomic_read(&t->faulted)?MFLASHKV_FAULTED:t->state;
 }
-/* ib_device_get_by_name is internal to ib_core and not exported by every kernel
- * or OFED build. Registering a client calls its add hook for every existing RDMA
- * device, so a short-lived client finds the mlx5 device by name instead. */
+/* Some kernels and OFED builds do not export ib_device_get_by_name.
+ * A short-lived ib_client enumerates registered HCAs by RDMA device name. */
 static const char *find_name;
 static struct ib_device *find_result;
 static int find_add(struct ib_device *d)
 {
-    if(d->ops.driver_id==RDMA_DRIVER_MLX5 && !strcmp(dev_name(&d->dev),find_name) &&
-       !find_result && ib_device_try_get(d))
+    if(!find_result && !strcmp(dev_name(&d->dev),find_name) && ib_device_try_get(d))
         find_result=d;
     return 0;
 }
@@ -152,7 +150,7 @@ static int transport_prepare(struct kt_target *t,const char *target_hca)
     if(hbm && !t->hbm_buffer)return -ENODATA;
     t->ibdev=find_ib_device(target_hca);
     if(IS_ERR(t->ibdev)){ret=PTR_ERR(t->ibdev);t->ibdev=NULL;return ret;}
-    if(!dev_is_pci(t->ibdev->dma_device))return -EXDEV;
+    if(!t->ibdev->dma_device || !dev_is_pci(t->ibdev->dma_device))return -EXDEV;
     ret=ib_query_port(t->ibdev,port,&port_attr);if(ret)return ret;
     t->ep.path_mtu=ib_mtu_enum_to_int(port_attr.active_mtu);
     if(path_mtu)t->ep.path_mtu=min(t->ep.path_mtu,path_mtu);

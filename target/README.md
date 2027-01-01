@@ -19,7 +19,7 @@ All transports allocate DRAM data slots in physically contiguous chunks of up to
 | | CUDA, HIP and MUSA / verbs | Ascend / URMA |
 |---|---|---|
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
-| `hca` | `mlx5` RoCEv2 or InfiniBand RDMA device on the SSD host, by RDMA name such as `mlx5_0` | CPU URMA device that exports all target segments on the Ascend host |
+| `hca` | RDMA device name of the PCIe RoCEv2 or InfiniBand adapter on the SSD host, for example `mlx5_0` | CPU URMA device that exports all target segments on the Ascend host |
 | Endpoint selector | `gid_index` and `port` on that NIC | `urma_eid` on that CPU device |
 | Queues and data slots | DRAM or GPU HBM. Use DRAM for MUSA. | DRAM at queue depth 256 for the AIV initiator |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
