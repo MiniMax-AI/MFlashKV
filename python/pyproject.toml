@@ -1,0 +1,4 @@
+[build-system]
+# Build with --no-build-isolation so the extension matches the installed torch.
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
