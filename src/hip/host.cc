@@ -1,4 +1,4 @@
-#include "link.hpp"
+#include "host_internal.hpp"
 #include <hip/hip_runtime.h>
 // rocm-xio's rdma-ep: it owns the verbs objects and the GPU-resident queue pair.
 #include <gda-backend.hpp>
@@ -16,17 +16,6 @@
 namespace xrdma = xio::rdma_ep;
 
 namespace mflashkv::detail {
-struct GpuAllocation {
-    void* base = nullptr;
-    void* address = nullptr;
-    size_t bytes = 0;
-};
-struct LinkResources {
-    LinkLifecycle lifecycle = LinkLifecycle::Empty;
-    DeviceLink* device = nullptr;
-    GpuAllocation storage{};
-    ibv_mr* storage_mr = nullptr;
-};
 struct BufferResources {
     ibv_mr* mr = nullptr;
 };
@@ -55,12 +44,6 @@ static bool known_link(const IoContext* c, const LinkResources* r) {
 static bool known_buffer(const IoContext* c, const BufferResources* r) {
     return c && r &&
            std::any_of(c->buffers.begin(), c->buffers.end(), [r](const auto& p) { return p.get() == r; });
-}
-static int hip_failure(hipError_t e) {
-    if (e == hipSuccess)
-        return 0;
-    fprintf(stderr, "mflashkv HIP: %s\n", hipGetErrorString(e));
-    return e == hipErrorOutOfMemory ? -ENOMEM : -EIO;
 }
 // Stops the NIC from touching GPU memory before that memory is released.
 static int isolate_qp(IoContext* c) {
@@ -122,39 +105,19 @@ static bool valid_region(const mflashkv_region& r, uint64_t minimum) {
 }
 static int import_endpoint(const LinkOptions& options, DeviceLink& q) {
     const auto& e = options.endpoint;
-    if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.qid ||
-        e.qid > MFLASHKV_QPS || !e.nsid || !valid_queue_depth(e.depth) || e.buffer_slots != e.depth ||
-        (e.lba_bytes != 512 && e.lba_bytes != 1024 && e.lba_bytes != 2048 && e.lba_bytes != 4096) ||
-        e.buffer_kind > MFLASHKV_BUFFER_HBM || !valid_region(e.sq, uint64_t(e.depth) * 64) ||
+    if (int rc = import_geometry(q.remote, e, options.ssd_id, options.first_block, options.block_count))
+        return rc;
+    if (!mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !valid_region(e.sq, uint64_t(e.depth) * 64) ||
         !valid_region(e.cq, uint64_t(e.depth) * 16) || !valid_region(e.data, uint64_t(e.depth) * kBlockBytes) ||
         !valid_region(e.sqdb, 4) || !valid_region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
         return -EINVAL;
-    const uint64_t total = e.ns_blocks / (kBlockBytes / e.lba_bytes);
-    if (options.first_block >= total || options.block_count > total - options.first_block)
-        return -EINVAL;
-    auto& n = q.remote.nvme;
-    n = {options.ssd_id,
-         e.nsid,
-         e.qid,
-         e.lba_bytes,
-         e.ns_blocks,
-         e.depth,
-         e.buffer_slots,
-         options.first_block,
-         options.block_count ? options.block_count : total - options.first_block};
     auto& m = q.remote.memory;
     m.sq = e.sq;
     m.cq = e.cq;
     m.data = e.data;
     m.sqdb = e.sqdb;
     m.cqdb = e.cqdb;
-    m.buffer_kind = e.buffer_kind;
-    for (uint32_t i = 0; i < e.depth; ++i) {
-        if (!e.data_dma[i] || (e.data_dma[i] & 4095))
-            return -EINVAL;
-        m.data_dma[i] = e.data_dma[i];
-    }
-    return 0;
+    return import_slots(m, e);
 }
 } // namespace mflashkv::detail
 
@@ -189,12 +152,8 @@ int create_context(const ContextOptions& options, IoContext** out) {
     c->options.backend.provider = backend.provider ? c->provider.c_str() : nullptr;
     if (hipSetDevice(options.gpu) != hipSuccess)
         return -EINVAL;
-    int rate = 0;
-    if (int rc = detail::hip_failure(hipDeviceGetAttribute(&rate, hipDeviceAttributeWallClockRate, options.gpu)))
+    if (int rc = detail::wall_clock_rate(options.gpu, c->wall_clock_hz))
         return rc;
-    if (rate <= 0)
-        return -ENOTSUP;
-    c->wall_clock_hz = uint64_t(rate) * 1000; // HIP reports kHz
 
     xrdma::BackendConfig config{};
     config.provider = provider;
@@ -368,24 +327,14 @@ int activate_link(IoLink* link) {
     return 0;
 }
 
-int query_link_state(const IoLink* link, LinkLifecycle* out) {
-    if (!link || !out)
-        return -EINVAL;
-    if (!link->context && !link->resources) {
-        *out = LinkLifecycle::Empty;
-        return 0;
-    }
+int detail::query_roce_link(const IoLink* link, LinkLifecycle* out) {
     if (!detail::known_link(link->context, link->resources))
         return -EINVAL;
     *out = link->context->closing ? LinkLifecycle::RecoveryRequired : link->resources->lifecycle;
     return 0;
 }
 
-int close_link(IoLink* link) {
-    if (!link)
-        return -EINVAL;
-    if (!link->resources && !link->context)
-        return 0;
+int detail::close_roce_link(IoLink* link) {
     auto* c = link->context;
     auto* r = link->resources;
     if (!detail::known_link(c, r))

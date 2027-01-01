@@ -20,7 +20,7 @@ CUDA, HIP and MUSA share the GPU API and target memory descriptors. Each backend
 | Backend | Transport | Host API |
 |---|---|---|
 | NVIDIA CUDA | Local NVMe queue or RoCEv2 to a target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
-| AMD HIP | RoCEv2 to a target on the SSD host, through rocm-xio's rdma-ep | [mflashkv](include/mflashkv/io.hpp) |
+| AMD HIP | Local NVMe queue or RoCEv2 through rocm-xio's rdma-ep | [mflashkv](include/mflashkv/io.hpp) |
 | Moore Threads MUSA | mlx5 RoCEv2 to the verbs target on the SSD host | [mflashkv](include/mflashkv/io.hpp) |
 | Ascend AIV | UDMA to a CPU target on the same host | [mflashkv::ascend](include/mflashkv/ascend.hpp) |
 

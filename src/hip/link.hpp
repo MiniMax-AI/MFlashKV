@@ -27,7 +27,7 @@ struct LinkLocalDevice {
 struct LinkRemoteDevice {
     RemoteNvme nvme{};
     RemoteMemory memory{};
-    // rocm-xio's GPU-resident queue pair, dedicated to this remote.
+    // Only RoCE links have a GPU-resident XIO queue pair.
     xio::rdma_ep::QueuePair* connection = nullptr;
 };
 struct NvmeState {

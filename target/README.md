@@ -12,7 +12,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | `vendor_ids` | Optional filter for all selected controllers. Omit it to allow any NVMe vendor, or supply up to 16 comma-separated PCI vendor IDs at module load. For example, `vendor_ids=0x144d,0x1cc4` allows only those two vendors. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
+Each NVMe QID serves one initiator. The default verbs build supports local CUDA or HIP access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
 
 All transports allocate DRAM data slots in physically contiguous chunks of up to 1 MiB, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds up to 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
 
@@ -24,11 +24,13 @@ All transports allocate DRAM data slots in physically contiguous chunks of up to
 | Queues and data slots | DRAM or GPU HBM. Use DRAM for MUSA. | DRAM at queue depth 256 for the AIV initiator |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
 
-## CUDA / local
+## CUDA and HIP / local
 
-A trusted initiator with `CAP_SYS_RAWIO` claims one QID per open file. In Exclusive mode with verbs enabled, another QID on the same controller can serve a RoCE initiator. Close all local links before stopping the target. The doorbell mapping covers whole PCI BAR pages, which may include neighboring QIDs. The target owns the SSD DMA mappings for its DRAM or HBM slots. See the [local SSD example](../README.md#local-ssd) for setup and teardown.
+A trusted initiator with `CAP_SYS_RAWIO` claims one QID per open file. In Exclusive mode with verbs enabled, another QID on the same controller can serve a RoCE initiator. Close all local links before stopping the target. The doorbell mapping covers whole PCI BAR pages, which may include neighboring QIDs. The target owns the SSD DMA mappings for its DRAM or HBM slots. See the [CUDA](../README.md#local-ssd) and [HIP](../README.md#local-nvme) examples for setup and teardown.
 
-With DRAM staging, the target maps all data slots in order into one virtual address range. CUDA registers that range once per link and maps the queues separately.
+With DRAM staging, the target maps all data slots in order into one virtual address range. CUDA registers that range once per link and maps the queues separately. HIP does the same with `hipHostRegister`.
+
+The HIP owner allocates fine-grained GPU memory for each QID's SQ, CQ and data slots with `hipDeviceMallocFinegrained`. Start the owner with `HSA_FORCE_FINE_GRAIN_PCIE=1` for PCIe peer DMA, as in the [HIP example](../README.md#local-nvme). The HIP IPC handle and DMA-BUF must refer to the same start address. The owner rejects a nonzero DMA-BUF offset. The target accepts trailing allocation padding and uses only the queue and data ranges for that depth.
 
 ### Shared mode
 
@@ -62,7 +64,7 @@ For the verbs target, both `target_ctl prepare` and `target_ctl query` create en
 
 ### Verbs target with HBM
 
-For GPU-backed queues and slots, build with `make target-hbm` and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA IPC on that GPU. A DMA-BUF supplied without an IPC handle can serve a RoCE QID. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
+For GPU-backed queues and slots, build with `make target-hbm` and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA IPC on that GPU. For an AMD GPU, build with `make target-hbm-hip` and run `HSA_FORCE_FINE_GRAIN_PCIE=1 target/target_hbm_hip` with the same arguments. Local access then uses HIP IPC. A DMA-BUF supplied without an IPC handle can serve a RoCE QID. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
 
 ## Ascend / URMA
 

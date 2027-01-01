@@ -3,6 +3,7 @@
  * Device hot-unplug is not supported in this controlled experiment.
  */
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/pci.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
@@ -451,7 +452,12 @@ static void hbm_move_notify(struct dma_buf_attachment *attachment)
     WARN_ON_ONCE(map->sgt);
 }
 static const struct dma_buf_attach_ops hbm_attach_ops={
-    .allow_peer2peer=true,.move_notify=hbm_move_notify
+    .allow_peer2peer=true,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,1,0)
+    .invalidate_mappings=hbm_move_notify,
+#else
+    .move_notify=hbm_move_notify,
+#endif
 };
 static int hbm_map(struct dma_buf *buffer,struct device *device,struct kt_hbm_map *map)
 {
@@ -507,7 +513,8 @@ static int set_hbm(struct file *owner,const struct mflashkv_hbm_request *r)
     if(!dma)return -ENOMEM;
     t->hbm_buffer=dma_buf_get(r->dma_buf_fd);
     if(IS_ERR(t->hbm_buffer)){ret=PTR_ERR(t->hbm_buffer);t->hbm_buffer=NULL;goto free;}
-    if(t->hbm_buffer->size!=remaining){ret=-EINVAL;goto fail;}
+    /* ROCm can export a larger allocation. Map only this QID's layout from offset zero. */
+    if(t->hbm_buffer->size<remaining){ret=-EINVAL;goto fail;}
     ret=hbm_map(t->hbm_buffer,&t->ssd->dev,&t->hbm_ssd);if(ret)goto fail;
     for_each_sg(t->hbm_ssd.sgt->sgl,sg,t->hbm_ssd.sgt->nents,i) {
         size_t take=min_t(size_t,remaining,sg_dma_len(sg));
